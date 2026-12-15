@@ -1,0 +1,47 @@
+# Generation benchmark
+
+Times a full `generate` of the same PostGIS data with the native generator and
+with Tippecanoe, so changes to the native path can be measured against main
+and against Tippecanoe.
+
+## Data
+
+`data.sql` builds schema `bench`, deterministic (`setseed`): 40 "towns" with
+normally distributed points and small parcels around each, in a 14° × 12° area.
+
+| table | rows (`scale=1`) | geometry |
+|---|---|---|
+| `points_4326` | 200,000 | `Point, 4326` |
+| `parcels_4326` | 50,000 | `Polygon, 4326` |
+| `parcels_3857` | 50,000 | the same parcels in `Polygon, 3857` |
+
+## Run
+
+Use a PostGIS image built for your CPU: `postgis/postgis` is amd64 only, and
+under emulation on Apple silicon the timings mean little (`imresamu/postgis`
+publishes arm64).
+
+```bash
+docker run -d --name tilefeed-pg -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -p 127.0.0.1:55432:5432 imresamu/postgis:17-3.5
+docker exec -i tilefeed-pg psql -U postgres -q -v scale=1 < bench/data.sql
+
+cargo build --release
+BENCH_OUT=/tmp/bench bench/run.sh target/release/tilefeed mine native tippecanoe
+```
+
+Each row is `label backend source seconds tiles total_bytes max_tile_bytes`.
+Sources: `points` (z0–`BENCH_MAX_ZOOM`, default 12), `parcels_4326` and
+`parcels_3857` (z6–`BENCH_MAX_ZOOM`). `BENCH_POOL` sets `pool_size` (default 4).
+
+To compare two builds, run each with its own label and the same `BENCH_OUT`,
+then check the native tiles are identical:
+
+```bash
+target/release/tilefeed diff /tmp/bench/main-native-points.mbtiles /tmp/bench/mine-native-points.mbtiles
+```
+
+The database runs on the same machine, so round trips are almost free; against
+a database in another region, per-tile query counts matter far more than here.
+Tile counts and sizes differ between native and Tippecanoe by design:
+Tippecanoe drops and coalesces features at low zooms, native keeps every one.
