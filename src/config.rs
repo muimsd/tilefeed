@@ -169,6 +169,10 @@ impl LayerConfig {
     }
 }
 
+/// Tippecanoe's default `-r`: each zoom below the base zoom keeps 1/2.5 of
+/// the points of the zoom above.
+pub const DEFAULT_DROP_RATE: f64 = 2.5;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SourceConfig {
     pub name: String,
@@ -279,6 +283,15 @@ pub struct LayerConfig {
     /// Highest zoom this layer (and its derived layers) appears at. Must lie within
     /// the source's zoom range; defaults to the source's `max_zoom`.
     pub max_zoom: Option<u8>,
+    /// Native encoding: how fast points thin out below the base zoom, as in
+    /// Tippecanoe's `-r`. At zoom `z` a fraction `drop_rate^-(base - z)` of the
+    /// layer's points is kept, chosen by feature id. Defaults to
+    /// `[sources.tippecanoe] drop_rate`, else 2.5; 1 (or 0) keeps every point.
+    pub drop_rate: Option<f64>,
+    /// Native encoding: below the base zoom, drop lines and polygons that
+    /// are under one tile unit both ways and simplify the rest to the tile's
+    /// resolution (when `simplify_tolerance` isn't set). Default true.
+    pub reduce_low_zooms: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -635,27 +648,58 @@ impl SourceConfig {
     pub fn tile_layers_at_zoom(&self, z: u8) -> Vec<TileLayer<'_>> {
         let mut out = Vec::new();
         for layer in self.layers_at_zoom(z) {
-            out.push(TileLayer {
-                name: layer.name.clone(),
+            let point_keep = self.point_keep_fraction(layer, z);
+            let reduce = self.reduces_at_zoom(layer, z);
+            let tile_layer = |name: String, derived| TileLayer {
+                name,
                 layer,
-                derived: None,
-            });
+                derived,
+                point_keep,
+                reduce,
+            };
+            out.push(tile_layer(layer.name.clone(), None));
             if layer.generate_label_points {
-                out.push(TileLayer {
-                    name: format!("{}_labels", layer.name),
-                    layer,
-                    derived: Some(DerivedGeomType::LabelPoint),
-                });
+                out.push(tile_layer(
+                    format!("{}_labels", layer.name),
+                    Some(DerivedGeomType::LabelPoint),
+                ));
             }
             if layer.generate_boundary_lines {
-                out.push(TileLayer {
-                    name: format!("{}_boundary", layer.name),
-                    layer,
-                    derived: Some(DerivedGeomType::BoundaryLine),
-                });
+                out.push(tile_layer(
+                    format!("{}_boundary", layer.name),
+                    Some(DerivedGeomType::BoundaryLine),
+                ));
             }
         }
         out
+    }
+
+    /// The zoom thinning counts down from: `[sources.tippecanoe] base_zoom`,
+    /// else the layer's own `max_zoom`. At and above it every feature is kept.
+    pub fn base_zoom(&self, layer: &LayerConfig) -> u8 {
+        self.tippecanoe
+            .base_zoom
+            .unwrap_or(self.layer_zoom_range(layer).1)
+    }
+
+    /// Fraction of a layer's points kept at zoom `z`, `None` for all of them:
+    /// `drop_rate^-(base_zoom - z)` below the base zoom, as Tippecanoe's `-r`.
+    pub fn point_keep_fraction(&self, layer: &LayerConfig, z: u8) -> Option<f64> {
+        let rate = layer
+            .drop_rate
+            .or(self.tippecanoe.drop_rate)
+            .unwrap_or(DEFAULT_DROP_RATE);
+        let base = self.base_zoom(layer);
+        if rate <= 1.0 || z >= base {
+            return None;
+        }
+        Some(rate.powi(-i32::from(base - z)))
+    }
+
+    /// Whether lines and polygons under a tile unit are dropped (and the rest
+    /// simplified) at zoom `z`: below the base zoom unless the layer opts out.
+    pub fn reduces_at_zoom(&self, layer: &LayerConfig, z: u8) -> bool {
+        layer.reduce_low_zooms.unwrap_or(true) && z < self.base_zoom(layer)
     }
 
     /// Check the per-layer zoom ranges against each other and the source's range.
@@ -731,6 +775,10 @@ pub struct TileLayer<'a> {
     pub layer: &'a LayerConfig,
     /// `None` for the layer itself, otherwise the derived geometry
     pub derived: Option<DerivedGeomType>,
+    /// Fraction of the layer's points kept at this zoom (`None`: all of them).
+    pub point_keep: Option<f64>,
+    /// Drop sub-unit lines and polygons and simplify to tile resolution.
+    pub reduce: bool,
 }
 
 /// Type of derived geometry to generate from a polygon layer
@@ -822,6 +870,16 @@ impl AppConfig {
             if source.watch_files.iter().any(|f| f.trim().is_empty()) {
                 anyhow::bail!("source \"{}\": watch_files has an empty path", source.name);
             }
+            for layer in &source.layers {
+                if let Some(rate) = layer.drop_rate {
+                    if !rate.is_finite() || rate < 0.0 {
+                        anyhow::bail!(
+                            "layer \"{}\": drop_rate must be a number of at least 0 (1 or 0 keeps every point)",
+                            layer.name
+                        );
+                    }
+                }
+            }
         }
         if self.updates.file_poll_secs == Some(0) {
             anyhow::bail!("[updates] file_poll_secs must be at least 1");
@@ -867,6 +925,8 @@ mod tests {
             filter: None,
             geometry_columns: None,
             simplify_tolerance: None,
+            drop_rate: None,
+            reduce_low_zooms: None,
             property_rules: None,
             generate_label_points: false,
             generate_boundary_lines: false,
@@ -1506,6 +1566,72 @@ table = "roads"
 {layer_zooms}
 "#
         )
+    }
+
+    #[test]
+    fn test_point_keep_fraction_follows_tippecanoes_drop_rate() {
+        let cfg = parse_config(&config_with_layer_zooms("")).unwrap();
+        let (source, layer) = (&cfg.sources[0], &cfg.sources[0].layers[0]);
+        // Base zoom is the layer's max zoom (14): everything kept there.
+        assert_eq!(source.point_keep_fraction(layer, 14), None);
+        assert_eq!(source.point_keep_fraction(layer, 13), Some(0.4));
+        let z10 = source.point_keep_fraction(layer, 10).unwrap();
+        assert!((z10 - 2.5f64.powi(-4)).abs() < 1e-12, "{z10}");
+        assert!(source.reduces_at_zoom(layer, 13));
+        assert!(!source.reduces_at_zoom(layer, 14));
+
+        // A layer's own max_zoom is its base zoom.
+        let cfg = parse_config(&config_with_layer_zooms("max_zoom = 12")).unwrap();
+        let (source, layer) = (&cfg.sources[0], &cfg.sources[0].layers[0]);
+        assert_eq!(source.point_keep_fraction(layer, 12), None);
+        assert_eq!(source.point_keep_fraction(layer, 11), Some(0.4));
+    }
+
+    #[test]
+    fn test_drop_rate_and_reduction_opt_outs() {
+        for keep_all in ["drop_rate = 1", "drop_rate = 0"] {
+            let cfg = parse_config(&config_with_layer_zooms(keep_all)).unwrap();
+            let (source, layer) = (&cfg.sources[0], &cfg.sources[0].layers[0]);
+            assert_eq!(source.point_keep_fraction(layer, 3), None, "{keep_all}");
+        }
+        let cfg = parse_config(&config_with_layer_zooms("drop_rate = 4")).unwrap();
+        let (source, layer) = (&cfg.sources[0], &cfg.sources[0].layers[0]);
+        assert_eq!(source.point_keep_fraction(layer, 13), Some(0.25));
+
+        let cfg = parse_config(&config_with_layer_zooms("reduce_low_zooms = false")).unwrap();
+        let (source, layer) = (&cfg.sources[0], &cfg.sources[0].layers[0]);
+        assert!(!source.reduces_at_zoom(layer, 3));
+        assert!(source.point_keep_fraction(layer, 3).is_some());
+
+        assert!(parse_config(&config_with_layer_zooms("drop_rate = -1")).is_err());
+    }
+
+    #[test]
+    fn test_drop_rate_and_base_zoom_fall_back_to_tippecanoe_settings() {
+        let mut source = sample_source("src", &["pts"]);
+        source.tippecanoe.drop_rate = Some(2.0);
+        source.tippecanoe.base_zoom = Some(10);
+        let layer = source.layers[0].clone();
+        assert_eq!(source.point_keep_fraction(&layer, 10), None);
+        assert_eq!(source.point_keep_fraction(&layer, 12), None);
+        assert_eq!(source.point_keep_fraction(&layer, 8), Some(0.25));
+        // The layer's own drop_rate wins.
+        source.layers[0].drop_rate = Some(4.0);
+        let layer = source.layers[0].clone();
+        assert_eq!(source.point_keep_fraction(&layer, 9), Some(0.25));
+    }
+
+    #[test]
+    fn test_tile_layers_carry_the_thinning_of_their_layer() {
+        let mut source = sample_source("src", &["parks"]);
+        source.layers[0].generate_label_points = true;
+        let at13 = source.tile_layers_at_zoom(13);
+        assert_eq!(at13.len(), 2);
+        assert!(at13
+            .iter()
+            .all(|tl| tl.point_keep == Some(0.4) && tl.reduce));
+        let at14 = source.tile_layers_at_zoom(14);
+        assert!(at14.iter().all(|tl| tl.point_keep.is_none() && !tl.reduce));
     }
 
     #[test]

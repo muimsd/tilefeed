@@ -1,4 +1,10 @@
-"""Compare two MBTiles by decoded tile content, ignoring feature order."""
+"""Compare two MBTiles by decoded tile content, ignoring feature order.
+
+    python3 bench/compare.py a.mbtiles b.mbtiles [--zoom Z]
+
+`--zoom` compares one zoom level only (say the max zoom, where thinning keeps
+every feature).
+"""
 import gzip, sqlite3, sys
 from collections import Counter
 
@@ -50,8 +56,16 @@ def canon(data):
         layers[name] = out
     return layers
 
-a, b = (sqlite3.connect(p) for p in sys.argv[1:3])
+args = sys.argv[1:]
+zoom = None
+if "--zoom" in args:
+    i = args.index("--zoom")
+    zoom = int(args[i + 1])
+    del args[i:i + 2]
+a, b = (sqlite3.connect(p) for p in args[:2])
 q = "SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles"
+if zoom is not None:
+    q += f" WHERE zoom_level = {zoom}"
 ta = {r[:3]: r[3] for r in a.execute(q)}
 tb = {r[:3]: r[3] for r in b.execute(q)}
 same = diff = 0

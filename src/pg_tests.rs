@@ -24,12 +24,13 @@ use std::time::Duration;
 use prost::Message;
 use tokio::sync::Mutex;
 
+use crate::config::DerivedGeomType;
 use crate::config::{load_config, AppConfig};
 use crate::events::{create_event_bus, TileEvent};
-use crate::generator::generate_source;
+use crate::generator::{generate_source, render_tile};
 use crate::mbtiles::MbtilesStore;
 use crate::mvt::{is_gzipped, vector_tile::tile::Value, vector_tile::Tile};
-use crate::postgis::{Bounds, PostgisReader};
+use crate::postgis::{point_keep_position, Bounds, PostgisReader};
 use crate::tiles::{tiles_for_bounds, TileCoord};
 use crate::updater::{start_listener, UpdateOutputs};
 
@@ -262,6 +263,7 @@ schema = "it_native_all"
 table = "parks"
 generate_label_points = true
 generate_boundary_lines = true
+drop_rate = 1
 "#,
     )
     .await
@@ -371,6 +373,7 @@ name = "it_nz_trees"
 schema = "it_native_zoom"
 table = "trees"
 min_zoom = 11
+drop_rate = 1
 "#,
     )
     .await
@@ -747,6 +750,7 @@ schema = "it_srid0"
 table = "parcels"
 srid = 3857
 generate_label_points = true
+drop_rate = 1
 "#,
     )
     .await
@@ -933,7 +937,7 @@ async fn prefiltered_columns_return_what_the_scan_returns() {
     assert!(nonempty > 20, "only {nonempty} non-empty tiles");
     let wrapped = tile_at(-175.85, 0.0, 12).bounds();
     let hits = reader
-        .get_features_in_bounds(&layers[1], &wrapped)
+        .get_features_in_bounds(&layers[1], &wrapped, None)
         .await
         .unwrap();
     assert!(
@@ -968,8 +972,14 @@ async fn compare_prefiltered(
     for tile in areas.iter().flat_map(|a| tiles_for_bounds(a, 6, 12)) {
         let b = tile.bounds();
         for (typed, scanned) in [(&layers[0], &layers[2]), (&layers[1], &layers[3])] {
-            let want = ids(reader.get_features_in_bounds(scanned, &b).await.unwrap());
-            let got = ids(reader.get_features_in_bounds(typed, &b).await.unwrap());
+            let want = ids(reader
+                .get_features_in_bounds(scanned, &b, None)
+                .await
+                .unwrap());
+            let got = ids(reader
+                .get_features_in_bounds(typed, &b, None)
+                .await
+                .unwrap());
             assert_eq!(got, want, "{} at {tile:?}", typed.table);
             let probe = reader
                 .layer_has_features_in_bounds(typed, &b)
@@ -980,6 +990,282 @@ async fn compare_prefiltered(
         }
     }
     nonempty
+}
+
+/// Ids from 1 whose keep position is at least `min` (dropped at every zoom
+/// whose keep fraction is below it).
+fn ids_kept_above(min: f64, n: usize) -> Vec<i64> {
+    (1..)
+        .filter(|&id| point_keep_position(id) >= min)
+        .take(n)
+        .collect()
+}
+
+/// PostgreSQL thins points by the same id hash the Rust mirror computes,
+/// lines and polygons pass, and label points thin like points.
+#[tokio::test]
+async fn point_thinning_in_sql_matches_the_id_hash() {
+    let points: Vec<String> = (-3..1500)
+        .map(|id| {
+            let lon = PARIS.0 + (id as f64) * 1e-5;
+            format!("({id}, ST_SetSRID(ST_MakePoint({lon}, {}), 4326))", PARIS.1)
+        })
+        .collect();
+    let polygons: Vec<String> = (1..300)
+        .map(|id| {
+            let lon = PARIS.0 + (id as f64) * 1e-4;
+            format!("({id}, {})", square(lon, PARIS.1 + 0.01, 0.00002))
+        })
+        .collect();
+    let Some(db) = TestDb::new(
+        "it_thin_sql",
+        &format!(
+            "CREATE TABLE things (id int PRIMARY KEY, geom geometry(Geometry, 4326));
+             INSERT INTO things VALUES {}, (99999, {});
+             CREATE TABLE lots (id int PRIMARY KEY, geom geometry(Polygon, 4326));
+             INSERT INTO lots VALUES {};",
+            points.join(", "),
+            square(PARIS.0, PARIS.1, 0.02),
+            polygons.join(", ")
+        ),
+        r#"
+[[sources]]
+name = "it_thin_sql"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 10
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_ts_things"
+schema = "it_thin_sql"
+table = "things"
+properties = []
+
+[[sources.layers]]
+name = "it_ts_lots"
+schema = "it_thin_sql"
+table = "lots"
+properties = []
+generate_label_points = true
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let (things, lots) = (
+        &db.config.sources[0].layers[0],
+        &db.config.sources[0].layers[1],
+    );
+    let area = Bounds {
+        min_lon: PARIS.0 - 0.1,
+        min_lat: PARIS.1 - 0.1,
+        max_lon: PARIS.0 + 0.1,
+        max_lat: PARIS.1 + 0.1,
+    };
+    let ids = |features: Vec<crate::postgis::FeatureData>| {
+        features.into_iter().map(|f| f.id).collect::<BTreeSet<_>>()
+    };
+    for keep in [0.4, 0.16, 0.0256] {
+        let got = ids(reader
+            .get_features_in_bounds(things, &area, Some(keep))
+            .await
+            .unwrap());
+        let mut want: BTreeSet<i64> = (-3..1500)
+            .filter(|&id| point_keep_position(id) < keep)
+            .collect();
+        want.insert(99999); // the polygon
+        assert_eq!(got, want, "points at keep {keep}");
+        let share = (want.len() - 1) as f64 / 1503.0;
+        assert!((share - keep).abs() < 0.02, "kept {share} for {keep}");
+
+        let labels = ids(reader
+            .get_derived_features_in_bounds(lots, DerivedGeomType::LabelPoint, &area, Some(keep))
+            .await
+            .unwrap());
+        let want: BTreeSet<i64> = (1..300)
+            .filter(|&id| point_keep_position(id) < keep)
+            .collect();
+        assert_eq!(labels, want, "label points at keep {keep}");
+        // The polygons themselves are never thinned.
+        let polys = reader
+            .get_features_in_bounds(lots, &area, Some(keep))
+            .await
+            .unwrap();
+        assert_eq!(polys.len(), 299);
+    }
+}
+
+/// Thinning can empty a tile whose deeper tiles hold data: points dropped at
+/// every zoom but the last, and a polygon under one tile unit
+/// until the last zooms. The quadtree walk must still descend to them.
+#[tokio::test]
+async fn thinned_away_features_still_reach_max_zoom() {
+    let ids = ids_kept_above(0.5, 3);
+    let rows: Vec<String> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let lon = PARIS.0 + i as f64 * 0.0001;
+            format!(
+                "({id}, 'p{id}', ST_SetSRID(ST_MakePoint({lon}, {}), 4326))",
+                PARIS.1
+            )
+        })
+        .collect();
+    let Some(db) = TestDb::new(
+        "it_thin_walk",
+        &format!(
+            "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
+             INSERT INTO pts VALUES {};
+             CREATE TABLE tiny (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO tiny VALUES (1, 'tiny', {});",
+            rows.join(", "),
+            square(TOKYO.0, TOKYO.1, 0.00005)
+        ),
+        r#"
+[[sources]]
+name = "it_thin_walk"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 10
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_tw_pts"
+schema = "it_thin_walk"
+table = "pts"
+properties = ["name"]
+
+[[sources.layers]]
+name = "it_tw_tiny"
+schema = "it_thin_walk"
+table = "tiny"
+properties = ["name"]
+# Points aren't thinned here, so only the reduced-away rows say to descend.
+drop_rate = 1
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = db.store(0);
+    // Every point at max zoom, none below it (keep fraction 0.4 at z9).
+    assert_eq!(
+        layers_at(&store, PARIS.0, PARIS.1, 10)["it_tw_pts"].len(),
+        3
+    );
+    assert!(layers_at(&store, PARIS.0, PARIS.1, 9).is_empty());
+    // The polygon at max zoom; at z5 it is under a unit and is dropped.
+    assert_eq!(
+        layers_at(&store, TOKYO.0, TOKYO.1, 10)["it_tw_tiny"].len(),
+        1
+    );
+    assert!(layers_at(&store, TOKYO.0, TOKYO.1, 5).is_empty());
+    // Empty tiles aren't stored.
+    assert!(store.get_tile(0, 0, 0).unwrap().is_none());
+}
+
+/// On-demand renders and incremental updates draw a tile with `render_tile`;
+/// it must thin exactly as full generation did.
+#[tokio::test]
+async fn render_tile_thins_like_generation() {
+    let rows: Vec<String> = (1..600)
+        .map(|id| {
+            let t = id as f64;
+            let lon = PARIS.0 + (t * 0.618).fract() * 0.2 - 0.1;
+            let lat = PARIS.1 + (t * 0.382).fract() * 0.2 - 0.1;
+            format!("({id}, 'p{id}', ST_SetSRID(ST_MakePoint({lon}, {lat}), 4326))")
+        })
+        .collect();
+    let lots: Vec<String> = (1..200)
+        .map(|id| {
+            let t = id as f64;
+            let lon = PARIS.0 + (t * 0.7548).fract() * 0.2 - 0.1;
+            let lat = PARIS.1 + (t * 0.5698).fract() * 0.2 - 0.1;
+            format!(
+                "({id}, 'l{id}', {})",
+                square(lon, lat, 0.0003 + (t * 0.31).fract() * 0.003)
+            )
+        })
+        .collect();
+    let Some(db) = TestDb::new(
+        "it_thin_render",
+        &format!(
+            "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
+             INSERT INTO pts VALUES {};
+             CREATE TABLE lots (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO lots VALUES {};",
+            rows.join(", "),
+            lots.join(", ")
+        ),
+        r#"
+[[sources]]
+name = "it_thin_render"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 2
+max_zoom = 11
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_tr_pts"
+schema = "it_thin_render"
+table = "pts"
+properties = ["name"]
+
+[[sources.layers]]
+name = "it_tr_lots"
+schema = "it_thin_render"
+table = "lots"
+properties = ["name"]
+generate_label_points = true
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = db.store(0);
+    let source = &db.config.sources[0];
+    let reader = db.reader().await;
+    let area = Bounds {
+        min_lon: PARIS.0 - 0.1,
+        min_lat: PARIS.1 - 0.1,
+        max_lon: PARIS.0 + 0.1,
+        max_lat: PARIS.1 + 0.1,
+    };
+    let sorted = |tile: BTreeMap<String, Vec<Props>>| {
+        tile.into_iter()
+            .map(|(name, mut features)| {
+                features.sort();
+                (name, features)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut fewer = false;
+    for tile in tiles_for_bounds(&area, 2, 11) {
+        let stored = store
+            .get_tile(tile.z, tile.x, tile.y)
+            .unwrap()
+            .map(|d| sorted(decode(&d)));
+        let rendered = render_tile(source, &reader, &tile)
+            .await
+            .unwrap()
+            .map(|d| sorted(decode(&d)));
+        assert_eq!(rendered, stored, "{tile:?}");
+        if tile.z == 6 {
+            let points = stored
+                .as_ref()
+                .map_or(0, |t| t.get("it_tr_pts").map_or(0, Vec::len));
+            fewer |= points > 0 && points < 599;
+        }
+    }
+    assert!(fewer, "z6 should hold some, not all, of the points");
 }
 
 /// An on-demand source starts empty; tiles are rendered (and stored) when

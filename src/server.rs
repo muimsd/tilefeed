@@ -841,6 +841,8 @@ mod tests {
                     filter: None,
                     geometry_columns: None,
                     simplify_tolerance: None,
+                    drop_rate: None,
+                    reduce_low_zooms: None,
                     property_rules: None,
                     generate_label_points: true,
                     generate_boundary_lines: false,
