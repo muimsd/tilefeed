@@ -16,6 +16,9 @@ pub async fn generate_source(
     tippecanoe_bin: Option<&str>,
     ogr2ogr_bin: Option<&str>,
 ) -> Result<()> {
+    // A regeneration is how a changed table is picked up: don't prefilter
+    // its queries with an SRID looked up before the change.
+    reader.forget_srids();
     match source.generation_backend {
         GenerationBackend::Tippecanoe => {
             generate_with_tippecanoe(source, reader, tippecanoe_bin).await

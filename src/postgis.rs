@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
@@ -78,9 +79,22 @@ fn properties_sql(layer: &LayerConfig, schema: &str) -> String {
 /// out of Tippecanoe's per-feature object.
 pub type TippecanoeZoom = (Option<u8>, Option<u8>);
 
-/// The declared SRID of each geometry column, by `(schema, table, column)`.
-/// `None` when the column has none (an unconstrained `geometry`).
-type SridCache = Arc<Mutex<HashMap<(String, String, String), Option<i32>>>>;
+/// The declared SRID of each geometry column, by `(schema, table, column)`,
+/// and when it was looked up. `None` when the column has none (an
+/// unconstrained `geometry`).
+type SridCache = Arc<Mutex<HashMap<(String, String, String), (Option<i32>, Instant)>>>;
+
+/// How long a looked-up SRID is trusted. `&&` between geometries of different
+/// SRIDs compares their coordinates without an error, so a column changed to
+/// another SRID (`ALTER … TYPE geometry(…, 3857) USING ST_Transform(…)`)
+/// would get a prefilter in the wrong units and lose rows; this bounds that
+/// to a minute. A full generation also clears the cache
+/// ([`PostgisReader::forget_srids`]).
+const SRID_TTL: Duration = Duration::from_secs(60);
+
+/// Web Mercator's x at ±180°. 3857 geometries beyond it come back from
+/// `ST_Transform` with their longitude wrapped into [-180, 180].
+const MERCATOR_MAX_X: &str = "20037508.342789244";
 
 #[derive(Clone)]
 pub struct PostgisReader {
@@ -99,14 +113,21 @@ pub struct PostgisReader {
 /// itself, and 3857, where both axes are monotonic functions of longitude
 /// and latitude alone. Other SRIDs (and unconstrained columns, whose rows
 /// may mix SRIDs) get no prefilter and keep the scan.
+///
+/// In 3857, rows reaching past ±180° (x beyond [`MERCATOR_MAX_X`]) are let
+/// through as well, since the exact test sees them wrapped to the other side
+/// of the world; each part is an `&&` the index answers.
 fn bbox_prefilter(col: &str, srid: Option<i32>) -> String {
     match srid {
         Some(4326) => format!(r#""{col}" && ST_MakeEnvelope($1, $2, $3, $4, 4326) AND "#),
-        // Clamped short of the poles, where Mercator is infinite; no 3857
-        // geometry lies beyond, and tiles stop at ±85.0511.
-        Some(3857) => format!(
-            r#""{col}" && ST_Transform(ST_MakeEnvelope($1, GREATEST($2::float8, -85.06), $3, LEAST($4::float8, 85.06), 4326), 3857) AND "#
-        ),
+        // Clamped short of the poles, where Mercator is infinite; tiles stop
+        // at ±85.0511, and a row beyond reaches them only if its box does.
+        Some(3857) => {
+            let m = MERCATOR_MAX_X;
+            format!(
+                r#"("{col}" && ST_Transform(ST_MakeEnvelope($1, GREATEST($2::float8, -85.06), $3, LEAST($4::float8, 85.06), 4326), 3857) OR "{col}" && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR "{col}" && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857)) AND "#
+            )
+        }
         _ => String::new(),
     }
 }
@@ -115,7 +136,9 @@ fn bbox_prefilter(col: &str, srid: Option<i32>) -> String {
 /// parsed and planned once per connection instead of once per tile (planning
 /// a PostGIS query takes milliseconds; an indexed tile lookup well under one).
 /// A table altered under a cached statement can fail it with "cached plan
-/// must not change result type": that statement is dropped and prepared again.
+/// must not change result type", and a statement can go missing on the
+/// server (a pooler that moved the session, `DISCARD ALL`): either way that
+/// statement is dropped and prepared again, once.
 async fn query_cached(
     client: &deadpool_postgres::Object,
     query: &str,
@@ -123,7 +146,10 @@ async fn query_cached(
 ) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
     let statement = client.prepare_cached(query).await?;
     match client.query(&statement, params).await {
-        Err(e) if e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED) => {
+        Err(e)
+            if e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED)
+                || e.code() == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) =>
+        {
             client.statement_cache.remove(query, &[]);
             let statement = client.prepare_cached(query).await?;
             client.query(&statement, params).await
@@ -176,8 +202,14 @@ impl PostgisReader {
         })
     }
 
-    /// The column's declared SRID, looked up once and cached. A failed
-    /// lookup isn't cached: it only costs the prefilter for this query.
+    /// Look every column's SRID up again on next use. Called before a full
+    /// generation, which is what picks up a changed table.
+    pub fn forget_srids(&self) {
+        self.srids.lock().unwrap().clear();
+    }
+
+    /// The column's declared SRID, cached for [`SRID_TTL`]. A failed lookup
+    /// isn't cached: it only costs the prefilter for this query.
     async fn declared_srid(
         &self,
         client: &deadpool_postgres::Object,
@@ -186,8 +218,10 @@ impl PostgisReader {
         column: &str,
     ) -> Option<i32> {
         let key = (schema.to_string(), table.to_string(), column.to_string());
-        if let Some(srid) = self.srids.lock().unwrap().get(&key) {
-            return *srid;
+        if let Some((srid, at)) = self.srids.lock().unwrap().get(&key) {
+            if at.elapsed() < SRID_TTL {
+                return *srid;
+            }
         }
         let row = client
             .query_opt(
@@ -199,7 +233,10 @@ impl PostgisReader {
         match row {
             Ok(row) => {
                 let srid = row.map(|r| r.get::<_, i32>(0)).filter(|s| *s > 0);
-                self.srids.lock().unwrap().insert(key, srid);
+                self.srids
+                    .lock()
+                    .unwrap()
+                    .insert(key, (srid, Instant::now()));
                 srid
             }
             Err(e) => {
@@ -825,10 +862,16 @@ mod tests {
         );
         let mercator = bbox_prefilter("label_geom", Some(3857));
         assert!(
-            mercator.starts_with(r#""label_geom" && ST_Transform("#),
+            mercator.starts_with(r#"("label_geom" && ST_Transform("#),
             "{mercator}"
         );
-        assert!(mercator.ends_with(", 3857) AND "), "{mercator}");
+        // Rows past ±180° in Mercator pass too: ST_Transform wraps them.
+        assert_eq!(
+            mercator.matches(r#""label_geom" && "#).count(),
+            3,
+            "{mercator}"
+        );
+        assert!(mercator.ends_with(", 3857)) AND "), "{mercator}");
         // Another projection, or an unconstrained column: no prefilter.
         assert_eq!(bbox_prefilter("geom", Some(27700)), "");
         assert_eq!(bbox_prefilter("geom", None), "");
