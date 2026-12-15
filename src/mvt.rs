@@ -39,15 +39,40 @@ pub fn encode_tile(
 
 /// Encode a set of features into a gzipped MVT tile with layer-specific config
 /// for geometry simplification and property filtering
+#[cfg(test)]
 pub fn encode_tile_with_config(
     tile_coord: &TileCoord,
     features_by_layer: &HashMap<String, Vec<FeatureData>>,
     layer_configs: &HashMap<String, &LayerConfig>,
 ) -> Result<Vec<u8>> {
+    let tile = encode_tile_layers(
+        tile_coord,
+        features_by_layer,
+        layer_configs,
+        &HashSet::new(),
+    )?;
+    match tile {
+        Some(data) => Ok(data),
+        None => gzip_tile(Tile { layers: Vec::new() }),
+    }
+}
+
+/// Encode features into a gzipped MVT tile, or `None` when no feature is
+/// left to draw. In the `reduced` tile layers, lines and polygons under one
+/// tile unit both wide and tall are dropped, and the rest are simplified to the
+/// tile's resolution unless the layer sets `simplify_tolerance` (Tippecanoe's
+/// tiny-polygon reduction and default simplification, approximately).
+pub fn encode_tile_layers(
+    tile_coord: &TileCoord,
+    features_by_layer: &HashMap<String, Vec<FeatureData>>,
+    layer_configs: &HashMap<String, &LayerConfig>,
+    reduced: &HashSet<String>,
+) -> Result<Option<Vec<u8>>> {
     let mut layers = Vec::new();
 
     for (layer_name, features) in features_by_layer {
         let layer_cfg = layer_configs.get(layer_name.as_str()).copied();
+        let reduce = reduced.contains(layer_name.as_str());
 
         // Compute excluded properties for this zoom level
         let excluded_props = compute_excluded_properties(layer_cfg, tile_coord.z);
@@ -59,16 +84,26 @@ pub fn encode_tile_with_config(
         let mut mvt_features: Vec<Feature> = Vec::new();
 
         for feature in features {
-            // Apply geometry simplification if configured
-            let geometry =
-                if let Some(tolerance) = simplification_tolerance(layer_cfg, tile_coord.z) {
-                    let simplified = simplify_geometry(&feature.geometry, tolerance);
-                    encode_geometry(&simplified, tile_coord)?
-                } else {
-                    encode_geometry(&feature.geometry, tile_coord)?
-                };
-
             let geom_type = detect_geom_type(&feature.geometry);
+            let lines_or_polygons = matches!(geom_type, GeomType::Linestring | GeomType::Polygon);
+            let configured = simplification_tolerance(layer_cfg, tile_coord.z);
+            // Reduced layers drop parts under a tile unit, and simplify the
+            // rest to one unless the layer configures its own tolerance.
+            let reduced_geometry = if reduce && lines_or_polygons {
+                match reduce_geometry(&feature.geometry, tile_coord, configured.is_none()) {
+                    Some(g) => Some(g),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            let source_geometry = reduced_geometry.as_ref().unwrap_or(&feature.geometry);
+            let geometry = if let Some(tolerance) = configured {
+                let simplified = simplify_geometry(source_geometry, tolerance);
+                encode_geometry(&simplified, tile_coord)?
+            } else {
+                encode_geometry(source_geometry, tile_coord)?
+            };
 
             if geometry.is_empty() {
                 continue;
@@ -118,18 +153,168 @@ pub fn encode_tile_with_config(
         }
     }
 
-    let tile = Tile { layers };
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(gzip_tile(Tile { layers })?))
+}
 
-    // Encode to protobuf
+/// Protobuf-encode and gzip a tile.
+fn gzip_tile(tile: Tile) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     tile.encode(&mut buf)?;
-
-    // Gzip compress
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&buf)?;
-    let compressed = encoder.finish()?;
+    Ok(encoder.finish()?)
+}
 
-    Ok(compressed)
+/// Whether the geometry's bounding box is under one tile unit (1/4096 of
+/// the tile) both wide and tall, so it would draw as at most a unit.
+fn is_tiny(geometry: &JsonValue, tile_coord: &TileCoord) -> bool {
+    fn visit(coords: &JsonValue, bbox: &mut [f64; 4]) {
+        let Some(items) = coords.as_array() else {
+            return;
+        };
+        if let (Some(lon), Some(lat)) = (
+            items.first().and_then(JsonValue::as_f64),
+            items.get(1).and_then(JsonValue::as_f64),
+        ) {
+            *bbox = [
+                bbox[0].min(lon),
+                bbox[1].min(lat),
+                bbox[2].max(lon),
+                bbox[3].max(lat),
+            ];
+            return;
+        }
+        items.iter().for_each(|c| visit(c, bbox));
+    }
+    let mut bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    visit(&geometry["coordinates"], &mut bbox);
+    if bbox[0] > bbox[2] {
+        return false;
+    }
+    let b = tile_coord.bounds();
+    let unit = f64::from(EXTENT);
+    let wide = (bbox[2] - bbox[0]) / (b.max_lon - b.min_lon) * unit;
+    let tall = (bbox[3] - bbox[1]) / (b.max_lat - b.min_lat) * unit;
+    wide < 1.0 && tall < 1.0
+}
+
+/// Web Mercator y of a latitude, in degrees-equivalent units (so x and y
+/// share a scale: one tile unit at zoom z is `360 / 2^z / 4096` in both).
+fn mercator_y(lat: f64) -> f64 {
+    let lat = lat.clamp(-85.051_128_78, 85.051_128_78).to_radians();
+    (std::f64::consts::FRAC_PI_4 + lat / 2.0)
+        .tan()
+        .ln()
+        .to_degrees()
+}
+
+fn mercator_lat(y: f64) -> f64 {
+    (2.0 * y.to_radians().exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees()
+}
+
+/// Apply `f` to every position of a GeoJSON coordinates array.
+fn map_positions(coords: &JsonValue, f: &dyn Fn(f64, f64) -> (f64, f64)) -> JsonValue {
+    let Some(items) = coords.as_array() else {
+        return coords.clone();
+    };
+    if let (Some(x), Some(y)) = (
+        items.first().and_then(JsonValue::as_f64),
+        items.get(1).and_then(JsonValue::as_f64),
+    ) {
+        let (x, y) = f(x, y);
+        return serde_json::json!([x, y]);
+    }
+    JsonValue::Array(items.iter().map(|c| map_positions(c, f)).collect())
+}
+
+/// One line or polygon (`kind` "LineString" or "Polygon") reduced for a
+/// tile: `None` when it is under a tile unit, else its coordinates,
+/// simplified to one tile unit when `simplify`. Simplification runs in Web
+/// Mercator with a tolerance that depends only on the zoom, so the same
+/// shape comes out in every tile it crosses and shared edges stay shared.
+/// A ring or line that simplification would break is kept as it was.
+fn reduce_part(
+    kind: &str,
+    coords: &JsonValue,
+    tile_coord: &TileCoord,
+    simplify: bool,
+) -> Option<JsonValue> {
+    let part = serde_json::json!({"type": kind, "coordinates": coords});
+    if is_tiny(&part, tile_coord) {
+        return None;
+    }
+    if !simplify {
+        return Some(coords.clone());
+    }
+    let unit = 360.0 / f64::from(1u32 << tile_coord.z.min(30)) / f64::from(EXTENT);
+    let projected = serde_json::json!({
+        "type": kind,
+        "coordinates": map_positions(coords, &|x, y| (x, mercator_y(y))),
+    });
+    let simplified = simplify_geometry(&projected, unit);
+    let back = map_positions(&simplified["coordinates"], &|x, y| (x, mercator_lat(y)));
+    let candidate = serde_json::json!({"type": kind, "coordinates": back});
+    Some(if rings_intact(&candidate) {
+        candidate["coordinates"].clone()
+    } else {
+        coords.clone()
+    })
+}
+
+/// A line or polygon geometry reduced for a tile (see [`reduce_part`]), part
+/// by part for multi-geometries; `None` when no part is left.
+fn reduce_geometry(
+    geometry: &JsonValue,
+    tile_coord: &TileCoord,
+    simplify: bool,
+) -> Option<JsonValue> {
+    let kind = geometry.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let coords = &geometry["coordinates"];
+    let single = match kind {
+        "MultiLineString" => "LineString",
+        "MultiPolygon" => "Polygon",
+        "LineString" | "Polygon" => {
+            let reduced = reduce_part(kind, coords, tile_coord, simplify)?;
+            return Some(serde_json::json!({"type": kind, "coordinates": reduced}));
+        }
+        _ => return Some(geometry.clone()),
+    };
+    let parts: Vec<JsonValue> = coords
+        .as_array()?
+        .iter()
+        .filter_map(|part| reduce_part(single, part, tile_coord, simplify))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({"type": kind, "coordinates": parts}))
+}
+
+/// Whether simplification left every polygon ring a ring (4+ positions) and
+/// every line a line (2+); otherwise the unsimplified geometry is drawn.
+fn rings_intact(geometry: &JsonValue) -> bool {
+    let len = |c: &JsonValue| c.as_array().map_or(0, Vec::len);
+    let all = |c: &JsonValue, f: &dyn Fn(&JsonValue) -> bool| {
+        c.as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(f))
+    };
+    let polygon = |p: &JsonValue| all(p, &|ring| len(ring) >= 4);
+    let coords = &geometry["coordinates"];
+    match geometry.get("type").and_then(|t| t.as_str()) {
+        Some("LineString") => len(coords) >= 2,
+        Some("MultiLineString") => all(coords, &|l| len(l) >= 2),
+        Some("Polygon") => polygon(coords),
+        Some("MultiPolygon") => all(coords, &polygon),
+        _ => true,
+    }
 }
 
 /// Compute the simplification tolerance for a given zoom level
@@ -481,6 +666,7 @@ fn json_to_mvt_value(v: &JsonValue) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Read;
 
     // --- zigzag tests ---
 
@@ -738,6 +924,8 @@ mod tests {
             filter: None,
             geometry_columns: None,
             simplify_tolerance: None,
+            drop_rate: None,
+            reduce_low_zooms: None,
             property_rules: Some(vec![PropertyRule {
                 below_zoom: 10,
                 exclude: vec!["description".to_string(), "metadata".to_string()],
@@ -782,6 +970,8 @@ mod tests {
             filter: None,
             geometry_columns: None,
             simplify_tolerance: None,
+            drop_rate: None,
+            reduce_low_zooms: None,
             property_rules: Some(vec![PropertyRule {
                 below_zoom: 10,
                 exclude: vec!["description".to_string(), "metadata".to_string()],
@@ -807,6 +997,188 @@ mod tests {
         // Verify it's valid gzip
         assert_eq!(result[0], 0x1f);
         assert_eq!(result[1], 0x8b);
+    }
+
+    // --- low-zoom reduction ---
+
+    fn square_at(lon: f64, lat: f64, d: f64) -> JsonValue {
+        json!({"type": "Polygon", "coordinates": [[
+            [lon - d, lat - d], [lon + d, lat - d], [lon + d, lat + d], [lon - d, lat + d], [lon - d, lat - d]
+        ]]})
+    }
+
+    #[test]
+    fn tiny_means_under_one_unit_both_ways() {
+        let z5 = TileCoord { z: 5, x: 16, y: 10 };
+        let c = z5.bounds();
+        let (lon, lat) = ((c.min_lon + c.max_lon) / 2.0, (c.min_lat + c.max_lat) / 2.0);
+        // A unit at z5 is 11.25 / 4096 = 0.0027 degrees of longitude, and
+        // 1/4096 of the tile's (smaller) span of latitude.
+        let (ux, uy) = (
+            (c.max_lon - c.min_lon) / 4096.0,
+            (c.max_lat - c.min_lat) / 4096.0,
+        );
+        let rect = |lon: f64, lat: f64, units: f64| {
+            let (dx, dy) = (ux * units / 2.0, uy * units / 2.0);
+            json!({"type": "Polygon", "coordinates": [[
+                [lon - dx, lat - dy], [lon + dx, lat - dy], [lon + dx, lat + dy], [lon - dx, lat + dy], [lon - dx, lat - dy]
+            ]]})
+        };
+        let unit = ux;
+        assert!(is_tiny(&rect(lon, lat, 0.8), &z5));
+        // Straddling a unit boundary doesn't make it bigger.
+        let edge = c.min_lon + ux * 100.0;
+        assert!(is_tiny(&rect(edge, lat, 0.8), &z5));
+        assert!(!is_tiny(&rect(lon, lat, 1.2), &z5));
+        // One unit long in one direction is enough to keep it.
+        let line =
+            json!({"type": "LineString", "coordinates": [[lon, lat], [lon + unit * 1.5, lat]]});
+        assert!(!is_tiny(&line, &z5));
+        let short =
+            json!({"type": "LineString", "coordinates": [[lon, lat], [lon + unit * 0.5, lat]]});
+        assert!(is_tiny(&short, &z5));
+    }
+
+    #[test]
+    fn reduced_layers_drop_tiny_polygons_and_report_empty_tiles() {
+        let tile = TileCoord { z: 5, x: 16, y: 10 };
+        let c = tile.bounds();
+        let (lon, lat) = ((c.min_lon + c.max_lon) / 2.0, (c.min_lat + c.max_lat) / 2.0);
+        let tiny = make_feature(square_at(lon + 0.0001, lat + 0.0001, 0.00002));
+        let big = make_feature(square_at(lon, lat, 0.5));
+        let mut features = HashMap::new();
+        features.insert("lots".to_string(), vec![tiny.clone()]);
+        let reduced: HashSet<String> = ["lots".to_string()].into();
+        let none = HashMap::new();
+        // Only a tiny polygon: nothing to draw.
+        assert!(encode_tile_layers(&tile, &features, &none, &reduced)
+            .unwrap()
+            .is_none());
+        // Not reduced: drawn as before.
+        assert!(encode_tile_layers(&tile, &features, &none, &HashSet::new())
+            .unwrap()
+            .is_some());
+        // With a real polygon next to it, only that one is drawn.
+        features.insert("lots".to_string(), vec![tiny, big]);
+        let data = encode_tile_layers(&tile, &features, &none, &reduced)
+            .unwrap()
+            .unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(data.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        let decoded = Tile::decode(raw.as_slice()).unwrap();
+        assert_eq!(decoded.layers[0].features.len(), 1);
+    }
+
+    #[test]
+    fn simplified_rings_fall_back_when_they_collapse() {
+        assert!(rings_intact(&square_at(0.0, 0.0, 1.0)));
+        let degenerate = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0], [0.0, 0.0]]]});
+        assert!(!rings_intact(&degenerate));
+        let multi = json!({"type": "MultiPolygon", "coordinates": [
+            square_at(0.0, 0.0, 1.0)["coordinates"].clone(),
+            [[[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]
+        ]});
+        assert!(!rings_intact(&multi));
+        let line = json!({"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]});
+        assert!(rings_intact(&line));
+    }
+
+    #[test]
+    fn multi_geometries_lose_only_their_tiny_parts() {
+        let tile = TileCoord { z: 5, x: 16, y: 10 };
+        let c = tile.bounds();
+        let (lon, lat) = ((c.min_lon + c.max_lon) / 2.0, (c.min_lat + c.max_lat) / 2.0);
+        let part = |d: f64| square_at(lon, lat, d)["coordinates"].clone();
+        let multi = json!({"type": "MultiPolygon", "coordinates": [part(0.5), part(0.00001)]});
+        let reduced = reduce_geometry(&multi, &tile, true).unwrap();
+        assert_eq!(
+            reduced["coordinates"].as_array().unwrap().len(),
+            1,
+            "{reduced}"
+        );
+        let all_tiny =
+            json!({"type": "MultiPolygon", "coordinates": [part(0.00001), part(0.00002)]});
+        assert!(reduce_geometry(&all_tiny, &tile, true).is_none());
+    }
+
+    #[test]
+    fn simplification_is_the_same_in_every_tile_it_crosses() {
+        // A wiggly line from one z4 tile row into the next: both tiles must
+        // draw the same simplified line, or their shared edge cracks.
+        let coords: Vec<JsonValue> = (0..400)
+            .map(|i| json!([10.0 + (i % 2) as f64 * 0.003, 30.0 + i as f64 * 0.1]))
+            .collect();
+        let line = json!({"type": "LineString", "coordinates": coords});
+        let south = tiles_at(30.0);
+        let north = tiles_at(60.0);
+        assert_ne!(south.y, north.y);
+        let a = reduce_geometry(&line, &south, true).unwrap();
+        let b = reduce_geometry(&line, &north, true).unwrap();
+        assert_eq!(a, b);
+        assert!(a["coordinates"].as_array().unwrap().len() < 400);
+    }
+
+    fn tiles_at(lat: f64) -> TileCoord {
+        let b = crate::postgis::Bounds {
+            min_lon: 10.0,
+            min_lat: lat,
+            max_lon: 10.0,
+            max_lat: lat,
+        };
+        crate::tiles::tiles_for_bounds(&b, 4, 4).remove(0)
+    }
+
+    #[test]
+    fn mercator_round_trips() {
+        for lat in [-80.0, -45.5, 0.0, 12.25, 60.0, 85.0] {
+            assert!((mercator_lat(mercator_y(lat)) - lat).abs() < 1e-9, "{lat}");
+        }
+    }
+
+    #[test]
+    fn reduced_layers_simplify_to_a_tile_unit() {
+        let tile = TileCoord { z: 3, x: 4, y: 2 };
+        let c = tile.bounds();
+        let lat = (c.min_lat + c.max_lat) / 2.0;
+        // A line of 2,000 nearly collinear points across the tile.
+        let coords: Vec<JsonValue> = (0..2000)
+            .map(|i| {
+                let t = i as f64 / 1999.0;
+                json!([
+                    c.min_lon + t * (c.max_lon - c.min_lon),
+                    lat + (i % 2) as f64 * 1e-6
+                ])
+            })
+            .collect();
+        let line = make_feature(json!({"type": "LineString", "coordinates": coords}));
+        let features: HashMap<String, Vec<FeatureData>> =
+            [("roads".to_string(), vec![line])].into();
+        let reduced: HashSet<String> = ["roads".to_string()].into();
+        let none = HashMap::new();
+        let geometry_len = |data: Vec<u8>| {
+            let mut raw = Vec::new();
+            flate2::read::GzDecoder::new(data.as_slice())
+                .read_to_end(&mut raw)
+                .unwrap();
+            Tile::decode(raw.as_slice()).unwrap().layers[0].features[0]
+                .geometry
+                .len()
+        };
+        let small = geometry_len(
+            encode_tile_layers(&tile, &features, &none, &reduced)
+                .unwrap()
+                .unwrap(),
+        );
+        let full = geometry_len(
+            encode_tile_layers(&tile, &features, &none, &HashSet::new())
+                .unwrap()
+                .unwrap(),
+        );
+        // Within a unit of a straight line: just the two ends survive.
+        assert!(small < 10, "{small} commands");
+        assert!(full > 3000, "{full} commands");
     }
 
     // --- geometry encoding tests ---
@@ -1038,6 +1410,8 @@ mod tests {
             filter: None,
             geometry_columns: None,
             simplify_tolerance: None,
+            drop_rate: None,
+            reduce_low_zooms: None,
             property_rules: None,
             generate_label_points: false,
             generate_boundary_lines: false,
@@ -1062,6 +1436,8 @@ mod tests {
             filter: None,
             geometry_columns: None,
             simplify_tolerance: Some(0.001),
+            drop_rate: None,
+            reduce_low_zooms: None,
             property_rules: None,
             generate_label_points: false,
             generate_boundary_lines: false,
@@ -1126,6 +1502,8 @@ mod tests {
             filter: None,
             geometry_columns: None,
             simplify_tolerance: None,
+            drop_rate: None,
+            reduce_low_zooms: None,
             property_rules: Some(vec![
                 PropertyRule {
                     below_zoom: 5,
@@ -1172,6 +1550,8 @@ mod tests {
             filter: None,
             geometry_columns: None,
             simplify_tolerance: None,
+            drop_rate: None,
+            reduce_low_zooms: None,
             property_rules: None,
             generate_label_points: false,
             generate_boundary_lines: false,

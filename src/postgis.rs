@@ -158,6 +158,56 @@ async fn query_cached(
     }
 }
 
+/// [`query_cached`] for a per-tile query: `$1..$4` are the tile's bounds,
+/// `$5` the point keep fraction when there is one.
+async fn query_tile(
+    client: &deadpool_postgres::Object,
+    query: &str,
+    bounds: &Bounds,
+    point_keep: Option<f64>,
+) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
+    let mut params: Vec<&(dyn ToSql + Sync)> = vec![
+        &bounds.min_lon,
+        &bounds.min_lat,
+        &bounds.max_lon,
+        &bounds.max_lat,
+    ];
+    if let Some(keep) = &point_keep {
+        params.push(keep);
+    }
+    query_cached(client, query, &params).await
+}
+
+/// Where a feature's id falls in [0, 1) for point thinning, as SQL: a point
+/// is kept at a zoom when this is below that zoom's keep fraction. A hash of
+/// the id's text, so ids of any type work (integers, uuids, text), and a
+/// function of the id alone: full generation, on-demand renders and updates
+/// keep the same points, a point kept at one zoom is kept at every deeper
+/// one, and an edit never changes which other points are kept. NULL for a
+/// NULL id. `hashtextextended` is stable across PostgreSQL versions (hash
+/// partitioning depends on it); 53 bits of it fill a float8 exactly.
+pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
+    format!(
+        "(hashtextextended(({id_expr})::text, 0) & 9007199254740991)::float8 / 9007199254740992"
+    )
+}
+
+/// `AND …` keeping the points whose [`point_keep_position_sql`] is below
+/// `$5`, and points without an id. With `geom_col`, rows that aren't points
+/// pass untouched; without it (label points) every row is a point.
+fn point_keep_sql(id_col: &str, geom_col: Option<&str>) -> String {
+    let kept = format!(
+        "COALESCE({} < $5::float8, true)",
+        point_keep_position_sql(&format!(r#""{id_col}""#))
+    );
+    match geom_col {
+        Some(g) => {
+            format!(r#" AND (GeometryType("{g}") NOT IN ('POINT', 'MULTIPOINT') OR {kept})"#)
+        }
+        None => format!(" AND {kept}"),
+    }
+}
+
 impl PostgisReader {
     pub async fn connect(config: &DatabaseConfig) -> Result<Self> {
         let reader = Self::lazy(config)?;
@@ -497,10 +547,14 @@ impl PostgisReader {
     }
 
     /// Get all features intersecting a given tile bounding box
+    ///
+    /// `point_keep` thins the layer's points to that fraction (see
+    /// [`point_keep_position_sql`]); lines and polygons are all returned.
     pub async fn get_features_in_bounds(
         &self,
         layer: &LayerConfig,
         bounds: &Bounds,
+        point_keep: Option<f64>,
     ) -> Result<Vec<FeatureData>> {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
@@ -528,18 +582,11 @@ impl PostgisReader {
         if let Some(ref filter) = layer.filter {
             query.push_str(&format!(" AND ({})", filter));
         }
+        if point_keep.is_some() {
+            query.push_str(&point_keep_sql(id_col, Some(geom_col)));
+        }
 
-        let rows = query_cached(
-            &client,
-            &query,
-            &[
-                &bounds.min_lon,
-                &bounds.min_lat,
-                &bounds.max_lon,
-                &bounds.max_lat,
-            ],
-        )
-        .await?;
+        let rows = query_tile(&client, &query, bounds, point_keep).await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -656,6 +703,7 @@ impl PostgisReader {
         layer: &LayerConfig,
         derived_type: DerivedGeomType,
         bounds: &Bounds,
+        point_keep: Option<f64>,
     ) -> Result<Vec<FeatureData>> {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
@@ -692,18 +740,13 @@ impl PostgisReader {
         if let Some(ref filter) = layer.filter {
             query.push_str(&format!(" AND ({})", filter));
         }
+        // Label points thin like the layer's points; boundaries are lines.
+        let point_keep = point_keep.filter(|_| derived_type == DerivedGeomType::LabelPoint);
+        if point_keep.is_some() {
+            query.push_str(&point_keep_sql(id_col, None));
+        }
 
-        let rows = query_cached(
-            &client,
-            &query,
-            &[
-                &bounds.min_lon,
-                &bounds.min_lat,
-                &bounds.max_lon,
-                &bounds.max_lat,
-            ],
-        )
-        .await?;
+        let rows = query_tile(&client, &query, bounds, point_keep).await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -853,6 +896,22 @@ pub struct FeatureData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_keep_sql_only_thins_points() {
+        let sql = point_keep_sql("gid", Some("geom"));
+        assert!(
+            sql.starts_with(" AND (GeometryType(\"geom\") NOT IN ('POINT', 'MULTIPOINT') OR "),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"hashtextextended(("gid")::text, 0)"#),
+            "{sql}"
+        );
+        // A point without an id is kept.
+        assert!(sql.ends_with("< $5::float8, true))"), "{sql}");
+        assert!(point_keep_sql("gid", None).ends_with("< $5::float8, true)"));
+    }
 
     #[test]
     fn prefilter_only_for_srids_with_an_exact_envelope() {

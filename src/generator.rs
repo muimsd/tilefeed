@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use futures_util::stream::{self, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tracing::info;
 
 use crate::config::{DerivedGeomType, GenerationBackend, LayerConfig, SourceConfig, TileLayer};
@@ -89,17 +89,45 @@ pub async fn render_tile(
     reader: &PostgisReader,
     tile: &TileCoord,
 ) -> Result<Option<Vec<u8>>> {
-    let features = fetch_tile_features(reader, tile, &source.tile_layers_at_zoom(tile.z)).await?;
+    let tile_layers = source.tile_layers_at_zoom(tile.z);
+    let features = fetch_tile_features(reader, tile, &tile_layers).await?;
     if features.is_empty() {
         return Ok(None);
     }
     let layer_configs: HashMap<String, &LayerConfig> =
         source.layers.iter().map(|l| (l.name.clone(), l)).collect();
-    Ok(Some(mvt::encode_tile_with_config(
+    mvt::encode_tile_layers(
         tile,
         &features,
         &layer_configs,
-    )?))
+        &reduced_layers(&tile_layers),
+    )
+}
+
+/// Names of the tile layers whose tiny lines and polygons are dropped
+/// (and the rest simplified) at this zoom.
+fn reduced_layers(tile_layers: &[TileLayer<'_>]) -> HashSet<String> {
+    tile_layers
+        .iter()
+        .filter(|tl| tl.reduce)
+        .map(|tl| tl.name.clone())
+        .collect()
+}
+
+/// Whether any of the tile's layers has a row in it before point thinning.
+/// Thinning can empty a tile whose children still hold points, so the walk
+/// must not decide where to descend from the thinned rows alone.
+async fn has_unthinned_features(
+    reader: &PostgisReader,
+    tile_layers: &[TileLayer<'_>],
+    tile: &TileCoord,
+) -> Result<bool> {
+    let thinned: Vec<&LayerConfig> = tile_layers
+        .iter()
+        .filter(|tl| tl.derived.is_none() && tl.point_keep.is_some())
+        .map(|tl| tl.layer)
+        .collect();
+    any_layer_has_features(reader, &thinned, tile).await
 }
 
 /// Record a source's full generation (at startup or after a watched file
@@ -513,19 +541,21 @@ async fn generate_with_native(source: &SourceConfig, reader: &PostgisReader) -> 
             .filter(|l| source.layer_zoom_range(l).0 > z)
             .collect();
         let (active, pending) = (&active, &pending);
+        let reduced = reduced_layers(active);
+        let reduced = &reduced;
         let mut results = stream::iter(level.into_iter().map(|tile| async move {
             let features = fetch_tile_features(reader, &tile, active).await?;
             let encoded = if features.is_empty() {
                 None
             } else {
-                Some(mvt::encode_tile_with_config(
-                    &tile,
-                    &features,
-                    layer_configs,
-                )?)
+                mvt::encode_tile_layers(&tile, &features, layer_configs, reduced)?
             };
-            let expand =
-                encoded.is_some() || any_layer_has_features(reader, pending, &tile).await?;
+            // Descend wherever there is data, whether or not thinning left
+            // any of it in this tile: rows came back (even if every one was
+            // reduced away), thinned points exist, or a deeper layer starts.
+            let expand = !features.is_empty()
+                || has_unthinned_features(reader, active, &tile).await?
+                || any_layer_has_features(reader, pending, &tile).await?;
             Ok::<_, anyhow::Error>((tile, encoded, expand))
         }))
         .buffer_unordered(concurrency);
@@ -579,10 +609,14 @@ async fn fetch_tile_features(
 
     for tl in tile_layers {
         let features = match tl.derived {
-            None => reader.get_features_in_bounds(tl.layer, &bounds).await?,
+            None => {
+                reader
+                    .get_features_in_bounds(tl.layer, &bounds, tl.point_keep)
+                    .await?
+            }
             Some(derived) => {
                 reader
-                    .get_derived_features_in_bounds(tl.layer, derived, &bounds)
+                    .get_derived_features_in_bounds(tl.layer, derived, &bounds, tl.point_keep)
                     .await?
             }
         };
