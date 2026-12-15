@@ -35,10 +35,12 @@ Sources: `points` (z0–`BENCH_MAX_ZOOM`, default 12), `parcels_4326` and
 `parcels_3857` (z6–`BENCH_MAX_ZOOM`). `BENCH_POOL` sets `pool_size` (default 4).
 
 To compare two builds, run each with its own label and the same `BENCH_OUT`,
-then check the native tiles are identical:
+then check the native tiles hold the same features. `tilefeed diff` compares
+bytes, so features in another order count as a change there; `compare.py`
+decodes each tile and ignores feature order:
 
 ```bash
-target/release/tilefeed diff /tmp/bench/main-native-points.mbtiles /tmp/bench/mine-native-points.mbtiles
+python3 bench/compare.py /tmp/bench/main-native-points.mbtiles /tmp/bench/mine-native-points.mbtiles
 ```
 
 The database runs on the same machine, so round trips are almost free; against

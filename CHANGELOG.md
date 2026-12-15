@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Per-tile queries use the spatial index.** Native generation, on-demand renders and incremental updates query PostGIS once per tile, and that query wrapped the geometry column in `ST_Transform`, so PostgreSQL scanned the whole table for every tile. A column declared as `geometry(…, 4326)` or `geometry(…, 3857)` now gets an `&&` prefilter on the bare column in front of the exact test, which the GiST index answers; the tiles are byte-identical. Other SRIDs and unconstrained `geometry` columns are queried as before. The per-tile statements are also prepared once per connection instead of planned on every tile. `bench/` times a full generation against main and Tippecanoe.
+- **Per-tile queries use the spatial index.** Native generation, on-demand renders and incremental updates query PostGIS once per tile, and that query wrapped the geometry column in `ST_Transform`, so PostgreSQL scanned the whole table for every tile. A column declared as `geometry(…, 4326)` or `geometry(…, 3857)` now gets an `&&` prefilter on the bare column in front of the exact test, which the GiST index answers; tiles hold the same features (their order within a tile follows the index, and was already arbitrary under a parallel scan). Other SRIDs and unconstrained `geometry` columns are queried as before. The per-tile statements are also prepared once per connection instead of planned on every tile. `bench/` times a full generation against main and Tippecanoe.
 
 ### Fixed
 
