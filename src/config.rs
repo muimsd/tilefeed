@@ -675,11 +675,12 @@ impl SourceConfig {
     }
 
     /// The zoom thinning counts down from: `[sources.tippecanoe] base_zoom`,
-    /// else the layer's own `max_zoom`. At and above it every feature is kept.
+    /// else the layer's own `max_zoom`, and never above that: a layer always
+    /// draws every feature at its deepest zoom. At and above it nothing is
+    /// thinned.
     pub fn base_zoom(&self, layer: &LayerConfig) -> u8 {
-        self.tippecanoe
-            .base_zoom
-            .unwrap_or(self.layer_zoom_range(layer).1)
+        let max = self.layer_zoom_range(layer).1;
+        self.tippecanoe.base_zoom.map_or(max, |b| b.min(max))
     }
 
     /// Fraction of a layer's points kept at zoom `z`, `None` for all of them:
@@ -870,14 +871,19 @@ impl AppConfig {
             if source.watch_files.iter().any(|f| f.trim().is_empty()) {
                 anyhow::bail!("source \"{}\": watch_files has an empty path", source.name);
             }
+            let bad_rate = |rate: Option<f64>| rate.is_some_and(|r| !r.is_finite() || r < 0.0);
+            if bad_rate(source.tippecanoe.drop_rate) {
+                anyhow::bail!(
+                    "source \"{}\": [sources.tippecanoe] drop_rate must be a number of at least 0",
+                    source.name
+                );
+            }
             for layer in &source.layers {
-                if let Some(rate) = layer.drop_rate {
-                    if !rate.is_finite() || rate < 0.0 {
-                        anyhow::bail!(
-                            "layer \"{}\": drop_rate must be a number of at least 0 (1 or 0 keeps every point)",
-                            layer.name
-                        );
-                    }
+                if bad_rate(layer.drop_rate) {
+                    anyhow::bail!(
+                        "layer \"{}\": drop_rate must be a number of at least 0 (1 or 0 keeps every point)",
+                        layer.name
+                    );
                 }
             }
         }
@@ -1604,6 +1610,12 @@ table = "roads"
         assert!(source.point_keep_fraction(layer, 3).is_some());
 
         assert!(parse_config(&config_with_layer_zooms("drop_rate = -1")).is_err());
+        assert!(parse_config(&config_with_layer_zooms("drop_rate = nan")).is_err());
+        let source_rate = config_with_layer_zooms("").replace(
+            "[[sources.layers]]",
+            "[sources.tippecanoe]\ndrop_rate = inf\n\n[[sources.layers]]",
+        );
+        assert!(parse_config(&source_rate).is_err());
     }
 
     #[test]
@@ -1615,6 +1627,13 @@ table = "roads"
         assert_eq!(source.point_keep_fraction(&layer, 10), None);
         assert_eq!(source.point_keep_fraction(&layer, 12), None);
         assert_eq!(source.point_keep_fraction(&layer, 8), Some(0.25));
+        // A base zoom past the layer's max_zoom stops at it: the layer still
+        // draws every point at its deepest zoom.
+        source.layers[0].max_zoom = Some(9);
+        let layer = source.layers[0].clone();
+        assert_eq!(source.base_zoom(&layer), 9);
+        assert_eq!(source.point_keep_fraction(&layer, 9), None);
+        source.layers[0].max_zoom = None;
         // The layer's own drop_rate wins.
         source.layers[0].drop_rate = Some(4.0);
         let layer = source.layers[0].clone();

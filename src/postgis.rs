@@ -178,36 +178,33 @@ async fn query_tile(
     query_cached(client, query, &params).await
 }
 
-/// Modulus and multiplier of the id hash behind point thinning: the prime
-/// 2^31 - 1, and the multiplier nearest `KEEP_MOD` times the golden ratio's
-/// fractional part (Fibonacci hashing), so consecutive ids spread evenly
-/// over [0, 1). Both below 2^31, so the product fits a `bigint`.
-const KEEP_MOD: i64 = 2_147_483_647;
-const KEEP_MUL: i64 = 1_327_217_885;
-
-/// Where a feature id falls in [0, 1) for point thinning: a point is kept at
-/// a zoom when this is below that zoom's keep fraction. A function of the id
-/// alone, so full generation, on-demand renders and updates keep the same
-/// points, a point kept at one zoom is kept at every deeper one, and an edit
-/// never changes which other points are kept. PostgreSQL computes it
-/// ([`point_keep_sql`]); this mirror is what the tests check it against.
-#[cfg(test)]
-pub fn point_keep_position(id: i64) -> f64 {
-    ((id % KEEP_MOD + KEEP_MOD) % KEEP_MOD * KEEP_MUL % KEEP_MOD) as f64 / KEEP_MOD as f64
+/// Where a feature's id falls in [0, 1) for point thinning, as SQL: a point
+/// is kept at a zoom when this is below that zoom's keep fraction. A hash of
+/// the id's text, so ids of any type work (integers, uuids, text), and a
+/// function of the id alone: full generation, on-demand renders and updates
+/// keep the same points, a point kept at one zoom is kept at every deeper
+/// one, and an edit never changes which other points are kept. NULL for a
+/// NULL id. `hashtextextended` is stable across PostgreSQL versions (hash
+/// partitioning depends on it); 53 bits of it fill a float8 exactly.
+pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
+    format!(
+        "(hashtextextended(({id_expr})::text, 0) & 9007199254740991)::float8 / 9007199254740992"
+    )
 }
 
-/// `AND …` keeping the points whose [`point_keep_position`] is below `$5`.
-/// With `geom_col`, rows that aren't points pass untouched; without it (label
-/// points) every row is a point.
+/// `AND …` keeping the points whose [`point_keep_position_sql`] is below
+/// `$5`, and points without an id. With `geom_col`, rows that aren't points
+/// pass untouched; without it (label points) every row is a point.
 fn point_keep_sql(id_col: &str, geom_col: Option<&str>) -> String {
-    let position = format!(
-        r#"(("{id_col}"::bigint % {KEEP_MOD} + {KEEP_MOD}) % {KEEP_MOD} * {KEEP_MUL} % {KEEP_MOD})::float8 / {KEEP_MOD}"#
+    let kept = format!(
+        "COALESCE({} < $5::float8, true)",
+        point_keep_position_sql(&format!(r#""{id_col}""#))
     );
     match geom_col {
-        Some(g) => format!(
-            r#" AND (GeometryType("{g}") NOT IN ('POINT', 'MULTIPOINT') OR {position} < $5::float8)"#
-        ),
-        None => format!(" AND {position} < $5::float8"),
+        Some(g) => {
+            format!(r#" AND (GeometryType("{g}") NOT IN ('POINT', 'MULTIPOINT') OR {kept})"#)
+        }
+        None => format!(" AND {kept}"),
     }
 }
 
@@ -552,7 +549,7 @@ impl PostgisReader {
     /// Get all features intersecting a given tile bounding box
     ///
     /// `point_keep` thins the layer's points to that fraction (see
-    /// [`point_keep_position`]); lines and polygons are all returned.
+    /// [`point_keep_position_sql`]); lines and polygons are all returned.
     pub async fn get_features_in_bounds(
         &self,
         layer: &LayerConfig,
@@ -901,37 +898,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn point_keep_position_spreads_ids_evenly() {
-        // Sequential ids, as most tables have: each fraction keeps about its
-        // share, already among the first few hundred ids.
-        for n in [500i64, 100_000] {
-            for keep in [0.4, 0.16, 0.0256, 0.0041] {
-                let kept = (1..=n).filter(|&id| point_keep_position(id) < keep).count();
-                let share = kept as f64 / n as f64;
-                assert!(
-                    (share - keep).abs() < keep * 0.25 + 2.0 / n as f64,
-                    "{kept} of {n} kept at {keep}"
-                );
-            }
-        }
-        // In [0, 1), a function of the id alone, negative and huge ids too.
-        for id in [-5, -1, 0, 1, 2, i64::MAX, i64::MIN + 1] {
-            let p = point_keep_position(id);
-            assert!((0.0..1.0).contains(&p), "{id}: {p}");
-            assert_eq!(p, point_keep_position(id));
-        }
-    }
-
-    #[test]
     fn point_keep_sql_only_thins_points() {
         let sql = point_keep_sql("gid", Some("geom"));
         assert!(
             sql.starts_with(" AND (GeometryType(\"geom\") NOT IN ('POINT', 'MULTIPOINT') OR "),
             "{sql}"
         );
-        assert!(sql.contains(r#""gid"::bigint"#), "{sql}");
-        assert!(sql.ends_with("< $5::float8)"), "{sql}");
-        assert!(point_keep_sql("gid", None).ends_with("< $5::float8"));
+        assert!(
+            sql.contains(r#"hashtextextended(("gid")::text, 0)"#),
+            "{sql}"
+        );
+        // A point without an id is kept.
+        assert!(sql.ends_with("< $5::float8, true))"), "{sql}");
+        assert!(point_keep_sql("gid", None).ends_with("< $5::float8, true)"));
     }
 
     #[test]

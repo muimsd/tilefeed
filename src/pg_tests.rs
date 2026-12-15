@@ -30,7 +30,7 @@ use crate::events::{create_event_bus, TileEvent};
 use crate::generator::{generate_source, render_tile};
 use crate::mbtiles::MbtilesStore;
 use crate::mvt::{is_gzipped, vector_tile::tile::Value, vector_tile::Tile};
-use crate::postgis::{point_keep_position, Bounds, PostgisReader};
+use crate::postgis::{point_keep_position_sql, Bounds, PostgisReader};
 use crate::tiles::{tiles_for_bounds, TileCoord};
 use crate::updater::{start_listener, UpdateOutputs};
 
@@ -992,29 +992,22 @@ async fn compare_prefiltered(
     nonempty
 }
 
-/// Ids from 1 whose keep position is at least `min` (dropped at every zoom
-/// whose keep fraction is below it).
-fn ids_kept_above(min: f64, n: usize) -> Vec<i64> {
-    (1..)
-        .filter(|&id| point_keep_position(id) >= min)
-        .take(n)
-        .collect()
-}
-
-/// PostgreSQL thins points by the same id hash the Rust mirror computes,
-/// lines and polygons pass, and label points thin like points.
+/// PostgreSQL thins points by a hash of the id: each fraction keeps about
+/// its share, a smaller fraction keeps a subset of a larger one, lines and
+/// polygons pass, label points thin like points, uuid ids work and points
+/// without an id are kept.
 #[tokio::test]
-async fn point_thinning_in_sql_matches_the_id_hash() {
+async fn point_thinning_in_sql_keeps_its_share_by_id() {
     let points: Vec<String> = (-3..1500)
         .map(|id| {
             let lon = PARIS.0 + (id as f64) * 1e-5;
             format!("({id}, ST_SetSRID(ST_MakePoint({lon}, {}), 4326))", PARIS.1)
         })
         .collect();
-    let polygons: Vec<String> = (1..300)
+    let polygons: Vec<String> = (1..1000)
         .map(|id| {
-            let lon = PARIS.0 + (id as f64) * 1e-4;
-            format!("({id}, {})", square(lon, PARIS.1 + 0.01, 0.00002))
+            let lon = PARIS.0 + (id as f64) * 2e-5;
+            format!("({id}, {})", square(lon, PARIS.1 + 0.01, 0.000005))
         })
         .collect();
     let Some(db) = TestDb::new(
@@ -1023,10 +1016,19 @@ async fn point_thinning_in_sql_matches_the_id_hash() {
             "CREATE TABLE things (id int PRIMARY KEY, geom geometry(Geometry, 4326));
              INSERT INTO things VALUES {}, (99999, {});
              CREATE TABLE lots (id int PRIMARY KEY, geom geometry(Polygon, 4326));
-             INSERT INTO lots VALUES {};",
+             INSERT INTO lots VALUES {};
+             CREATE TABLE tagged (gid uuid, name text, geom geometry(Point, 4326));
+             INSERT INTO tagged SELECT md5(i::text)::uuid, 'u' || i,
+                 ST_SetSRID(ST_MakePoint({} + i * 1e-5, {}), 4326) FROM generate_series(1, 1000) i;
+             INSERT INTO tagged SELECT NULL, 'no id', ST_SetSRID(ST_MakePoint({}, {}), 4326)
+                 FROM generate_series(1, 5);",
             points.join(", "),
             square(PARIS.0, PARIS.1, 0.02),
-            polygons.join(", ")
+            polygons.join(", "),
+            PARIS.0,
+            PARIS.1 - 0.01,
+            PARIS.0,
+            PARIS.1 - 0.01,
         ),
         r#"
 [[sources]]
@@ -1048,6 +1050,13 @@ schema = "it_thin_sql"
 table = "lots"
 properties = []
 generate_label_points = true
+
+[[sources.layers]]
+name = "it_ts_tagged"
+schema = "it_thin_sql"
+table = "tagged"
+id_column = "gid"
+properties = ["name"]
 "#,
     )
     .await
@@ -1055,10 +1064,8 @@ generate_label_points = true
         return;
     };
     let reader = db.reader().await;
-    let (things, lots) = (
-        &db.config.sources[0].layers[0],
-        &db.config.sources[0].layers[1],
-    );
+    let layers = &db.config.sources[0].layers;
+    let (things, lots, tagged) = (&layers[0], &layers[1], &layers[2]);
     let area = Bounds {
         min_lon: PARIS.0 - 0.1,
         min_lat: PARIS.1 - 0.1,
@@ -1068,33 +1075,57 @@ generate_label_points = true
     let ids = |features: Vec<crate::postgis::FeatureData>| {
         features.into_iter().map(|f| f.id).collect::<BTreeSet<_>>()
     };
+    let near = |kept: usize, of: usize, keep: f64| {
+        let share = kept as f64 / of as f64;
+        assert!(
+            (share - keep).abs() < keep * 0.3 + 0.005,
+            "kept {kept} of {of} at {keep}"
+        );
+    };
+    let mut wider: Option<BTreeSet<i64>> = None;
     for keep in [0.4, 0.16, 0.0256] {
         let got = ids(reader
             .get_features_in_bounds(things, &area, Some(keep))
             .await
             .unwrap());
-        let mut want: BTreeSet<i64> = (-3..1500)
-            .filter(|&id| point_keep_position(id) < keep)
-            .collect();
-        want.insert(99999); // the polygon
-        assert_eq!(got, want, "points at keep {keep}");
-        let share = (want.len() - 1) as f64 / 1503.0;
-        assert!((share - keep).abs() < 0.02, "kept {share} for {keep}");
-
-        let labels = ids(reader
-            .get_derived_features_in_bounds(lots, DerivedGeomType::LabelPoint, &area, Some(keep))
+        assert!(got.contains(&99999), "the polygon is never thinned");
+        near(got.len() - 1, 1503, keep);
+        if let Some(wider) = &wider {
+            assert!(
+                got.is_subset(wider),
+                "keep {keep} isn't a subset of the larger fraction"
+            );
+        }
+        // The same rows every time.
+        let again = ids(reader
+            .get_features_in_bounds(things, &area, Some(keep))
             .await
             .unwrap());
-        let want: BTreeSet<i64> = (1..300)
-            .filter(|&id| point_keep_position(id) < keep)
-            .collect();
-        assert_eq!(labels, want, "label points at keep {keep}");
-        // The polygons themselves are never thinned.
+        assert_eq!(got, again);
+        wider = Some(got);
+
+        let labels = reader
+            .get_derived_features_in_bounds(lots, DerivedGeomType::LabelPoint, &area, Some(keep))
+            .await
+            .unwrap();
+        near(labels.len(), 999, keep);
         let polys = reader
             .get_features_in_bounds(lots, &area, Some(keep))
             .await
             .unwrap();
-        assert_eq!(polys.len(), 299);
+        assert_eq!(polys.len(), 999, "polygons are never thinned");
+
+        // uuid ids thin too; the five without an id are always kept.
+        let tagged_rows = reader
+            .get_features_in_bounds(tagged, &area, Some(keep))
+            .await
+            .unwrap();
+        let without_id = tagged_rows
+            .iter()
+            .filter(|f| f.properties["name"] == "no id")
+            .count();
+        assert_eq!(without_id, 5, "points without an id at keep {keep}");
+        near(tagged_rows.len() - 5, 1000, keep);
     }
 }
 
@@ -1103,26 +1134,20 @@ generate_label_points = true
 /// until the last zooms. The quadtree walk must still descend to them.
 #[tokio::test]
 async fn thinned_away_features_still_reach_max_zoom() {
-    let ids = ids_kept_above(0.5, 3);
-    let rows: Vec<String> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| {
-            let lon = PARIS.0 + i as f64 * 0.0001;
-            format!(
-                "({id}, 'p{id}', ST_SetSRID(ST_MakePoint({lon}, {}), 4326))",
-                PARIS.1
-            )
-        })
-        .collect();
     let Some(db) = TestDb::new(
         "it_thin_walk",
         &format!(
+            // Three ids kept by no fraction below 0.5, so dropped at z9
+            // (0.4) and above; drawn at z10, the base zoom.
             "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
-             INSERT INTO pts VALUES {};
+             INSERT INTO pts SELECT i, 'p' || i,
+                 ST_SetSRID(ST_MakePoint({} + row_number() OVER (ORDER BY i) * 0.0001, {}), 4326)
+                 FROM generate_series(1, 1000) i WHERE {} >= 0.5 ORDER BY i LIMIT 3;
              CREATE TABLE tiny (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
              INSERT INTO tiny VALUES (1, 'tiny', {});",
-            rows.join(", "),
+            PARIS.0,
+            PARIS.1,
+            point_keep_position_sql("i"),
             square(TOKYO.0, TOKYO.1, 0.00005)
         ),
         r#"

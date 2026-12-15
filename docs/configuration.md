@@ -348,17 +348,25 @@ above it every feature is kept, unchanged.
 
 - **Points** (and label points) are kept with probability `drop_rate^-(base - z)`:
   with the default 2.5, 40% one zoom below the base, 16% two below, and so on. The
-  choice is a hash of the feature id, made in PostgreSQL, so the dropped rows are
-  never transferred. Full generation, on-demand renders and incremental updates
-  keep the same points, a point kept at one zoom is kept at every deeper one, and an
-  edit never changes which other points are kept.
-- **Lines and polygons** whose bounding box is under one tile unit (1/4096 of the
-  tile) both wide and tall are dropped, and the rest are simplified with
-  Douglas-Peucker to one tile unit, unless the layer sets `simplify_tolerance`.
-  Tippecanoe merges tiny polygons into representative squares instead, so its
-  lowest zooms are somewhat smaller.
+  choice is a hash of the feature id (any type: integer, uuid or text), made in
+  PostgreSQL, so the dropped rows are never transferred. Full generation,
+  on-demand renders and incremental updates keep the same points, a point kept at
+  one zoom is kept at every deeper one, and an edit never changes which other
+  points are kept. It assumes ids are unique: rows sharing an id are kept or
+  dropped together. Points without an id are always kept.
+- **Lines and polygons**, part by part for multi-geometries: a part whose bounding
+  box is under one tile unit (1/4096 of the tile) both wide and tall is dropped,
+  and the rest are simplified with Douglas-Peucker to one tile unit, unless the
+  layer sets `simplify_tolerance`. Simplification runs in Web Mercator with a
+  tolerance that depends only on the zoom, so a shape crossing tiles is simplified
+  identically in each and their shared edges line up. Tippecanoe merges tiny
+  polygons into representative squares instead, so its lowest zooms are somewhat
+  smaller.
 - A tile whose features were all thinned away isn't stored, but generation still
   descends into it, so the features appear again at the deeper zooms.
+
+The base zoom never exceeds the layer's own `max_zoom`: a layer always draws every
+feature at its deepest zoom.
 
 `drop_rate = 1` keeps every point; `reduce_low_zooms = false` keeps every line and
 polygon unsimplified.
