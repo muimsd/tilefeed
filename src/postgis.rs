@@ -1,9 +1,14 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use serde_json::Value as JsonValue;
-use tracing::info;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::Row;
+use tracing::{debug, info};
 
 use crate::config::{DatabaseConfig, DerivedGeomType, LayerConfig};
 
@@ -74,9 +79,83 @@ fn properties_sql(layer: &LayerConfig, schema: &str) -> String {
 /// out of Tippecanoe's per-feature object.
 pub type TippecanoeZoom = (Option<u8>, Option<u8>);
 
+/// The declared SRID of each geometry column, by `(schema, table, column)`,
+/// and when it was looked up. `None` when the column has none (an
+/// unconstrained `geometry`).
+type SridCache = Arc<Mutex<HashMap<(String, String, String), (Option<i32>, Instant)>>>;
+
+/// How long a looked-up SRID is trusted. `&&` between geometries of different
+/// SRIDs compares their coordinates without an error, so a column changed to
+/// another SRID (`ALTER … TYPE geometry(…, 3857) USING ST_Transform(…)`)
+/// would get a prefilter in the wrong units and lose rows; this bounds that
+/// to a minute. A full generation also clears the cache
+/// ([`PostgisReader::forget_srids`]).
+const SRID_TTL: Duration = Duration::from_secs(60);
+
+/// Web Mercator's x at ±180°. 3857 geometries beyond it come back from
+/// `ST_Transform` with their longitude wrapped into [-180, 180].
+const MERCATOR_MAX_X: &str = "20037508.342789244";
+
 #[derive(Clone)]
 pub struct PostgisReader {
     pool: Pool,
+    srids: SridCache,
+}
+
+/// An index-usable prefilter for a column whose exact test is
+/// `ST_Intersects(<column in 4326>, ST_MakeEnvelope($1, $2, $3, $4, 4326))`.
+/// That test wraps the column in `ST_Transform`, so on its own PostgreSQL
+/// can't use the column's spatial index and scans the table for every tile.
+///
+/// The prefilter compares the bare column with the envelope in the column's
+/// own SRID. It must keep every row the exact test keeps, so it is only
+/// emitted where the envelope's bounding box in that SRID is exact: 4326
+/// itself, and 3857, where both axes are monotonic functions of longitude
+/// and latitude alone. Other SRIDs (and unconstrained columns, whose rows
+/// may mix SRIDs) get no prefilter and keep the scan.
+///
+/// In 3857, rows reaching past ±180° (x beyond [`MERCATOR_MAX_X`]) are let
+/// through as well, since the exact test sees them wrapped to the other side
+/// of the world; each part is an `&&` the index answers.
+fn bbox_prefilter(col: &str, srid: Option<i32>) -> String {
+    match srid {
+        Some(4326) => format!(r#""{col}" && ST_MakeEnvelope($1, $2, $3, $4, 4326) AND "#),
+        // Clamped short of the poles, where Mercator is infinite; tiles stop
+        // at ±85.0511, and a row beyond reaches them only if its box does.
+        Some(3857) => {
+            let m = MERCATOR_MAX_X;
+            format!(
+                r#"("{col}" && ST_Transform(ST_MakeEnvelope($1, GREATEST($2::float8, -85.06), $3, LEAST($4::float8, 85.06), 4326), 3857) OR "{col}" && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR "{col}" && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857)) AND "#
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// Run a per-tile query through the connection's statement cache, so it is
+/// parsed and planned once per connection instead of once per tile (planning
+/// a PostGIS query takes milliseconds; an indexed tile lookup well under one).
+/// A table altered under a cached statement can fail it with "cached plan
+/// must not change result type", and a statement can go missing on the
+/// server (a pooler that moved the session, `DISCARD ALL`): either way that
+/// statement is dropped and prepared again, once.
+async fn query_cached(
+    client: &deadpool_postgres::Object,
+    query: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
+    let statement = client.prepare_cached(query).await?;
+    match client.query(&statement, params).await {
+        Err(e)
+            if e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED)
+                || e.code() == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) =>
+        {
+            client.statement_cache.remove(query, &[]);
+            let statement = client.prepare_cached(query).await?;
+            client.query(&statement, params).await
+        }
+        result => result,
+    }
 }
 
 impl PostgisReader {
@@ -117,7 +196,68 @@ impl PostgisReader {
             .runtime(Runtime::Tokio1)
             .build()
             .context("Failed to build connection pool")?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            srids: SridCache::default(),
+        })
+    }
+
+    /// Look every column's SRID up again on next use. Called before a full
+    /// generation, which is what picks up a changed table.
+    pub fn forget_srids(&self) {
+        self.srids.lock().unwrap().clear();
+    }
+
+    /// The column's declared SRID, cached for [`SRID_TTL`]. A failed lookup
+    /// isn't cached: it only costs the prefilter for this query.
+    async fn declared_srid(
+        &self,
+        client: &deadpool_postgres::Object,
+        schema: &str,
+        table: &str,
+        column: &str,
+    ) -> Option<i32> {
+        let key = (schema.to_string(), table.to_string(), column.to_string());
+        if let Some((srid, at)) = self.srids.lock().unwrap().get(&key) {
+            if at.elapsed() < SRID_TTL {
+                return *srid;
+            }
+        }
+        let row = client
+            .query_opt(
+                "SELECT srid FROM geometry_columns
+                 WHERE f_table_schema = $1 AND f_table_name = $2 AND f_geometry_column = $3",
+                &[&schema, &table, &column],
+            )
+            .await;
+        match row {
+            Ok(row) => {
+                let srid = row.map(|r| r.get::<_, i32>(0)).filter(|s| *s > 0);
+                self.srids
+                    .lock()
+                    .unwrap()
+                    .insert(key, (srid, Instant::now()));
+                srid
+            }
+            Err(e) => {
+                debug!("SRID lookup for {schema}.{table}.{column} failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// [`bbox_prefilter`] for a layer's column.
+    async fn layer_prefilter(
+        &self,
+        client: &deadpool_postgres::Object,
+        layer: &LayerConfig,
+        column: &str,
+    ) -> String {
+        let schema = layer.schema.as_deref().unwrap_or("public");
+        let srid = self
+            .declared_srid(client, schema, &layer.table, column)
+            .await;
+        bbox_prefilter(column, srid)
     }
 
     /// Export an entire layer as GeoJSON FeatureCollection to a file.
@@ -322,15 +462,17 @@ impl PostgisReader {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
         let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
-        let hits = |col: &str| {
+        let hits = |col: &str, prefilter: &str| {
             format!(
-                r#"("{col}" IS NOT NULL AND ST_Intersects({}, ST_MakeEnvelope($1, $2, $3, $4, 4326)))"#,
+                r#"("{col}" IS NOT NULL AND {prefilter}ST_Intersects({}, ST_MakeEnvelope($1, $2, $3, $4, 4326)))"#,
                 layer.col_4326(col)
             )
         };
-        let mut predicate = hits(geom_col);
+        let geom_prefilter = self.layer_prefilter(&client, layer, geom_col).await;
+        let mut predicate = hits(geom_col, &geom_prefilter);
         if let Some(label_col) = layer.active_label_column() {
-            predicate = format!("({} OR {})", predicate, hits(label_col));
+            let label_prefilter = self.layer_prefilter(&client, layer, label_col).await;
+            predicate = format!("({} OR {})", predicate, hits(label_col, &label_prefilter));
         }
         if let Some(ref filter) = layer.filter {
             predicate = format!("{} AND ({})", predicate, filter);
@@ -339,19 +481,19 @@ impl PostgisReader {
             r#"SELECT EXISTS (SELECT 1 FROM "{schema}"."{table}" WHERE {predicate})"#,
             table = layer.table,
         );
-        let row = client
-            .query_one(
-                &query,
-                &[
-                    &bounds.min_lon,
-                    &bounds.min_lat,
-                    &bounds.max_lon,
-                    &bounds.max_lat,
-                ],
-            )
-            .await
-            .with_context(|| format!("Failed to probe layer '{}'", layer.name))?;
-        Ok(row.get(0))
+        let rows = query_cached(
+            &client,
+            &query,
+            &[
+                &bounds.min_lon,
+                &bounds.min_lat,
+                &bounds.max_lon,
+                &bounds.max_lat,
+            ],
+        )
+        .await
+        .with_context(|| format!("Failed to probe layer '{}'", layer.name))?;
+        Ok(rows[0].get(0))
     }
 
     /// Get all features intersecting a given tile bounding box
@@ -367,6 +509,7 @@ impl PostgisReader {
 
         let props_sql = properties_sql(layer, schema);
         let geom_4326 = layer.col_4326(geom_col);
+        let prefilter = self.layer_prefilter(&client, layer, geom_col).await;
 
         let mut query = format!(
             r#"SELECT
@@ -375,7 +518,7 @@ impl PostgisReader {
                 {props_sql} as properties
             FROM "{schema}"."{table}"
             WHERE "{geom_col}" IS NOT NULL
-              AND ST_Intersects(
+              AND {prefilter}ST_Intersects(
                   {geom_4326},
                   ST_MakeEnvelope($1, $2, $3, $4, 4326)
               )"#,
@@ -386,17 +529,17 @@ impl PostgisReader {
             query.push_str(&format!(" AND ({})", filter));
         }
 
-        let rows = client
-            .query(
-                &query,
-                &[
-                    &bounds.min_lon,
-                    &bounds.min_lat,
-                    &bounds.max_lon,
-                    &bounds.max_lat,
-                ],
-            )
-            .await?;
+        let rows = query_cached(
+            &client,
+            &query,
+            &[
+                &bounds.min_lon,
+                &bounds.min_lat,
+                &bounds.max_lon,
+                &bounds.max_lat,
+            ],
+        )
+        .await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -530,6 +673,7 @@ impl PostgisReader {
         };
         let src_col = layer.derived_source_column(derived_type, geom_col);
         let src_4326 = layer.col_4326(src_col);
+        let prefilter = self.layer_prefilter(&client, layer, src_col).await;
 
         let mut query = format!(
             r#"SELECT
@@ -538,7 +682,7 @@ impl PostgisReader {
                 {props_sql} as properties
             FROM "{schema}"."{table}"
             WHERE "{src_col}" IS NOT NULL
-              AND ST_Intersects(
+              AND {prefilter}ST_Intersects(
                   {src_4326},
                   ST_MakeEnvelope($1, $2, $3, $4, 4326)
               )"#,
@@ -549,17 +693,17 @@ impl PostgisReader {
             query.push_str(&format!(" AND ({})", filter));
         }
 
-        let rows = client
-            .query(
-                &query,
-                &[
-                    &bounds.min_lon,
-                    &bounds.min_lat,
-                    &bounds.max_lon,
-                    &bounds.max_lat,
-                ],
-            )
-            .await?;
+        let rows = query_cached(
+            &client,
+            &query,
+            &[
+                &bounds.min_lon,
+                &bounds.min_lat,
+                &bounds.max_lon,
+                &bounds.max_lat,
+            ],
+        )
+        .await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -709,6 +853,29 @@ pub struct FeatureData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefilter_only_for_srids_with_an_exact_envelope() {
+        assert_eq!(
+            bbox_prefilter("geom", Some(4326)),
+            r#""geom" && ST_MakeEnvelope($1, $2, $3, $4, 4326) AND "#
+        );
+        let mercator = bbox_prefilter("label_geom", Some(3857));
+        assert!(
+            mercator.starts_with(r#"("label_geom" && ST_Transform("#),
+            "{mercator}"
+        );
+        // Rows past ±180° in Mercator pass too: ST_Transform wraps them.
+        assert_eq!(
+            mercator.matches(r#""label_geom" && "#).count(),
+            3,
+            "{mercator}"
+        );
+        assert!(mercator.ends_with(", 3857)) AND "), "{mercator}");
+        // Another projection, or an unconstrained column: no prefilter.
+        assert_eq!(bbox_prefilter("geom", Some(27700)), "");
+        assert_eq!(bbox_prefilter("geom", None), "");
+    }
 
     fn layer(extra: &str) -> LayerConfig {
         let toml = format!("name = \"parks\"\ntable = \"parks\"\n{extra}");

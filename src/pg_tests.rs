@@ -846,6 +846,142 @@ table = "parcels"
         .await;
 }
 
+/// Typed 4326 and 3857 columns get an index-usable `&&` prefilter in front of
+/// the exact test; an unconstrained `geometry` column gets none. The prefilter
+/// must never drop a row: every tile around shapes that straddle tile edges
+/// (and points exactly on them) returns the same rows, and the same probe
+/// answer, with and without it.
+#[tokio::test]
+async fn prefiltered_columns_return_what_the_scan_returns() {
+    // Tile edges at z10 around Paris: a point exactly on a corner, a line and
+    // a polygon across edges, a polygon far from everything.
+    let corner = tile_at(PARIS.0, PARIS.1, 10).bounds();
+    let shapes = [
+        format!(
+            "ST_SetSRID(ST_MakePoint({}, {}), 4326)",
+            corner.min_lon, corner.min_lat
+        ),
+        format!(
+            "ST_SetSRID(ST_MakeLine(ST_MakePoint({}, {}), ST_MakePoint({}, {})), 4326)",
+            PARIS.0 - 0.6,
+            PARIS.1 - 0.4,
+            PARIS.0 + 0.7,
+            PARIS.1 + 0.5
+        ),
+        square(corner.min_lon, corner.max_lat, 0.05),
+        square(TOKYO.0, TOKYO.1, 0.01),
+    ];
+    let rows = |to_srid: &str| {
+        shapes
+            .iter()
+            .enumerate()
+            .map(|(i, g)| format!("({i}, ST_Transform({g}, {to_srid}))"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sql = format!(
+        "CREATE TABLE typed_4326 (id int PRIMARY KEY, geom geometry(Geometry, 4326));
+         CREATE TABLE typed_3857 (id int PRIMARY KEY, geom geometry(Geometry, 3857));
+         CREATE TABLE any_4326 (id int PRIMARY KEY, geom geometry);
+         CREATE TABLE any_3857 (id int PRIMARY KEY, geom geometry);
+         INSERT INTO typed_4326 VALUES {r4326}; INSERT INTO any_4326 VALUES {r4326};
+         INSERT INTO typed_3857 VALUES {r3857}; INSERT INTO any_3857 VALUES {r3857};
+         CREATE INDEX ON typed_4326 USING gist (geom);
+         CREATE INDEX ON typed_3857 USING gist (geom);",
+        r4326 = rows("4326"),
+        r3857 = rows("3857"),
+    );
+    let layer = |name: &str| {
+        format!(
+            "[[sources.layers]]\nname = \"it_pf_{name}\"\nschema = \"it_prefilter\"\ntable = \"{name}\"\nproperties = []\n"
+        )
+    };
+    let sources = format!(
+        "[[sources]]\nname = \"it_prefilter\"\nmbtiles_path = \"{{dir}}/out.mbtiles\"\nmin_zoom = 6\nmax_zoom = 12\ngeneration_backend = \"native\"\n\n{}{}{}{}",
+        layer("typed_4326"),
+        layer("typed_3857"),
+        layer("any_4326"),
+        layer("any_3857")
+    );
+    let Some(db) = TestDb::new("it_prefilter", &sql, &sources).await else {
+        return;
+    };
+    // Past Mercator's x at 180°: `ST_Transform` wraps it to lon -175.85.
+    db.exec(
+        "INSERT INTO it_prefilter.typed_3857 VALUES (10, ST_SetSRID(ST_MakePoint(20500000, 0), 3857));
+         INSERT INTO it_prefilter.any_3857 VALUES (10, ST_SetSRID(ST_MakePoint(20500000, 0), 3857));",
+    )
+    .await;
+    let reader = db.reader().await;
+    let layers = &db.config.sources[0].layers;
+    let areas = [
+        Bounds {
+            min_lon: PARIS.0 - 0.8,
+            min_lat: PARIS.1 - 0.6,
+            max_lon: PARIS.0 + 0.8,
+            max_lat: PARIS.1 + 0.6,
+        },
+        Bounds {
+            min_lon: -176.2,
+            min_lat: -0.3,
+            max_lon: -175.5,
+            max_lat: 0.3,
+        },
+    ];
+    let nonempty = compare_prefiltered(&reader, layers, &areas).await;
+    // The comparison means something only if tiles both hit and missed.
+    assert!(nonempty > 20, "only {nonempty} non-empty tiles");
+    let wrapped = tile_at(-175.85, 0.0, 12).bounds();
+    let hits = reader
+        .get_features_in_bounds(&layers[1], &wrapped)
+        .await
+        .unwrap();
+    assert!(
+        hits.iter().any(|f| f.id == 10),
+        "wrapped 3857 point missing"
+    );
+
+    // A column changed to another SRID is picked up once the cache is
+    // cleared, as a full generation does.
+    db.exec(
+        "ALTER TABLE it_prefilter.typed_4326 ALTER COLUMN geom TYPE geometry(Geometry, 3857)
+             USING ST_Transform(geom, 3857);
+         UPDATE it_prefilter.any_4326 SET geom = ST_Transform(geom, 3857);",
+    )
+    .await;
+    reader.forget_srids();
+    assert!(compare_prefiltered(&reader, layers, &areas[..1]).await > 10);
+}
+
+/// Every tile of `areas` at z6–12: layers 0 and 1 (typed, prefiltered)
+/// return the rows, and probe answers, of layers 2 and 3 (unconstrained
+/// copies). Returns how many comparisons had rows.
+async fn compare_prefiltered(
+    reader: &PostgisReader,
+    layers: &[crate::config::LayerConfig],
+    areas: &[Bounds],
+) -> usize {
+    let ids = |features: Vec<crate::postgis::FeatureData>| {
+        features.into_iter().map(|f| f.id).collect::<BTreeSet<_>>()
+    };
+    let mut nonempty = 0;
+    for tile in areas.iter().flat_map(|a| tiles_for_bounds(a, 6, 12)) {
+        let b = tile.bounds();
+        for (typed, scanned) in [(&layers[0], &layers[2]), (&layers[1], &layers[3])] {
+            let want = ids(reader.get_features_in_bounds(scanned, &b).await.unwrap());
+            let got = ids(reader.get_features_in_bounds(typed, &b).await.unwrap());
+            assert_eq!(got, want, "{} at {tile:?}", typed.table);
+            let probe = reader
+                .layer_has_features_in_bounds(typed, &b)
+                .await
+                .unwrap();
+            assert_eq!(probe, !want.is_empty(), "{} probe at {tile:?}", typed.table);
+            nonempty += usize::from(!want.is_empty());
+        }
+    }
+    nonempty
+}
+
 /// An on-demand source starts empty; tiles are rendered (and stored) when
 /// asked for, updates drop the tiles they touch so the next request renders
 /// the new data, and the first feature of an empty source creates `bounds`.
