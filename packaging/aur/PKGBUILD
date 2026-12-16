@@ -1,6 +1,6 @@
 # Maintainer: muimsd
 pkgname=tilefeed
-pkgver=0.13.1
+pkgver=0.14.0
 pkgrel=1
 pkgdesc="Dynamic vector tiles from PostGIS and GDAL files"
 arch=('x86_64')
@@ -9,7 +9,7 @@ license=('MIT')
 depends=('gcc-libs')
 makedepends=('cargo' 'protobuf')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/muimsd/tilefeed/archive/v$pkgver.tar.gz")
-sha256sums=('ef153872845a4c587f148b6486602eb7117b79d86848f3d631d5f3400f053999')
+sha256sums=('1bfe55a9a81bb3a7dd793fc154faf613e42e847951fc3ca0fd2f6593b2d64cc0')
 
 prepare() {
     cd "$pkgname-$pkgver"
