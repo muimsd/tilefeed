@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-16
+
 ### Added
 
 - **Tiles on demand.** `generation_backend = "on_demand"` generates nothing up front: `serve` renders each tile from PostGIS the first time it is requested and stores it, and updates drop the tiles they touch so the next request renders the new rows. Empty tiles aren't stored, concurrent requests for one tile render it once, and two new metrics (`tilefeed_tiles_rendered_total`, `tilefeed_tile_render_duration_seconds`) count the renders. See [docs/configuration.md](docs/configuration.md#on-demand).
@@ -166,7 +168,8 @@ Initial release.
 - CI with tests on all platforms, clippy, formatting checks, and release builds
 - Local-parks example with end-to-end walkthrough
 
-[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.14.0
 [0.13.1]: https://github.com/muimsd/tilefeed/releases/tag/v0.13.1
 [0.13.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.13.0
 [0.12.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.12.0
