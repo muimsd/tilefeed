@@ -70,13 +70,23 @@ impl TestDb {
     /// `sources` is the `[[sources]]` part of the config; `{dir}` in it is
     /// replaced by a fresh scratch directory. `sql` runs inside `schema`.
     async fn new(schema: &str, sql: &str, sources: &str) -> Option<Self> {
+        Self::new_with_updates(schema, sql, sources, "").await
+    }
+
+    /// `new`, with extra `[updates]` keys (e.g. `channel = "…"`).
+    async fn new_with_updates(
+        schema: &str,
+        sql: &str,
+        sources: &str,
+        updates: &str,
+    ) -> Option<Self> {
         let database = database_toml()?;
         let dir = std::env::temp_dir().join(format!("tilefeed-pg-{schema}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         let toml = format!(
-            "{database}\n[updates]\ndebounce_ms = 50\n\n{}",
+            "{database}\n[updates]\ndebounce_ms = 50\n{updates}\n\n{}",
             sources.replace("{dir}", dir.to_str().unwrap())
         );
         let path = dir.join("config.toml");
@@ -612,6 +622,134 @@ table = "parks"
     listener.abort();
 }
 
+/// With `[updates] channel`, the listener hears only the trigger calls that name
+/// that channel (third argument), so instances sharing a database stay apart.
+#[tokio::test]
+async fn watch_listens_on_its_own_channel() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_chan",
+        &format!(
+            "CREATE TABLE parks (id serial PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks (name, geom) VALUES ('Luxembourg', {sq});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_c_parks', '', 'it_chan_mine');
+             CREATE TABLE elsewhere (id serial PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO elsewhere (name, geom) VALUES ('Other', {sq});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON elsewhere
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_c_parks', '', 'it_chan_other');",
+            sq = square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_chan"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_c_parks"
+schema = "it_chan"
+table = "parks"
+"#,
+        "channel = \"it_chan_mine\"",
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(db.config.updates.channel(), "it_chan_mine");
+    db.generate().await;
+    let (mut rx, listener) = start_watch(&db).await;
+    let areas = first_update(
+        &db,
+        &mut rx,
+        "UPDATE parks SET name = 'Luxembourg' WHERE id = 1",
+    )
+    .await;
+    assert!(!areas.is_empty());
+    // A write announced on another channel never arrives.
+    db.exec("UPDATE elsewhere SET name = 'Changed' WHERE id = 1")
+        .await;
+    let heard = tokio::time::timeout(Duration::from_secs(3), next_update(&mut rx, "it_chan")).await;
+    assert!(heard.is_err(), "heard another channel's notification");
+    // And our own still does.
+    db.exec("UPDATE parks SET name = 'Medicis' WHERE id = 1")
+        .await;
+    next_update(&mut rx, "it_chan").await;
+    assert_eq!(
+        layers_at(&db.store(0), PARIS.0, PARIS.1, 12)["it_c_parks"][0]["name"],
+        "Medicis"
+    );
+    listener.abort();
+}
+
+/// `label_points` with both methods: two point layers per polygon, each with
+/// the polygon's properties, and the centroid of a C shape outside it while the
+/// point on surface stays inside.
+#[tokio::test]
+async fn label_points_list_draws_centroids_and_labels() {
+    // A C opening to the east: its center of mass is in the gap.
+    let (x, y) = PARIS;
+    let c = format!(
+        "ST_GeomFromText('POLYGON(({x0} {y0}, {x1} {y0}, {x1} {ya}, {xa} {ya}, {xa} {yb}, {x1} {yb}, {x1} {y1}, {x0} {y1}, {x0} {y0}))', 4326)",
+        x0 = x - 0.01,
+        x1 = x + 0.01,
+        xa = x - 0.006,
+        y0 = y - 0.01,
+        y1 = y + 0.01,
+        ya = y - 0.006,
+        yb = y + 0.006,
+    );
+    let Some(db) = TestDb::new(
+        "it_lp",
+        &format!(
+            "CREATE TABLE lots (id serial PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+                  INSERT INTO lots (name, geom) VALUES ('C', {c});"
+        ),
+        r#"
+[[sources]]
+name = "it_lp"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_lp_lots"
+schema = "it_lp"
+table = "lots"
+label_points = [
+  { method = "centroid", suffix = "_centroids" },
+  { method = "point_on_surface", suffix = "_labels" },
+]
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let row = db
+        .client
+        .query_one(
+            "SELECT ST_Intersects(geom, ST_Centroid(geom)) AS centroid_inside,
+                    ST_Intersects(geom, ST_PointOnSurface(geom)) AS surface_inside FROM it_lp.lots",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!row.get::<_, bool>("centroid_inside") && row.get::<_, bool>("surface_inside"));
+    // At the deepest zoom (no point thinning) both point layers carry the feature.
+    let tile = layers_at(&db.store(0), x, y, 12);
+    for layer in ["it_lp_lots", "it_lp_lots_centroids", "it_lp_lots_labels"] {
+        let f = tile
+            .get(layer)
+            .unwrap_or_else(|| panic!("no {layer} in {:?}", tile.keys()));
+        assert_eq!(f[0]["name"], "C", "{layer}");
+    }
+}
+
 /// One statement that changes many rows arrives as one batch; every row's new
 /// place is found (in one query per layer) and redrawn.
 #[tokio::test]
@@ -1105,7 +1243,12 @@ properties = ["name"]
         wider = Some(got);
 
         let labels = reader
-            .get_derived_features_in_bounds(lots, DerivedGeomType::LabelPoint, &area, Some(keep))
+            .get_derived_features_in_bounds(
+                lots,
+                DerivedGeomType::LabelPoint(lots.label_point_method),
+                &area,
+                Some(keep),
+            )
             .await
             .unwrap();
         near(labels.len(), 999, keep);

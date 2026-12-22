@@ -134,12 +134,14 @@ async fn run_listener(
         }
     });
 
+    // `validate` allows only plain lowercase identifiers here, so quoting is enough.
+    let channel = config.updates.channel();
     client
-        .execute("LISTEN tile_update", &[])
+        .execute(&format!("LISTEN \"{channel}\""), &[])
         .await
         .context("Failed to LISTEN")?;
 
-    info!("Listening for tile_update notifications on PostgreSQL");
+    info!("Listening for {} notifications on PostgreSQL", channel);
 
     let reader = PostgisReader::connect(&config.database).await?;
     let debounce_ms = config.updates.debounce_ms.unwrap_or(200);

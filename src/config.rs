@@ -111,7 +111,48 @@ pub enum LabelPointMethod {
     Centroid,
 }
 
+/// One derived point layer in `label_points`: how its points are computed and the suffix of its name.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LabelPointSpec {
+    #[serde(default)]
+    pub method: LabelPointMethod,
+    /// Appended to the layer's name: `{name}{suffix}`, e.g. `_centroids`.
+    pub suffix: String,
+}
+
 impl LayerConfig {
+    /// The layer's derived point layers: `label_points` when set, else the single `{name}_labels` layer of
+    /// `generate_label_points`, else none.
+    pub fn label_point_layers(&self) -> Vec<(String, LabelPointMethod)> {
+        if !self.label_points.is_empty() {
+            self.label_points
+                .iter()
+                .map(|p| (format!("{}{}", self.name, p.suffix), p.method))
+                .collect()
+        } else if self.generate_label_points {
+            vec![(format!("{}_labels", self.name), self.label_point_method)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Every layer derived from this one, in encoding order: label points, then the boundary.
+    pub fn derived_layers(&self) -> Vec<(String, DerivedGeomType)> {
+        let mut out: Vec<(String, DerivedGeomType)> = self
+            .label_point_layers()
+            .into_iter()
+            .map(|(name, m)| (name, DerivedGeomType::LabelPoint(m)))
+            .collect();
+        if self.generate_boundary_lines {
+            out.push((
+                format!("{}_boundary", self.name),
+                DerivedGeomType::BoundaryLine,
+            ));
+        }
+        out
+    }
+
     /// SQL expression for this layer's label point, in EPSG:4326.
     /// The column a derived layer's rows are drawn from: `label_point_column`
     /// for label points when set, the geometry column otherwise. Derived
@@ -123,7 +164,7 @@ impl LayerConfig {
         geom_col: &'a str,
     ) -> &'a str {
         match (derived_type, &self.label_point_column) {
-            (DerivedGeomType::LabelPoint, Some(col)) if self.generate_label_points => col,
+            (DerivedGeomType::LabelPoint(_), Some(col)) if self.generate_label_points => col,
             _ => geom_col,
         }
     }
@@ -137,12 +178,12 @@ impl LayerConfig {
         }
     }
 
-    pub fn label_point_sql(&self, geom_col: &str) -> String {
+    pub fn label_point_sql(&self, geom_col: &str, method: LabelPointMethod) -> String {
         if let Some(col) = &self.label_point_column {
             return self.col_4326(col);
         }
         let geom = self.col_4326(geom_col);
-        match self.label_point_method {
+        match method {
             LabelPointMethod::PointOnSurface => format!("ST_PointOnSurface({geom})"),
             LabelPointMethod::Centroid => format!("ST_Centroid({geom})"),
         }
@@ -272,6 +313,11 @@ pub struct LayerConfig {
     /// (e.g. a hand-placed `label_geom`). Overrides `label_point_method`.
     #[serde(default)]
     pub label_point_column: Option<String>,
+    /// Several derived point layers at once, each with its own method and name suffix, e.g.
+    /// `[{ method = "centroid", suffix = "_centroids" }, { method = "point_on_surface", suffix = "_labels" }]`.
+    /// Replaces `generate_label_points`/`label_point_method`; can't be combined with them or `label_point_column`.
+    #[serde(default)]
+    pub label_points: Vec<LabelPointSpec>,
     /// Automatically generate a boundary polyline layer.
     /// Creates a companion layer named `{name}_boundary` with LineString geometry
     /// derived from ST_Boundary of the polygon.
@@ -326,6 +372,20 @@ pub struct UpdateConfig {
     pub listen: Option<bool>,
     /// How often `watch_files` are checked for changes, in seconds (default 5).
     pub file_poll_secs: Option<u64>,
+    /// The PostgreSQL NOTIFY channel to LISTEN on (default `tile_update`). Give each tilefeed instance that shares
+    /// a database its own channel, and pass the same name to `notify_tile_update` as its third argument, so one
+    /// instance's writes don't clear another's tiles.
+    pub channel: Option<String>,
+}
+
+/// The default NOTIFY channel.
+pub const DEFAULT_CHANNEL: &str = "tile_update";
+
+impl UpdateConfig {
+    /// The channel to LISTEN on.
+    pub fn channel(&self) -> &str {
+        self.channel.as_deref().unwrap_or(DEFAULT_CHANNEL)
+    }
 }
 
 impl Default for UpdateConfig {
@@ -335,6 +395,7 @@ impl Default for UpdateConfig {
             worker_concurrency: Some(8),
             listen: None,
             file_poll_secs: None,
+            channel: None,
         }
     }
 }
@@ -598,9 +659,7 @@ impl AppConfig {
     pub fn find_source_for_layer(&self, layer_name: &str) -> Option<&SourceConfig> {
         self.sources.iter().find(|s| {
             s.layers.iter().any(|l| {
-                l.name == layer_name
-                    || (l.generate_label_points && format!("{}_labels", l.name) == layer_name)
-                    || (l.generate_boundary_lines && format!("{}_boundary", l.name) == layer_name)
+                l.name == layer_name || l.derived_layers().iter().any(|(n, _)| n == layer_name)
             })
         })
     }
@@ -658,17 +717,8 @@ impl SourceConfig {
                 reduce,
             };
             out.push(tile_layer(layer.name.clone(), None));
-            if layer.generate_label_points {
-                out.push(tile_layer(
-                    format!("{}_labels", layer.name),
-                    Some(DerivedGeomType::LabelPoint),
-                ));
-            }
-            if layer.generate_boundary_lines {
-                out.push(tile_layer(
-                    format!("{}_boundary", layer.name),
-                    Some(DerivedGeomType::BoundaryLine),
-                ));
+            for (name, derived) in layer.derived_layers() {
+                out.push(tile_layer(name, Some(derived)));
             }
         }
         out
@@ -744,24 +794,17 @@ impl SourceConfig {
     /// Find the parent layer that owns a derived layer (e.g. "parks" for "parks_labels")
     #[cfg(test)]
     pub fn find_parent_layer_for_derived(&self, derived_name: &str) -> Option<&LayerConfig> {
-        self.layers.iter().find(|l| {
-            (l.generate_label_points && format!("{}_labels", l.name) == derived_name)
-                || (l.generate_boundary_lines && format!("{}_boundary", l.name) == derived_name)
-        })
+        self.layers
+            .iter()
+            .find(|l| l.derived_layers().iter().any(|(n, _)| n == derived_name))
     }
 
     /// Get all effective layer names including derived layers
-    #[cfg(test)]
     pub fn all_layer_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for layer in &self.layers {
             names.push(layer.name.clone());
-            if layer.generate_label_points {
-                names.push(format!("{}_labels", layer.name));
-            }
-            if layer.generate_boundary_lines {
-                names.push(format!("{}_boundary", layer.name));
-            }
+            names.extend(layer.derived_layers().into_iter().map(|(n, _)| n));
         }
         names
     }
@@ -785,8 +828,8 @@ pub struct TileLayer<'a> {
 /// Type of derived geometry to generate from a polygon layer
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DerivedGeomType {
-    /// ST_PointOnSurface — centroid point for label placement
-    LabelPoint,
+    /// One point per polygon, computed with the method (or read from `label_point_column`)
+    LabelPoint(LabelPointMethod),
     /// ST_Boundary — polygon boundary as linestring
     BoundaryLine,
 }
@@ -890,9 +933,85 @@ impl AppConfig {
         if self.updates.file_poll_secs == Some(0) {
             anyhow::bail!("[updates] file_poll_secs must be at least 1");
         }
+        if let Some(ch) = &self.updates.channel {
+            // LISTEN takes an identifier, not a parameter: only plain lowercase names, at most 63 bytes.
+            let ok = !ch.is_empty()
+                && ch.len() <= 63
+                && ch.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && ch
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if !ok {
+                anyhow::bail!(
+                    "[updates] channel \"{}\" must be lowercase letters, digits and _ (at most 63, not starting with a digit)",
+                    ch
+                );
+            }
+        }
         check_label_point_columns(self)?;
+        check_label_point_lists(self)?;
+        check_unique_layer_names(self)?;
         Ok(())
     }
+}
+
+/// `label_points`: suffixes are plain, unique per layer, and don't clash with `_boundary`; the list replaces the
+/// single-layer keys rather than mixing with them.
+fn check_label_point_lists(cfg: &AppConfig) -> anyhow::Result<()> {
+    for source in &cfg.sources {
+        for layer in &source.layers {
+            if layer.label_points.is_empty() {
+                continue;
+            }
+            if layer.generate_label_points || layer.label_point_column.is_some() {
+                anyhow::bail!(
+                    "layer \"{}\": use either label_points or generate_label_points/label_point_column, not both",
+                    layer.name
+                );
+            }
+            let mut seen: Vec<&str> = Vec::new();
+            for p in &layer.label_points {
+                let s = p.suffix.as_str();
+                let plain = s.len() >= 2
+                    && s.starts_with('_')
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !plain {
+                    anyhow::bail!(
+                        "layer \"{}\": label_points suffix \"{}\" must start with _ and use only letters, digits and _",
+                        layer.name,
+                        s
+                    );
+                }
+                if seen.contains(&s) || (layer.generate_boundary_lines && s == "_boundary") {
+                    anyhow::bail!(
+                        "layer \"{}\": label_points suffix \"{}\" is used twice",
+                        layer.name,
+                        s
+                    );
+                }
+                seen.push(s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Within a source, every tile layer name (layers and the layers derived from them) is unique: a tile keeps one set of
+/// features per name, and the Tippecanoe export writes one file per name, so a clash silently drops a layer.
+fn check_unique_layer_names(cfg: &AppConfig) -> anyhow::Result<()> {
+    for source in &cfg.sources {
+        let mut seen = std::collections::HashSet::new();
+        for name in source.all_layer_names() {
+            if !seen.insert(name.clone()) {
+                anyhow::bail!(
+                    "source \"{}\": layer name \"{}\" is used twice (derived layers are named {{layer}}_labels, {{layer}}_boundary or {{layer}}{{suffix}})",
+                    source.name,
+                    name
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `label_point_column` is spliced into SQL as a quoted identifier, so only plain identifiers are allowed.
@@ -940,6 +1059,7 @@ mod tests {
             max_zoom: None,
             label_point_method: Default::default(),
             label_point_column: None,
+            label_points: Vec::new(),
         }
     }
 
@@ -1206,7 +1326,7 @@ mod tests {
         let l = parse_layer("");
         assert_eq!(l.label_point_method, LabelPointMethod::PointOnSurface);
         assert_eq!(
-            l.label_point_sql("geom"),
+            l.label_point_sql("geom", l.label_point_method),
             "ST_PointOnSurface(ST_Transform(\"geom\", 4326))"
         );
     }
@@ -1226,7 +1346,7 @@ mod tests {
         );
         // Label points go through the same conversion
         assert!(layer
-            .label_point_sql("geom")
+            .label_point_sql("geom", layer.label_point_method)
             .contains("ST_SetSRID(\"geom\", 3857)"));
     }
 
@@ -1234,7 +1354,7 @@ mod tests {
     fn test_label_point_method_centroid() {
         let l = parse_layer("label_point_method = \"centroid\"");
         assert_eq!(
-            l.label_point_sql("geom"),
+            l.label_point_sql("geom", l.label_point_method),
             "ST_Centroid(ST_Transform(\"geom\", 4326))"
         );
     }
@@ -1244,7 +1364,7 @@ mod tests {
         let l =
             parse_layer("label_point_method = \"centroid\"\nlabel_point_column = \"label_geom\"");
         assert_eq!(
-            l.label_point_sql("geom"),
+            l.label_point_sql("geom", l.label_point_method),
             "ST_Transform(\"label_geom\", 4326)"
         );
     }
@@ -1575,6 +1695,128 @@ table = "roads"
     }
 
     #[test]
+    fn label_points_list_makes_several_point_layers() {
+        let cfg = parse_config(&config_with_layer_zooms(
+            "generate_boundary_lines = true\nlabel_points = [{ method = \"centroid\", suffix = \"_centroids\" }, { suffix = \"_labels\" }]",
+        ))
+        .unwrap();
+        let (source, layer) = (&cfg.sources[0], &cfg.sources[0].layers[0]);
+        assert_eq!(
+            layer.derived_layers(),
+            vec![
+                (
+                    "roads_centroids".to_string(),
+                    DerivedGeomType::LabelPoint(LabelPointMethod::Centroid)
+                ),
+                (
+                    "roads_labels".to_string(),
+                    DerivedGeomType::LabelPoint(LabelPointMethod::PointOnSurface)
+                ),
+                ("roads_boundary".to_string(), DerivedGeomType::BoundaryLine),
+            ]
+        );
+        let names: Vec<String> = source
+            .tile_layers_at_zoom(10)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["roads", "roads_centroids", "roads_labels", "roads_boundary"]
+        );
+        assert_eq!(
+            cfg.find_source_for_layer("roads_centroids")
+                .map(|s| s.name.as_str()),
+            Some("basemap")
+        );
+        let c = layer.label_point_sql("geom", LabelPointMethod::Centroid);
+        assert!(c.starts_with("ST_Centroid("), "{c}");
+    }
+
+    #[test]
+    fn label_points_list_is_validated() {
+        let bad = |extra: &str| {
+            parse_config(&config_with_layer_zooms(extra))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(bad("label_points = [{ suffix = \"centroids\" }]").contains("must start with _"));
+        assert!(bad("label_points = [{ suffix = \"_a;drop\" }]").contains("must start with _"));
+        assert!(bad(
+            "label_points = [{ suffix = \"_x\" }, { method = \"centroid\", suffix = \"_x\" }]"
+        )
+        .contains("used twice"));
+        assert!(
+            bad("generate_boundary_lines = true\nlabel_points = [{ suffix = \"_boundary\" }]")
+                .contains("used twice")
+        );
+        assert!(
+            bad("generate_label_points = true\nlabel_points = [{ suffix = \"_x\" }]")
+                .contains("not both")
+        );
+        assert!(
+            bad("label_point_column = \"lg\"\nlabel_points = [{ suffix = \"_x\" }]")
+                .contains("not both")
+        );
+        // A derived name that's another layer's name, or another layer's derived name.
+        let with_second = |first: &str, second: &str| {
+            parse_config(&format!(
+                "{}\n[[sources.layers]]\nname = \"{second}\"\ntable = \"t2\"\n",
+                config_with_layer_zooms(first)
+            ))
+        };
+        let clash =
+            |r: anyhow::Result<AppConfig>| r.unwrap_err().to_string().contains("is used twice");
+        assert!(clash(with_second(
+            "label_points = [{ suffix = \"_x\" }]",
+            "roads_x"
+        )));
+        assert!(clash(with_second(
+            "generate_label_points = true",
+            "roads_labels"
+        )));
+        assert!(clash(with_second("", "roads")));
+        assert!(with_second("label_points = [{ suffix = \"_x\" }]", "roads_y").is_ok());
+        // The single-layer keys work as before.
+        let cfg = parse_config(&config_with_layer_zooms(
+            "generate_label_points = true\nlabel_point_method = \"centroid\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.sources[0].layers[0].derived_layers(),
+            vec![(
+                "roads_labels".to_string(),
+                DerivedGeomType::LabelPoint(LabelPointMethod::Centroid)
+            )]
+        );
+    }
+
+    #[test]
+    fn updates_channel_defaults_and_is_validated() {
+        let base = config_with_layer_zooms("");
+        assert_eq!(
+            parse_config(&base).unwrap().updates.channel(),
+            "tile_update"
+        );
+        let own = format!("[updates]\nchannel = \"tile_update_3fa2b9\"\n{base}");
+        assert_eq!(
+            parse_config(&own).unwrap().updates.channel(),
+            "tile_update_3fa2b9"
+        );
+        for bad in [
+            "",
+            "Tile",
+            "9x",
+            "a b",
+            "x\\\"; NOTIFY y; --",
+            &"a".repeat(64),
+        ] {
+            let t = format!("[updates]\nchannel = \"{bad}\"\n{base}");
+            assert!(parse_config(&t).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
     fn test_point_keep_fraction_follows_tippecanoes_drop_rate() {
         let cfg = parse_config(&config_with_layer_zooms("")).unwrap();
         let (source, layer) = (&cfg.sources[0], &cfg.sources[0].layers[0]);
@@ -1796,7 +2038,9 @@ table = "roads"
             derived,
             vec![
                 None,
-                Some(DerivedGeomType::LabelPoint),
+                Some(DerivedGeomType::LabelPoint(
+                    LabelPointMethod::PointOnSurface
+                )),
                 Some(DerivedGeomType::BoundaryLine),
                 None
             ]

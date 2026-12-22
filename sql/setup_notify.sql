@@ -5,7 +5,10 @@
 --
 -- Arguments: the layer name (must match `name` in config.toml) and,
 -- optionally, the SRID of geometries stored without one (SRID 0, as
--- OGR_FDW and shp2pgsql without -s leave them); pass the layer's `srid`.
+-- OGR_FDW and shp2pgsql without -s leave them); pass the layer's `srid`,
+-- or '' for none. A third argument names the NOTIFY channel, matching
+-- `[updates] channel` (default tile_update): give each tilefeed instance
+-- that shares a database its own.
 -- Without it, an SRID-0 row's old position is unknown: the notification
 -- carries no old_bounds, so tiles at a moved or deleted feature's old place
 -- are not cleared, but the write itself still succeeds.
@@ -39,7 +42,7 @@ BEGIN
 
         old_geom := OLD.geom;
         IF old_geom IS NOT NULL AND ST_SRID(old_geom) = 0 THEN
-            IF TG_NARGS > 1 THEN
+            IF TG_NARGS > 1 AND TG_ARGV[1] <> '' THEN
                 old_geom := ST_SetSRID(old_geom, TG_ARGV[1]::int);
             ELSE
                 old_geom := NULL;
@@ -60,7 +63,7 @@ BEGIN
         )::TEXT;
     END IF;
 
-    PERFORM pg_notify('tile_update', payload);
+    PERFORM pg_notify(CASE WHEN TG_NARGS > 2 AND TG_ARGV[2] <> '' THEN TG_ARGV[2] ELSE 'tile_update' END, payload);
 
     RETURN NEW;
 END;
@@ -78,6 +81,9 @@ CREATE TRIGGER tile_update_trigger
 -- A table whose geometries have no SRID (0) passes the SRID as a second
 -- argument, matching the layer's `srid`:
 --     EXECUTE FUNCTION notify_tile_update('parcels', '2263');
+
+-- A tilefeed instance with `[updates] channel = "tiles_city_a"`:
+--     EXECUTE FUNCTION notify_tile_update('parcels', '', 'tiles_city_a');
 
 -- To add more tables, just create additional triggers:
 -- DROP TRIGGER IF EXISTS tile_update_trigger ON roads;

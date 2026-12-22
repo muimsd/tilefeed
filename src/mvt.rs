@@ -936,6 +936,7 @@ mod tests {
             max_zoom: None,
             label_point_method: Default::default(),
             label_point_column: None,
+            label_points: Vec::new(),
         };
 
         // At zoom 5 (below 10), properties should be excluded
@@ -982,6 +983,7 @@ mod tests {
             max_zoom: None,
             label_point_method: Default::default(),
             label_point_column: None,
+            label_points: Vec::new(),
         };
 
         let mut features_by_layer = HashMap::new();
@@ -1419,6 +1421,7 @@ mod tests {
             max_zoom: None,
             label_point_method: Default::default(),
             label_point_column: None,
+            label_points: Vec::new(),
         };
         assert_eq!(simplification_tolerance(Some(&cfg), 10), None);
     }
@@ -1445,6 +1448,7 @@ mod tests {
             max_zoom: None,
             label_point_method: Default::default(),
             label_point_column: None,
+            label_points: Vec::new(),
         };
 
         let low_zoom = simplification_tolerance(Some(&cfg), 5).unwrap();
@@ -1520,6 +1524,7 @@ mod tests {
             max_zoom: None,
             label_point_method: Default::default(),
             label_point_column: None,
+            label_points: Vec::new(),
         };
 
         // At zoom 3 (below both thresholds): both excluded
@@ -1559,6 +1564,7 @@ mod tests {
             max_zoom: None,
             label_point_method: Default::default(),
             label_point_column: None,
+            label_points: Vec::new(),
         };
 
         let excluded = compute_excluded_properties(Some(&cfg), 0);
