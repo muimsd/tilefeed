@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Your own NOTIFY channel.** `[updates] channel` sets the channel tilefeed LISTENs on (default `tile_update`), and `notify_tile_update` takes it as an optional third argument (`notify_tile_update('parcels', '', 'tiles_city_a')`; pass `''` as the SRID for none). Instances that share a database each use their own, so one instance's writes no longer clear another's same-named layers. The name is validated (lowercase letters, digits and `_`, at most 63). See [docs/configuration.md](docs/configuration.md).
 - **Several point layers per polygon layer.** `label_points = [{ method = "centroid", suffix = "_centroids" }, { method = "point_on_surface", suffix = "_labels" }]` gives one polygon layer as many derived point layers as listed, each with its own method and name. They're generated, updated, thinned and listed in TileJSON like `{name}_labels`. The single-layer keys (`generate_label_points`, `label_point_method`, `label_point_column`) work as before and can't be combined with the list. See [docs/derived-layers.md](docs/derived-layers.md).
 
+### Changed
+
+- **Clashing layer names are a config error.** Within a source, a layer or derived layer whose name another one already uses (such as a layer `parks_labels` next to `parks` with `generate_label_points`) used to silently replace it in tiles and in the Tippecanoe export. `validate` and startup now reject it.
+
 ## [0.14.0] - 2026-12-16
 
 ### Added

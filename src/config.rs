@@ -800,7 +800,6 @@ impl SourceConfig {
     }
 
     /// Get all effective layer names including derived layers
-    #[cfg(test)]
     pub fn all_layer_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for layer in &self.layers {
@@ -951,6 +950,7 @@ impl AppConfig {
         }
         check_label_point_columns(self)?;
         check_label_point_lists(self)?;
+        check_unique_layer_names(self)?;
         Ok(())
     }
 }
@@ -990,6 +990,24 @@ fn check_label_point_lists(cfg: &AppConfig) -> anyhow::Result<()> {
                     );
                 }
                 seen.push(s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Within a source, every tile layer name (layers and the layers derived from them) is unique: a tile keeps one set of
+/// features per name, and the Tippecanoe export writes one file per name, so a clash silently drops a layer.
+fn check_unique_layer_names(cfg: &AppConfig) -> anyhow::Result<()> {
+    for source in &cfg.sources {
+        let mut seen = std::collections::HashSet::new();
+        for name in source.all_layer_names() {
+            if !seen.insert(name.clone()) {
+                anyhow::bail!(
+                    "source \"{}\": layer name \"{}\" is used twice (derived layers are named {{layer}}_labels, {{layer}}_boundary or {{layer}}{{suffix}})",
+                    source.name,
+                    name
+                );
             }
         }
     }
@@ -1740,6 +1758,25 @@ table = "roads"
             bad("label_point_column = \"lg\"\nlabel_points = [{ suffix = \"_x\" }]")
                 .contains("not both")
         );
+        // A derived name that's another layer's name, or another layer's derived name.
+        let with_second = |first: &str, second: &str| {
+            parse_config(&format!(
+                "{}\n[[sources.layers]]\nname = \"{second}\"\ntable = \"t2\"\n",
+                config_with_layer_zooms(first)
+            ))
+        };
+        let clash =
+            |r: anyhow::Result<AppConfig>| r.unwrap_err().to_string().contains("is used twice");
+        assert!(clash(with_second(
+            "label_points = [{ suffix = \"_x\" }]",
+            "roads_x"
+        )));
+        assert!(clash(with_second(
+            "generate_label_points = true",
+            "roads_labels"
+        )));
+        assert!(clash(with_second("", "roads")));
+        assert!(with_second("label_points = [{ suffix = \"_x\" }]", "roads_y").is_ok());
         // The single-layer keys work as before.
         let cfg = parse_config(&config_with_layer_zooms(
             "generate_label_points = true\nlabel_point_method = \"centroid\"",
