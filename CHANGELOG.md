@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
 ### Added
 
 - **Your own NOTIFY channel.** `[updates] channel` sets the channel tilefeed LISTENs on (default `tile_update`), and `notify_tile_update` takes it as an optional third argument (`notify_tile_update('parcels', '', 'tiles_city_a')`; pass `''` as the SRID for none). Instances that share a database each use their own, so one instance's writes no longer clear another's same-named layers. The name is validated (lowercase letters, digits and `_`, at most 63). See [docs/configuration.md](docs/configuration.md).
@@ -177,7 +179,8 @@ Initial release.
 - CI with tests on all platforms, clippy, formatting checks, and release builds
 - Local-parks example with end-to-end walkthrough
 
-[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.15.0
 [0.14.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.14.0
 [0.13.1]: https://github.com/muimsd/tilefeed/releases/tag/v0.13.1
 [0.13.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.13.0
