@@ -149,6 +149,7 @@ sslrootcert = "/etc/ssl/certs/provider-ca.pem"
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `debounce_ms` | int | 200 | Debounce window for batching notifications |
+| `channel` | string | `tile_update` | NOTIFY channel to LISTEN on. Instances sharing a database each use their own, passed as the third argument of `notify_tile_update` (`'layer', '', 'my_channel'`). Lowercase letters, digits and `_`. |
 | `worker_concurrency` | int | 8 | Max concurrent tile regeneration workers |
 | `listen` | bool | true | `false`: don't LISTEN for notifications. `serve` serves the MBTiles as they are and something else (a scheduled `generate`) keeps them fresh. `watch` refuses to start, unless a source has `watch_files`. |
 | `file_poll_secs` | int | 5 | How often [`watch_files`](#watching-source-files) are checked for changes |

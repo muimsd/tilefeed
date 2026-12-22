@@ -26,6 +26,23 @@ generate_label_points = true
 # Creates: parks (polygons) + parks_labels (points)
 ```
 
+### Several point layers at once
+
+`label_points` gives one polygon layer as many point layers as you list, each with its own method and name suffix. It replaces `generate_label_points`, `label_point_method` and `label_point_column` (setting both is a config error). Suffixes start with `_`, use letters, digits and `_`, and are unique per layer.
+
+```toml
+[[sources.layers]]
+name = "parcels"
+table = "parcels"
+label_points = [
+  { method = "centroid", suffix = "_centroids" },
+  { method = "point_on_surface", suffix = "_labels" },
+]
+# Creates: parcels (polygons) + parcels_centroids + parcels_labels (points)
+```
+
+Each one updates with the polygons, appears in TileJSON and follows the layer's zoom range and point thinning.
+
 ## Boundary Lines
 
 Set `generate_boundary_lines = true` to create a companion polyline layer named `{name}_boundary`. Each linestring is computed using PostGIS `ST_Boundary`, giving you the polygon outline as a separate layer for styling borders independently.

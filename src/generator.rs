@@ -221,9 +221,8 @@ async fn export_all_layers(
             zoom_override,
         });
 
-        // Derived label points layer
-        if layer.generate_label_points {
-            let label_name = format!("{}_labels", layer.name);
+        // Derived label point layers (one, or several with `label_points`)
+        for (label_name, method) in layer.label_point_layers() {
             let label_path = temp_dir
                 .join(format!("{}.geojson", label_name))
                 .to_string_lossy()
@@ -232,7 +231,7 @@ async fn export_all_layers(
             reader
                 .export_derived_layer_geojson(
                     layer,
-                    DerivedGeomType::LabelPoint,
+                    DerivedGeomType::LabelPoint(method),
                     &label_path,
                     stamp,
                 )

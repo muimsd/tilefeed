@@ -626,7 +626,7 @@ impl PostgisReader {
         let geom_4326 = layer.col_4326(geom_col);
 
         let geom_transform = match derived_type {
-            DerivedGeomType::LabelPoint => layer.label_point_sql(geom_col),
+            DerivedGeomType::LabelPoint(method) => layer.label_point_sql(geom_col, method),
             DerivedGeomType::BoundaryLine => {
                 format!("ST_Boundary({geom_4326})")
             }
@@ -682,7 +682,7 @@ impl PostgisReader {
             .with_context(|| format!("Failed to write derived GeoJSON to {}", output_path))?;
 
         let type_name = match derived_type {
-            DerivedGeomType::LabelPoint => "label points",
+            DerivedGeomType::LabelPoint(_) => "label points",
             DerivedGeomType::BoundaryLine => "boundary lines",
         };
         info!(
@@ -714,7 +714,7 @@ impl PostgisReader {
         let geom_4326 = layer.col_4326(geom_col);
 
         let geom_transform = match derived_type {
-            DerivedGeomType::LabelPoint => layer.label_point_sql(geom_col),
+            DerivedGeomType::LabelPoint(method) => layer.label_point_sql(geom_col, method),
             DerivedGeomType::BoundaryLine => {
                 format!("ST_Boundary({geom_4326})")
             }
@@ -741,7 +741,8 @@ impl PostgisReader {
             query.push_str(&format!(" AND ({})", filter));
         }
         // Label points thin like the layer's points; boundaries are lines.
-        let point_keep = point_keep.filter(|_| derived_type == DerivedGeomType::LabelPoint);
+        let point_keep =
+            point_keep.filter(|_| matches!(derived_type, DerivedGeomType::LabelPoint(_)));
         if point_keep.is_some() {
             query.push_str(&point_keep_sql(id_col, None));
         }

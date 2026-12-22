@@ -443,9 +443,9 @@ async fn serve_tilejson(
         }));
 
         // Include derived layers in TileJSON
-        if l.generate_label_points {
+        for (label_name, _) in l.label_point_layers() {
             layers.push(serde_json::json!({
-                "id": format!("{}_labels", l.name),
+                "id": label_name,
                 "fields": fields,
                 "minzoom": layer_min,
                 "maxzoom": layer_max,
@@ -850,6 +850,7 @@ mod tests {
                     max_zoom: None,
                     label_point_method: Default::default(),
                     label_point_column: None,
+                    label_points: Vec::new(),
                 }],
                 tippecanoe: TippecanoeConfig::default(),
             }],
