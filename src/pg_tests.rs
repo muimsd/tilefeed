@@ -1665,6 +1665,10 @@ table = "parks"
     watcher.abort();
 }
 
+/// A config with no sources of its own: they come from the admin API (the
+/// harness sets `[admin]` up again in a directory of its own).
+const ADMIN_ONLY: &str = "[admin]\nbind = \"127.0.0.1:0\"\ncache_dir = \"{dir}/admin\"\n";
+
 /// The admin API and tile server of `serve`, over the test database, with the
 /// production listener following its sources.
 struct Dynamic {
@@ -1774,7 +1778,7 @@ async fn admin_sources_are_added_replaced_updated_and_removed() {
             park = square(PARIS.0, PARIS.1, 0.002),
             lake = square(PARIS.0, PARIS.1, 0.001),
         ),
-        "",
+        ADMIN_ONLY,
     )
     .await
     else {
@@ -1882,7 +1886,7 @@ async fn admin_sources_on_their_own_roles_and_channels() {
              GRANT SELECT ON b_parks TO it_dyn_role_b;",
             sq = square(PARIS.0, PARIS.1, 0.002),
         ),
-        "",
+        ADMIN_ONLY,
     )
     .await
     else {

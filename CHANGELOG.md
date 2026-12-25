@@ -17,9 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A notification updates every source that has its layer.** It used to go to the first source declaring the layer name; now every source on its channel with that layer is updated. Updates are applied per source, concurrently, each with its own debounce window.
+- **A notification updates every source that has its layer.** It used to go to the first source declaring the layer name; now every source on its channel with that layer is updated. Updates are applied per source, concurrently, each with its own debounce window, and a failed batch is retried (after 1, 2 and 4 s) before it is given up on.
 - **Table, schema and column names containing `"` are a config error.** They never produced working SQL.
-- **`[[sources]]` may be empty**, for a `serve` whose sources all come from the admin API.
+- **`[[sources]]` may be left out when `[admin]` is set**, for a `serve` whose sources all come from the admin API. Without `[admin]`, a config with no sources (`sources = []`, which used to load and do nothing) is now an error.
 
 ## [0.15.0] - 2026-12-23
 

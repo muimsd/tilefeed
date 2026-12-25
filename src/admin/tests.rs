@@ -433,7 +433,7 @@ async fn a_change_that_draws_the_same_keeps_the_store_and_cache() {
     let before = h.registry.get("a").unwrap();
 
     let mut definition = file_source("a.mbtiles");
-    definition["database"] = json!({ "user": "rotated", "password": "new-secret-pw" });
+    definition["database"] = json!({ "password": "rotated-secret-pw" });
     definition["max_concurrent_renders"] = json!(1);
     let (status, body) = h.put("a", definition).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -446,6 +446,13 @@ async fn a_change_that_draws_the_same_keeps_the_store_and_cache() {
     ));
     assert_eq!(after.max_renders, 1);
 
+    // Another role may see other rows
+    let mut definition = file_source("a.mbtiles");
+    definition["database"] = json!({ "user": "another_role" });
+    let (_, body) = h.put("a", definition).await;
+    assert_eq!(body["cache_cleared"], true);
+    assert_eq!(h.fetch("/a/0/0/0.pbf").await.1, b"one");
+
     // A new layer draws differently
     let mut definition = file_source("a.mbtiles");
     definition["layers"]
@@ -457,6 +464,11 @@ async fn a_change_that_draws_the_same_keeps_the_store_and_cache() {
     assert!(matches!(
         h.cache.lookup("a", 0, 0, 0),
         crate::cache::Lookup::Miss { .. }
+    ));
+    // Still the one store on the file: never two connections writing to it
+    assert!(Arc::ptr_eq(
+        &before.store,
+        &h.registry.get("a").unwrap().store
     ));
 }
 
@@ -565,6 +577,16 @@ async fn a_bad_put_leaves_the_running_source_untouched() {
             "render cache is kept by tilefeed",
         ),
         (json!([1, 2]), "invalid_definition", "JSON object"),
+        (
+            with(&|d| d["database"] = json!({ "password": 987654321 })),
+            "invalid_definition",
+            "database.password must be a string",
+        ),
+        (
+            with(&|d| d["mbtiles_path"] = json!("on_demand/a-0.mbtiles")),
+            "invalid_definition",
+            "where tilefeed keeps render caches",
+        ),
     ];
     for (definition, code, message) in cases {
         let (status, body) = h.put("a", definition.clone()).await;
@@ -629,7 +651,29 @@ async fn a_symlink_out_of_the_cache_directory_is_refused() {
         .as_str()
         .unwrap()
         .contains("inside the cache directory"));
+    // Nor a symlinked file
+    std::os::unix::fs::symlink(outside.join("x.mbtiles"), h.dir.join("y.mbtiles")).unwrap();
+    let (status, body) = h.put("a", file_source("y.mbtiles")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(h.registry.get("a").is_none());
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_file_by_two_names_is_still_one_file() {
+    let h = Harness::new(offline_config());
+    h.mbtiles("real.mbtiles", b"s");
+    std::os::unix::fs::symlink(h.dir.join("real.mbtiles"), h.dir.join("alias.mbtiles")).unwrap();
+    assert_eq!(
+        h.put("a", file_source("real.mbtiles")).await.0,
+        StatusCode::CREATED
+    );
+    let (status, body) = h.put("b", file_source("alias.mbtiles")).await;
+    assert_eq!(
+        (status, error_code(&body)),
+        (StatusCode::CONFLICT, "path_in_use")
+    );
 }
 
 #[tokio::test]

@@ -226,7 +226,7 @@ A source's own connection settings. Every key left out comes from `[database]`.
 | `password_env` | string | Read the password from this environment variable instead (for admin API definitions it must start with `[admin] password_env_prefix`) |
 
 With neither `password` nor `password_env`, `[database]`'s password is used only
-when `host`, `port` and `user` are all `[database]`'s; otherwise none is sent
+when `host`, `port`, `user`, `sslmode` and `sslrootcert` are all `[database]`'s; otherwise none is sent
 (trust, peer or certificate authentication). Sources with identical settings share
 one connection pool, sized and timed by `[source_pools]`. Passwords are never
 logged or shown.
@@ -249,7 +249,7 @@ Connection pools of sources that have a `database` (from the config file or the 
 | `max_size` | int | 2 | Connections per pool. Pools open no connection until first used. |
 | `idle_timeout_secs` | int | 300 | Close connections unused for this long |
 | `connect_timeout_secs` | int | 5 | Give up connecting after this long |
-| `query_timeout_secs` | int | 30 | `statement_timeout` of every statement, the longest wait for a free connection, and the longest on-demand render |
+| `query_timeout_secs` | int | 30 | `statement_timeout` of every statement, the longest wait for a free connection, and the longest on-demand render. A config source's full generation uses a pool of its own without it. |
 
 ### `[admin]`
 
@@ -259,7 +259,7 @@ Turns on the [admin API](admin-api.md) of `serve`, which adds, replaces and remo
 |-------|------|---------|-------------|
 | `bind` | string | required | `host:port`, or a Unix socket path (`/run/tilefeed/admin.sock`, or `unix:` followed by a path) |
 | `token_env` | string | `TILEFEED_ADMIN_TOKEN` | Environment variable holding the bearer token (16 characters or more). `serve` won't start without it. |
-| `cache_dir` | string | required | Directory for admin sources' MBTiles files |
+| `cache_dir` | string | required | Directory for admin sources' MBTiles files. Not to be shared by two running processes. |
 | `password_env_prefix` | string | `TILEFEED_PG_` | Required prefix of `password_env` in admin API definitions |
 
 ### `[[sources.layers]]`

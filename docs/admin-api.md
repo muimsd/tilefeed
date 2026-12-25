@@ -58,7 +58,7 @@ the API can't change or remove the config file's.
 |---|---|---|
 | `bind` | required | `host:port`, or a Unix socket path (`/…` or `unix:/…`, created with mode `0600`; a stale socket file is replaced). Keep a TCP address private: a non-loopback address is logged as a warning. The admin API never shares the tile port. |
 | `token_env` | `TILEFEED_ADMIN_TOKEN` | Environment variable holding the bearer token. **`serve` refuses to start** when it is unset or shorter than 16 characters. |
-| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup. |
+| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup, so **two running processes must not share a `cache_dir`** (in a rolling restart, give each its own). |
 | `password_env_prefix` | `TILEFEED_PG_` | A definition's `database.password_env` must start with this, so a definition can't read any other environment variable. |
 
 The admin API only runs under `serve`; `watch` and `run` ignore `[admin]`
@@ -163,9 +163,13 @@ What happens, in order:
 The cached tiles of a replaced source (the in-memory tile cache and an
 on-demand source's render cache) are dropped when the new definition **draws
 differently**: other layers or layer settings, zooms, backend, Tippecanoe
-settings, or another database host, port or `dbname`. A change of `user`,
-`password`, `channel` or `max_concurrent_renders` keeps them (the tiles are
-still right), and reads nothing from the database.
+settings, or another database host, port, `dbname` or `user` (another role
+may see other rows). A change of `password`, TLS settings, `channel` or
+`max_concurrent_renders` keeps them (the tiles are still right), and reads
+nothing from the database.
+
+The listener starts LISTENing on a channel no other source used moments after
+the response; `GET /admin/health` lists the channels it LISTENs on.
 
 Response (`201 Created` for a new source, `200 OK` for a replaced one):
 
@@ -254,9 +258,9 @@ One [source view](#source-view), or `404` (`not_found`).
 |---|---|
 | `id` | The source id: tiles are at `/{id}/{z}/{x}/{y}.pbf`, TileJSON at `/{id}.json`. |
 | `origin` | `"admin"` or `"config"` (a config file source: read-only here). |
-| `version` | Increases with every definition (PUT) within one process run; restarts from 1 after a restart. Opaque otherwise. |
+| `version` | Increases with every definition (PUT) within one process run (config sources take the first numbers) and starts again after a restart. Opaque otherwise. |
 | `updated_at` | Unix time (seconds) of the PUT that made this definition. |
-| `definition` | The definition as stored, with unset keys left out and defaults filled in. **Passwords are always `"[redacted]"`**; `password_env` shows the variable's name. An admin source's `mbtiles_path` is relative to `cache_dir`; an on-demand source's is the render cache tilefeed chose (informational). A config source's is as in the config file. |
+| `definition` | The definition as stored, with unset keys left out and defaults filled in. It is not meant to be sent back as a PUT: keep your own copy of what you PUT. **Passwords are always `"[redacted]"`**; `password_env` shows the variable's name. An admin source's `mbtiles_path` is relative to `cache_dir`; an on-demand source's is the render cache tilefeed chose (informational). A config source's is as in the config file. |
 | `state.channel` | The NOTIFY channel the source's updates are heard on (its `channel`, else `[updates] channel`). |
 | `state.max_concurrent_renders` | The source's cap on concurrent on-demand renders. |
 | `state.renders_in_flight` | On-demand renders running now. |
@@ -352,9 +356,11 @@ tilefeed never *generates* an admin source:
 - **Any other backend** serves an MBTiles file you built (for example with
   `tilefeed generate`) and applies incremental updates to it. `mbtiles_path` is
   relative to `cache_dir` (default `{id}.mbtiles`): segments of `a-z`, `0-9`,
-  `_`, `-` and `.`, none starting with `.`, ending in `.mbtiles`, in a
-  directory that exists and doesn't lead out of `cache_dir` through a symlink.
-  The file must exist (`422 mbtiles_error`). tilefeed never deletes it.
+  `_`, `-` and `.`, none starting with `.`, ending in `.mbtiles`, not under
+  `on_demand/`, in a directory that exists. Neither the file nor a directory
+  may lead out of `cache_dir` through a symlink. The file must exist
+  (`422 mbtiles_error`), and only one source may serve it (`409 path_in_use`,
+  whatever name it goes by). tilefeed never deletes it.
 
 ## Databases and pools
 
@@ -371,9 +377,9 @@ out comes from `[database]`:
 
 - `password` or `password_env` (an environment variable's name, read at PUT
   time); not both. Without either, `[database]`'s password is used only when
-  host, port and user are all `[database]`'s, so it is never sent to another
-  server or for another role; otherwise no password (trust, peer or
-  certificate authentication).
+  host, port, user, `sslmode` and `sslrootcert` are all `[database]`'s, so it
+  is never sent to another server, for another role or over weaker TLS;
+  otherwise no password (trust, peer or certificate authentication).
 - A source without `database` uses `[database]`'s settings.
 - Sources with identical settings (all of them, password included) share one
   pool. A pool holds at most `[source_pools] max_size` connections (default 2),
@@ -386,8 +392,11 @@ out comes from `[database]`:
 - Passwords never appear in logs, errors, the admin API, metrics or TileJSON.
 
 Config file sources may have a `database` too; they then use a pool from
-`[source_pools]` as well. Config sources without one keep using `[database]`
-exactly as before.
+`[source_pools]` as well for renders and updates. Their full generation (at
+startup, or for `watch_files`) runs through a pool of its own, sized like
+`[database]`'s and without the statement timeout, since an export is one long
+query. Config sources without a `database` keep using `[database]` exactly as
+before.
 
 ## Updates (LISTEN/NOTIFY)
 
@@ -410,7 +419,11 @@ CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON tenant_42
 
 Each source applies its updates in a task of its own (debounced per source),
 through its own pool, so a slow tenant database delays only that tenant's
-updates.
+updates. A batch that fails (the database unreachable, every connection busy
+rendering) is tried again after 1, 2 and 4 seconds, together with the
+notifications that arrived meanwhile, before it is given up on (logged, and
+counted in `update_failures`). A batch running while its source is replaced is
+applied again to the new definition.
 
 NOTIFY doesn't cross databases: only sources whose tables live in the listen
 database are updated by notifications. Sources in other databases are served,

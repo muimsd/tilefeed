@@ -223,7 +223,7 @@ async fn main() -> Result<()> {
             match cli.command {
                 Commands::Generate => {
                     let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                    generate_all_sources(&app_config, &reader, &pools, &event_tx).await?;
+                    generate_all_sources(&app_config, &reader, &event_tx).await?;
                     publish_after_generate(&app_config, publisher.as_deref()).await?;
                     info!("Tile generation complete");
                 }
@@ -235,7 +235,7 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &pools, &event_tx).await?;
+                        generate_all_sources(&app_config, &reader, &event_tx).await?;
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting incremental watcher...");
                     }
@@ -246,7 +246,7 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, serving the existing MBTiles...");
                     } else if !app_config.sources.is_empty() {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &pools, &event_tx).await?;
+                        generate_all_sources(&app_config, &reader, &event_tx).await?;
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting server and watcher...");
                     }
@@ -272,16 +272,14 @@ async fn main() -> Result<()> {
 async fn generate_all_sources(
     config: &config::AppConfig,
     reader: &postgis::PostgisReader,
-    pools: &pools::Pools,
     event_tx: &events::EventSender,
 ) -> Result<()> {
     for source in &config.sources {
         let start = std::time::Instant::now();
-        // A source with its own database is generated through its pool.
-        let pool = source_pool(config, pools, source)?;
+        let own = generation_reader(config, source)?;
         let result = generator::generate_source(
             source,
-            pool.as_ref().map_or(reader, |p| &p.reader),
+            own.as_ref().unwrap_or(reader),
             config.tippecanoe_bin.as_deref(),
             config.ogr2ogr_bin.as_deref(),
         )
@@ -316,6 +314,24 @@ async fn publish_after_generate(
     }
 
     Ok(())
+}
+
+/// The reader a config source with its own `database` is generated through
+/// (`None` for one on `[database]`): a pool of its own, sized like
+/// `[database]`'s, without the source pools' `statement_timeout`, since a full
+/// export is one long query.
+pub(crate) fn generation_reader(
+    config: &config::AppConfig,
+    source: &config::SourceConfig,
+) -> Result<Option<postgis::PostgisReader>> {
+    let Some(db) = &source.database else {
+        return Ok(None);
+    };
+    let mut db = db
+        .resolve(&config.database)
+        .with_context(|| format!("source '{}': database", source.name))?;
+    db.pool_size = config.database.pool_size;
+    Ok(Some(postgis::PostgisReader::lazy(&db)?))
 }
 
 /// The shared pool of a config source with its own `database`; `None` for

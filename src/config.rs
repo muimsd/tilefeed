@@ -149,17 +149,25 @@ impl SourceDatabaseConfig {
         let host = self.host.clone().unwrap_or_else(|| default.host.clone());
         let port = self.port.unwrap_or(default.port);
         let user = self.user.clone().unwrap_or_else(|| default.user.clone());
+        let sslmode = self.sslmode.unwrap_or(default.sslmode);
+        let sslrootcert = self
+            .sslrootcert
+            .clone()
+            .or_else(|| default.sslrootcert.clone());
+        // `[database]`'s password only goes where `[database]` sends it: the
+        // same server and role, over the same TLS settings.
+        let same_as_default = host == default.host
+            && port == default.port
+            && user == default.user
+            && sslmode == default.sslmode
+            && sslrootcert == default.sslrootcert;
         let password = match (&self.password, &self.password_env) {
             (Some(_), Some(_)) => anyhow::bail!("set password or password_env, not both"),
             (Some(password), None) => password.clone(),
             (None, Some(var)) => std::env::var(var).map_err(|_| {
                 anyhow::anyhow!("password_env: environment variable {var} is not set")
             })?,
-            (None, None)
-                if host == default.host && port == default.port && user == default.user =>
-            {
-                default.password.clone()
-            }
+            (None, None) if same_as_default => default.password.clone(),
             (None, None) => String::new(),
         };
         Ok(DatabaseConfig {
@@ -172,19 +180,18 @@ impl SourceDatabaseConfig {
                 .clone()
                 .unwrap_or_else(|| default.dbname.clone()),
             pool_size: None,
-            sslmode: self.sslmode.unwrap_or(default.sslmode),
-            sslrootcert: self
-                .sslrootcert
-                .clone()
-                .or_else(|| default.sslrootcert.clone()),
+            sslmode,
+            sslrootcert,
         })
     }
 
-    /// Whether `other` reads the same data: the same server and database. A
-    /// change of role or password alone leaves rendered tiles valid.
+    /// Whether `other` reads the same data: the same server, database and
+    /// role (with row-level security or per-role grants another role sees
+    /// other rows). A change of password or TLS settings alone leaves
+    /// rendered tiles valid.
     pub fn same_data(this: Option<&Self>, other: Option<&Self>) -> bool {
         let target = |d: Option<&Self>| {
-            d.map(|d| (d.host.clone(), d.port, d.dbname.clone()))
+            d.map(|d| (d.host.clone(), d.port, d.dbname.clone(), d.user.clone()))
                 .unwrap_or_default()
         };
         target(this) == target(other)
@@ -1155,6 +1162,11 @@ pub fn load_config(path: &str) -> anyhow::Result<AppConfig> {
 impl AppConfig {
     /// Semantic checks serde cannot express. Run by `load_config`.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.sources.is_empty() && self.admin.is_none() {
+            anyhow::bail!(
+                "no [[sources]]: add one, or an [admin] section to add sources while serve runs"
+            );
+        }
         if let Some(url) = &self.serve.public_url {
             let rest = url
                 .strip_prefix("https://")
@@ -1397,6 +1409,38 @@ fn check_label_point_columns(cfg: &AppConfig) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_source_database_inherits_the_default_password_only_on_the_same_terms() {
+        let default = DatabaseConfig {
+            host: "db".into(),
+            port: 5432,
+            user: "tiles".into(),
+            password: "default-pw".into(),
+            dbname: "geo".into(),
+            pool_size: Some(4),
+            sslmode: SslMode::VerifyFull,
+            sslrootcert: Some("/ca.pem".into()),
+        };
+        let with = |json: &str| -> String {
+            let db: SourceDatabaseConfig = serde_json::from_str(json).unwrap();
+            db.resolve(&default).unwrap().password
+        };
+        assert_eq!(with(r#"{"dbname": "other"}"#), "default-pw");
+        assert_eq!(with(r#"{"password": "own"}"#), "own");
+        assert_eq!(with(r#"{"user": "tenant"}"#), "");
+        assert_eq!(with(r#"{"host": "elsewhere"}"#), "");
+        assert_eq!(with(r#"{"port": 5433}"#), "");
+        assert_eq!(with(r#"{"sslmode": "disable"}"#), "", "not in clear text");
+        assert_eq!(with(r#"{"sslrootcert": "/other.pem"}"#), "");
+        let resolved = serde_json::from_str::<SourceDatabaseConfig>(r#"{"user": "t"}"#)
+            .unwrap()
+            .resolve(&default)
+            .unwrap();
+        assert_eq!(resolved.sslmode, SslMode::VerifyFull);
+        assert_eq!(resolved.sslrootcert.as_deref(), Some("/ca.pem"));
+        assert_eq!(resolved.dbname, "geo");
+    }
+
     use super::*;
 
     fn sample_layer(name: &str) -> LayerConfig {
@@ -1654,7 +1698,7 @@ mod tests {
 
     #[test]
     fn test_public_url_must_be_http_or_https() {
-        let mut cfg = sample_config(vec![]);
+        let mut cfg = sample_config(vec![sample_source("s", &["l"])]);
         for ok in [
             "https://tiles.example.com",
             "http://10.0.0.5:3000/",

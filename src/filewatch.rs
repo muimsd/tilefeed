@@ -217,8 +217,16 @@ pub fn spawn(
                     continue;
                 };
                 let store = &live.store;
-                // A source with its own database regenerates through its pool.
-                let reader = live.update_reader().unwrap_or(&reader);
+                // A source with its own database regenerates through a pool of
+                // its own settings (dropped afterwards).
+                let own = match crate::generation_reader(&config, source) {
+                    Ok(own) => own,
+                    Err(e) => {
+                        error!("Source '{}': {:#}", source.name, e);
+                        continue;
+                    }
+                };
+                let reader = own.as_ref().unwrap_or(&reader);
                 info!(
                     "Source '{}': watched files changed, regenerating",
                     source.name

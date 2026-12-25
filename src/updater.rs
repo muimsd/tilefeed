@@ -13,7 +13,7 @@ use crate::events::EventSender;
 use crate::mbtiles::MbtilesStore;
 use crate::metrics::metrics;
 use crate::postgis::{Bounds, PostgisReader};
-use crate::registry::Registry;
+use crate::registry::{LiveSource, Registry};
 use crate::storage::StoragePublisher;
 use crate::tiles::{tile_ranges_for_bounds, tiles_for_bounds, TileCoord, TileRange};
 
@@ -290,6 +290,10 @@ impl Workers {
     }
 }
 
+/// How often a failed batch is tried again (with the notifications that
+/// arrived meanwhile) before its changes are given up on.
+const UPDATE_RETRIES: u32 = 3;
+
 /// Apply one source's notifications, batch by batch, until it is removed.
 async fn source_worker(
     shared: Arc<WorkerShared>,
@@ -298,45 +302,110 @@ async fn source_worker(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<UpdateEvent>,
 ) {
     let debounce_ms = shared.config.updates.debounce_ms.unwrap_or(200);
-    while let Ok(events) = next_batch(&mut rx, debounce_ms).await {
+    let mut retry: Vec<UpdateEvent> = Vec::new();
+    let mut failures = 0;
+    loop {
+        let events = if retry.is_empty() {
+            match next_batch(&mut rx, debounce_ms).await {
+                Ok(events) => events,
+                Err(_) => return,
+            }
+        } else {
+            let mut events = std::mem::take(&mut retry);
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+            events
+        };
         // The source as it is now: a replaced source's updates go to its
         // successor.
-        let Some(source) = registry.get(&name) else {
+        let Some(mut source) = registry.get(&name) else {
             return;
         };
-        info!(
-            "Processing batch of {} notification(s) for source '{}'",
-            events.len(),
-            name
-        );
-        let reader = source.update_reader().unwrap_or(&shared.default_reader);
-        let events: Vec<&UpdateEvent> = events.iter().collect();
-        let started = std::time::Instant::now();
-        let result = update_source(
-            &shared.config,
-            reader,
-            &source.config,
-            &source.store,
-            &shared.outputs,
-            &events,
-        )
-        .await;
-
-        metrics()
-            .update_duration
-            .with(&[&name])
-            .observe_since(started);
-        metrics().update_batches.with(&[&name]).inc();
-        if let Err(e) = result {
-            metrics().update_errors.with(&[&name]).inc();
-            source
-                .stats
-                .update_failures
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            source.stats.record_error(&e);
-            error!("Failed to update source '{}': {:#}", name, e);
+        let result = loop {
+            let result = apply_batch(&shared, &source, &events).await;
+            // Replaced while the batch ran: what it wrote went to the old
+            // definition (or a store the new one no longer reads), and a tile
+            // the new one rendered meanwhile may predate the change. Apply the
+            // batch again to the successor.
+            if !source.is_retired() {
+                break result;
+            }
+            match registry.get(&name) {
+                Some(next) if next.version != source.version => {
+                    info!(
+                        "Source '{}' was replaced while updating; applying the batch to the new definition",
+                        name
+                    );
+                    source = next;
+                }
+                _ => break result,
+            }
+        };
+        match result {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                metrics().update_errors.with(&[&name]).inc();
+                source
+                    .stats
+                    .update_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                source.stats.record_error(&e);
+                failures += 1;
+                if failures <= UPDATE_RETRIES {
+                    let wait = Duration::from_secs(1 << (failures - 1));
+                    error!(
+                        "Failed to update source '{}', retrying in {}s: {:#}",
+                        name,
+                        wait.as_secs(),
+                        e
+                    );
+                    retry = events;
+                    tokio::time::sleep(wait).await;
+                } else {
+                    failures = 0;
+                    error!(
+                        "Failed to update source '{}', giving up on {} change(s): {:#}",
+                        name,
+                        events.len(),
+                        e
+                    );
+                }
+            }
         }
     }
+}
+
+/// Apply `events` to `source` once, with its metrics.
+async fn apply_batch(
+    shared: &WorkerShared,
+    source: &LiveSource,
+    events: &[UpdateEvent],
+) -> Result<()> {
+    let name = source.name();
+    info!(
+        "Processing batch of {} notification(s) for source '{}'",
+        events.len(),
+        name
+    );
+    let reader = source.update_reader().unwrap_or(&shared.default_reader);
+    let events: Vec<&UpdateEvent> = events.iter().collect();
+    let started = std::time::Instant::now();
+    let result = update_source(
+        &shared.config,
+        reader,
+        &source.config,
+        &source.store,
+        &shared.outputs,
+        &events,
+    )
+    .await;
+    metrics()
+        .update_duration
+        .with(&[name])
+        .observe_since(started);
+    metrics().update_batches.with(&[name]).inc();
+    result
 }
 
 fn parse_notification(payload: &str) -> Result<UpdateEvent> {

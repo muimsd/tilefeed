@@ -47,7 +47,7 @@ use crate::config::{AdminConfig, AppConfig, SourceConfig};
 use crate::mbtiles::MbtilesStore;
 use crate::metrics::metrics;
 use crate::pools::Pools;
-use crate::registry::{LiveSource, Origin, Registry, SourceParts};
+use crate::registry::{remove_mbtiles_files, LiveSource, Origin, Registry, SourceParts};
 
 /// Shortest token the admin API accepts.
 const MIN_TOKEN_LEN: usize = 16;
@@ -488,6 +488,12 @@ impl Admin {
             Some(_) => return Err(invalid("mbtiles_path must be a string".into())),
         };
         object.insert("mbtiles_path".into(), Value::String(String::new()));
+        // serde's type errors quote the value: never a password's.
+        if let Some(Value::Object(db)) = object.get("database") {
+            if db.get("password").is_some_and(|p| !p.is_string()) {
+                return Err(invalid("database.password must be a string".into()));
+            }
+        }
 
         let mut definition: SourceConfig =
             serde_json::from_value(input.clone()).map_err(|e| invalid(e.to_string()))?;
@@ -528,12 +534,22 @@ impl Admin {
             return Ok(definition);
         }
         let relative = relative.unwrap_or_else(|| format!("{id}.mbtiles"));
+        if Path::new(&relative).starts_with(ON_DEMAND_DIR) {
+            return Err(invalid(format!(
+                "mbtiles_path can't be in {ON_DEMAND_DIR}/, where tilefeed keeps render caches"
+            )));
+        }
         let path = cache_path(&self.cache_dir, &relative).map_err(invalid)?;
-        // A symlink inside the cache directory must not lead out of it.
-        let inside = path
-            .parent()
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .is_some_and(|p| p.starts_with(&self.cache_dir));
+        // A symlink inside the cache directory, the file's or a directory's,
+        // must not lead out of it.
+        let resolved = if std::fs::symlink_metadata(&path).is_ok() {
+            std::fs::canonicalize(&path).ok()
+        } else {
+            path.parent().and_then(|p| std::fs::canonicalize(p).ok())
+        };
+        let inside = resolved.is_some_and(|p| {
+            p.starts_with(&self.cache_dir) && !p.starts_with(self.cache_dir.join(ON_DEMAND_DIR))
+        });
         if !inside {
             return Err(invalid(format!(
                 "mbtiles_path {relative:?} is not a file in an existing directory inside the cache directory"
@@ -547,12 +563,16 @@ impl Admin {
     /// PUT in progress) using the file is a conflict: two stores on one file
     /// would overwrite each other's tiles.
     fn claim(&self, id: &str, path: &Path) -> Result<PathClaim<'_>, ApiError> {
+        // By where the files really are: a config source's path may be
+        // relative, and a symlink may give one file two names.
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let path = &real(path);
         let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let taken_by = self
             .registry
             .list()
             .into_iter()
-            .find(|s| s.name() != id && Path::new(&s.config.mbtiles_path) == path)
+            .find(|s| s.name() != id && real(Path::new(&s.config.mbtiles_path)) == *path)
             .map(|s| s.name().to_string())
             .or_else(|| claims.get(path).filter(|owner| *owner != id).cloned());
         if let Some(owner) = taken_by {
@@ -743,14 +763,18 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
         .map_err(|e| ApiError::bad_request("invalid_definition", format!("database: {e:#}")))?;
     let limits = admin.pools.limits();
 
-    // The store: the current one when the tiles in it stay valid, else a new
-    // one. An on-demand source's render cache is a new file for every
-    // definition that draws differently, never one an older definition may
-    // still have open.
+    // The store. An on-demand source keeps its render cache while the tiles
+    // in it stay valid, and otherwise gets a new file, never one an older
+    // definition may still have open. A source serving a file keeps the open
+    // store while the file is the same, so there is never a second
+    // connection writing to it.
     let reuse = existing.as_ref().filter(|old| {
-        !redraw
-            && (on_demand || old.config.mbtiles_path == definition.mbtiles_path)
-            && old.config.renders_on_demand() == on_demand
+        old.config.renders_on_demand() == on_demand
+            && if on_demand {
+                !redraw
+            } else {
+                old.config.mbtiles_path == definition.mbtiles_path
+            }
     });
     let _claim;
     let store = match reuse {
@@ -768,6 +792,7 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
                 .to_string_lossy()
                 .to_string();
             let store = create_on_demand_store(&definition, extent.as_ref()).map_err(|e| {
+                remove_mbtiles_files(Path::new(&definition.mbtiles_path));
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "mbtiles_error",
@@ -812,7 +837,7 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
     // The swap. Retire the old definition first, so nothing it reads from
     // here on is stored or cached; then clear what it cached; then hand new
     // requests the new one.
-    let cache_cleared = existing.is_some() && reuse.is_none();
+    let cache_cleared = existing.is_some() && (redraw || reuse.is_none());
     if let Some(old) = &existing {
         old.retire();
         // A render cache no definition uses any more goes with the old one.
