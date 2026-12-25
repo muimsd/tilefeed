@@ -163,13 +163,23 @@ What happens, in order:
 The cached tiles of a replaced source (the in-memory tile cache and an
 on-demand source's render cache) are dropped when the new definition **draws
 differently**: other layers or layer settings, zooms, backend, Tippecanoe
-settings, or another database host, port, `dbname` or `user` (another role
-may see other rows). A change of `password`, TLS settings, `channel` or
+settings, the `memory` settings that shape tiles (`bounds`, `buffer`,
+`max_tile_bytes`, `max_tile_features`, `tiny_polygons`) of a source drawn by
+the memory encoder, or another database host, port, `dbname` or `user`
+(another role may see other rows). A change of `password`, TLS settings, `channel` or
 `max_concurrent_renders` keeps them (the tiles are still right), and reads
 nothing from the database.
 
 The listener starts LISTENing on a channel no other source used moments after
 the response; `GET /admin/health` lists the channels it LISTENs on.
+
+An on-demand source with `"memory": {"prebuild_max_zoom": …}` starts
+[pre-building](memory-backend.md#pre-building-an-on-demand-source) its low
+zooms in memory in the background once the PUT has swapped it in; the
+response doesn't wait for it, and tiles render on demand meanwhile. Follow it
+in `state.build`. A replace that keeps the render cache and the same `memory`
+settings lets a running pre-build carry on; any other replace (and a DELETE)
+cancels it, and the new definition starts its own.
 
 Response (`201 Created` for a new source, `200 OK` for a replaced one):
 
@@ -249,7 +259,8 @@ One [source view](#source-view), or `404` (`not_found`).
     "render_failures": 0,
     "update_failures": 0,
     "last_error": null,
-    "pool": { "database": "tenant_42@db.internal:5432/tenants", "connections": 1, "idle": 1, "max": 2 }
+    "pool": { "database": "tenant_42@db.internal:5432/tenants", "connections": 1, "idle": 1, "max": 2 },
+    "build": null
   }
 }
 ```
@@ -267,6 +278,41 @@ One [source view](#source-view), or `404` (`not_found`).
 | `state.render_failures`, `state.update_failures` | Failed renders and update batches since this definition was PUT. |
 | `state.last_error` | `{"message": "…", "at": <unix seconds>}` of the latest failed render or update, or `null`. Messages name tables and servers, never passwords. |
 | `state.pool` | The source's connection pool: `database` is `user@host:port/dbname` (no password); `connections` open, `idle` of them, `max`. `null` for a config source on `[database]`. |
+| `state.build` | The source's [pre-build](memory-backend.md#pre-building-an-on-demand-source), `null` when it has none (see below). |
+
+`state.build`, while a pre-build runs and after it ends:
+
+```json
+{
+  "state": "cutting",
+  "mode": "memory",
+  "min_zoom": 0,
+  "max_zoom": 10,
+  "zoom": 7,
+  "progress": 0.64,
+  "rows": 1250000,
+  "tiles": 18342,
+  "features_dropped": 0,
+  "peak_memory_mb": 412.5,
+  "error": null,
+  "started_at": 1798206284,
+  "finished_at": null
+}
+```
+
+| Field | |
+|---|---|
+| `state` | `queued` (waiting for a build slot, `[memory] max_concurrent_builds`), `loading` (reading the rows), `cutting`, `done`, `failed` or `cancelled` |
+| `mode` | `memory`, or `per_tile` when the data didn't fit and `fallback = "native"` builds it tile by tile from PostGIS |
+| `min_zoom`, `max_zoom` | The zooms being pre-built |
+| `zoom` | The zoom being cut now; `null` when not cutting |
+| `progress` | Share of those zooms done, 0 to 1 |
+| `rows` | Rows loaded so far |
+| `tiles` | Tiles written |
+| `features_dropped` | Features left out to keep low-zoom tiles within `max_tile_bytes` and `max_tile_features` |
+| `peak_memory_mb` | The most memory the loaded data held |
+| `error` | Why it failed (for example, the memory limit it would have gone over), else `null` |
+| `started_at`, `finished_at` | Unix seconds; `finished_at` is `null` until it ends |
 
 ### `GET /admin/health`
 

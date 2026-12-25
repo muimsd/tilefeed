@@ -888,6 +888,7 @@ mod tests {
                 database: None,
                 channel: None,
                 max_concurrent_renders: None,
+                memory: Default::default(),
             }],
             updates: UpdateConfig::default(),
             publish: PublishConfig::default(),
@@ -898,6 +899,7 @@ mod tests {
             metrics: MetricsConfig::default(),
             admin: None,
             source_pools: SourcePoolsConfig::default(),
+            memory: Default::default(),
         }
     }
 

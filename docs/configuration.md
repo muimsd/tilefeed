@@ -66,7 +66,7 @@ name = "basemap"
 mbtiles_path = "./basemap.mbtiles"
 min_zoom = 0
 max_zoom = 14
-generation_backend = "tippecanoe" # tippecanoe | gdal | native
+generation_backend = "tippecanoe" # tippecanoe | gdal | native | memory | on_demand
 
 [sources.tippecanoe]
 drop_densest_as_needed = true
@@ -154,6 +154,8 @@ sslrootcert = "/etc/ssl/certs/provider-ca.pem"
 | `listen` | bool | true | `false`: don't LISTEN for notifications. `serve` serves the MBTiles as they are and something else (a scheduled `generate`) keeps them fresh. `watch` refuses to start, unless a source has `watch_files`. |
 | `file_poll_secs` | int | 5 | How often [`watch_files`](#watching-source-files) are checked for changes |
 | `listen_database` | table | `[database]` | The database to LISTEN on, when it isn't `[database]`: the keys of a [source `database`](#sourcesdatabase), each defaulting to `[database]`'s. One connection LISTENs on every source's channel. |
+| `low_zoom_max` | int | 4 | [`memory`](memory-backend.md#live-updates) sources re-render zooms up to this one at most once per `low_zoom_debounce_ms` |
+| `low_zoom_debounce_ms` | int | 2000 | How long those low-zoom re-renders collect changes before they run. `0` re-renders them with every batch. |
 
 ### `[serve]`
 
@@ -209,7 +211,7 @@ See [Metrics](metrics.md) for the full metric reference.
 | `mbtiles_path` | string | yes | Output MBTiles file path |
 | `min_zoom` | int | yes | Minimum zoom level |
 | `max_zoom` | int | yes | Maximum zoom level |
-| `generation_backend` | string | no | `"tippecanoe"` (default), `"gdal"`, `"native"`, or `"on_demand"` (render tiles when requested, see [On demand](#on-demand)) |
+| `generation_backend` | string | no | `"tippecanoe"` (default), `"gdal"`, `"native"`, `"memory"` (read the data once and cut every tile in memory, see [Memory backend](memory-backend.md)), or `"on_demand"` (render tiles when requested, see [On demand](#on-demand)) |
 | `watch_files` | list of paths | no | Files or directories the source's data is read from, e.g. a GeoPackage behind OGR_FDW. A change regenerates the source; see [Watching source files](#watching-source-files) |
 | `database` | table | no | The source's own database connection; see [`[sources.database]`](#sourcesdatabase). Unset: `[database]`. |
 | `channel` | string | no | The NOTIFY channel this source's updates arrive on (default `[updates] channel`). Same rules as `[updates] channel`. Sources on different channels may use the same layer names. |
@@ -367,6 +369,33 @@ The webhook payload is a JSON object with an `event` field (`"generate_complete"
 
 See [Tippecanoe Settings](tippecanoe.md).
 
+### `[sources.memory]`
+
+Settings of the [memory backend](memory-backend.md), and of pre-building an
+on-demand source in memory.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `memory_limit_mb` | int | 1024 | The most memory this source's build may hold |
+| `fallback` | string | `"fail"` | When the data doesn't fit: `"fail"`, `"native"` or `"tippecanoe"` |
+| `bounds` | `[w, s, e, n]` | data extent | Only load and cut features intersecting this box (degrees) |
+| `buffer` | int | `[sources.tippecanoe] buffer`, else 5 | Pixels (of a 256-pixel tile) of geometry kept around each tile when clipping, at most 128 |
+| `max_tile_bytes` | int | 500000 | Below `max_zoom`, the most bytes (gzipped) of a tile before features are dropped |
+| `max_tile_features` | int | 200000 | Below `max_zoom`, the most features of a tile before features are dropped |
+| `tiny_polygons` | string | `"drop"` | Polygons under one tile unit at reduced zooms: `"drop"`, or `"accumulate"` into unit squares |
+| `prebuild_max_zoom` | int | unset | `on_demand` sources only: [pre-build](memory-backend.md#pre-building-an-on-demand-source) zooms `min_zoom` to this one in memory, deeper ones render on demand |
+
+### `[memory]`
+
+Limits shared by every memory build of the process (`memory` sources and
+pre-builds).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `max_concurrent_builds` | int | 1 | Builds running at once; others wait |
+| `memory_limit_mb` | int | 4096 | Memory all running builds may hold together |
+| `threads` | int | CPU cores | Threads cutting tiles |
+
 ## Generation Backends
 
 ### Tippecanoe (default)
@@ -424,6 +453,25 @@ feature at its deepest zoom.
 `drop_rate = 1` keeps every point; `reduce_low_zooms = false` keeps every line and
 polygon unsimplified.
 
+### Memory
+
+No external dependencies. Reads each layer once (one query per layer), holds
+the rows in memory, and cuts every tile from them with the native encoder's
+selection, properties and thinning, clipping geometry to the tile. Much
+faster than the native backend when there are many tiles, within a memory
+budget (`[sources.memory] memory_limit_mb`, default 1024 MB) and with a
+`fallback` for data that doesn't fit. Low-zoom tiles are held to a size
+(`max_tile_bytes`, `max_tile_features`). See [Memory backend](memory-backend.md).
+
+```toml
+[[sources]]
+name = "parcels"
+mbtiles_path = "./parcels.mbtiles"
+min_zoom = 0
+max_zoom = 14
+generation_backend = "memory"
+```
+
 ### On demand
 
 Nothing is generated up front. `generate` (and the generation `serve` runs at
@@ -469,6 +517,10 @@ generation_backend = "on_demand"
   tiles, and `export` or publishing copies only the tiles rendered so far.
 - With `[updates] listen = false` nothing drops tiles, so a rendered tile stays as it
   was rendered until the next restart.
+- **Low zooms can be pre-built.** `[sources.memory] prebuild_max_zoom` builds
+  zooms `min_zoom` through it in memory (in the background under `serve`) and
+  leaves deeper ones on demand. See
+  [Pre-building an on-demand source](memory-backend.md#pre-building-an-on-demand-source).
 
 ## Watching source files
 

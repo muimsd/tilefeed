@@ -36,6 +36,10 @@ serde_json = "1"
 geo-types = "0.7"
 geo = "0.28"
 
+# In-memory tile builds: spatial index and parallel tile cutting
+rstar = "0.12"
+rayon = "1"
+
 # MVT (Mapbox Vector Tile) encoding
 prost = "0.13"
 prost-types = "0.13"

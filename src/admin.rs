@@ -45,6 +45,7 @@ use tracing::{info, warn};
 use crate::cache::TileCache;
 use crate::config::{AdminConfig, AppConfig, SourceConfig};
 use crate::mbtiles::MbtilesStore;
+use crate::memory::status::Phase;
 use crate::metrics::metrics;
 use crate::pools::Pools;
 use crate::registry::{remove_mbtiles_files, LiveSource, Origin, Registry, SourceParts};
@@ -457,6 +458,7 @@ impl Admin {
                 "update_failures": source.stats.update_failures.load(Ordering::Relaxed),
                 "last_error": last_error,
                 "pool": pool,
+                "build": source.build_status().map(|b| b.view()),
             },
         })
     }
@@ -838,6 +840,12 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
     // here on is stored or cached; then clear what it cached; then hand new
     // requests the new one.
     let cache_cleared = existing.is_some() && (redraw || reuse.is_none());
+    // A pre-build of the same tiles into the same store carries on under the
+    // new definition; any other is cancelled with the old one.
+    let carried = reuse
+        .filter(|old| old.config.memory == live.config.memory)
+        .and_then(|old| old.take_build())
+        .filter(|b| !matches!(b.phase(), Phase::Failed | Phase::Cancelled));
     if let Some(old) = &existing {
         old.retire();
         // A render cache no definition uses any more goes with the old one.
@@ -851,6 +859,12 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
         }
     }
     admin.registry.insert(live.clone());
+    match carried {
+        Some(build) => live.set_build(build),
+        None => {
+            crate::memory::spawn_prebuild(&live);
+        }
+    }
 
     let created = existing.is_none();
     info!(

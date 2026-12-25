@@ -2206,3 +2206,683 @@ properties = ["name"]
 
     listener.abort();
 }
+
+// ---------------------------------------------------------------------------
+// The memory backend
+// ---------------------------------------------------------------------------
+
+/// A tile's features by layer: `(id, properties)`, sorted (encoders may
+/// order features and layers differently).
+fn features(data: &[u8]) -> BTreeMap<String, Vec<(u64, Props)>> {
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(data)
+        .read_to_end(&mut raw)
+        .unwrap();
+    let tile = Tile::decode(raw.as_slice()).expect("valid MVT");
+    tile.layers
+        .into_iter()
+        .map(|layer| {
+            let mut features: Vec<(u64, Props)> = layer
+                .features
+                .iter()
+                .map(|f| {
+                    let props = f
+                        .tags
+                        .chunks(2)
+                        .map(|kv| {
+                            (
+                                layer.keys[kv[0] as usize].clone(),
+                                value_string(&layer.values[kv[1] as usize]),
+                            )
+                        })
+                        .collect();
+                    (f.id.unwrap_or(0), props)
+                })
+                .collect();
+            features.sort();
+            (layer.name, features)
+        })
+        .collect()
+}
+
+/// Tiles by TMS coordinates, each decoded with [`features`].
+type TileFeatures = BTreeMap<(u8, u32, u32), BTreeMap<String, Vec<(u64, Props)>>>;
+
+/// Every stored tile, decoded with [`features`], by TMS coordinates.
+fn all_features(store: &MbtilesStore) -> TileFeatures {
+    store
+        .all_tile_coords()
+        .unwrap()
+        .into_iter()
+        .map(|(z, x, tms_y)| {
+            let data = store.get_tile_raw_tms(z, x, tms_y).unwrap().unwrap();
+            ((z, x, tms_y), features(&data))
+        })
+        .collect()
+}
+
+/// Wait for a build to finish, and return how it ended.
+async fn finished(status: &crate::memory::status::BuildStatus) -> crate::memory::status::BuildView {
+    for _ in 0..600 {
+        let view = status.view();
+        if view.state.finished() {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the build did not finish: {:?}", status.view());
+}
+
+/// Points (some multi-points), lines (some multi), polygons with holes and
+/// multi-polygons, big and tiny, with properties of every type, label
+/// points from the geometry and from a column, boundaries, a filter, a
+/// layer starting deeper, property rules and point thinning.
+const MIXED_DATA: &str = "
+CREATE TABLE pois (id int PRIMARY KEY, name text, kind text, rank int, score float8,
+    open bool, tags jsonb, geom geometry(Geometry, 4326));
+INSERT INTO pois SELECT i, 'poi ' || i, CASE WHEN i % 3 = 0 THEN 'cafe' ELSE 'shop' END,
+    i % 7, i * 0.25, i % 2 = 0,
+    CASE WHEN i % 5 = 0 THEN NULL ELSE jsonb_build_object('a', i, 'b', ARRAY[i, 2]) END,
+    CASE WHEN i % 10 = 0
+        THEN ST_Collect(ST_Point(2.2 + (i % 37) * 0.0071, 48.8 + (i % 23) * 0.0043, 4326),
+                        ST_Point(2.2 + (i % 37) * 0.0071 + 0.03, 48.8 + (i % 23) * 0.0043, 4326))
+        ELSE ST_Point(2.2 + (i % 37) * 0.0071 + (i / 37) * 0.00013,
+                      48.8 + (i % 23) * 0.0043 + (i / 23) * 0.00011, 4326) END
+FROM generate_series(1, 1500) i;
+
+CREATE TABLE roads (id int PRIMARY KEY, name text, geom geometry(Geometry, 4326));
+INSERT INTO roads SELECT i, 'road ' || i,
+    CASE WHEN i % 4 = 0
+        THEN ST_Collect(
+            ST_MakeLine(ST_Point(2.21 + i * 0.003, 48.81, 4326), ST_Point(2.24 + i * 0.003, 48.86 + (i % 3) * 0.01, 4326)),
+            ST_MakeLine(ST_Point(2.25 + i * 0.003, 48.80, 4326), ST_Point(2.26 + i * 0.003, 48.79, 4326)))
+        ELSE ST_MakeLine(ARRAY[ST_Point(2.2 + i * 0.002, 48.80 + (i % 5) * 0.004, 4326),
+                               ST_Point(2.23 + i * 0.002, 48.84, 4326),
+                               ST_Point(2.25 + i * 0.002, 48.83 - (i % 4) * 0.01, 4326),
+                               ST_Point(2.31 + i * 0.002, 48.90, 4326)]) END
+FROM generate_series(1, 60) i;
+
+CREATE TABLE parks (id int PRIMARY KEY, name text, area float8, geom geometry(Geometry, 4326));
+INSERT INTO parks SELECT i, 'park ' || i, i * 1.5,
+    CASE
+        WHEN i % 6 = 0 THEN ST_Collect(
+            ST_MakeEnvelope(2.2 + (i % 11) * 0.02, 48.8 + (i % 7) * 0.015, 2.21 + (i % 11) * 0.02, 48.808 + (i % 7) * 0.015, 4326),
+            ST_MakeEnvelope(2.24 + (i % 11) * 0.02, 48.82 + (i % 7) * 0.015, 2.243 + (i % 11) * 0.02, 48.823 + (i % 7) * 0.015, 4326))
+        WHEN i % 6 = 1 THEN ST_Difference(
+            ST_MakeEnvelope(2.2 + (i % 11) * 0.02, 48.8 + (i % 7) * 0.015, 2.23 + (i % 11) * 0.02, 48.82 + (i % 7) * 0.015, 4326),
+            ST_MakeEnvelope(2.205 + (i % 11) * 0.02, 48.805 + (i % 7) * 0.015, 2.22 + (i % 11) * 0.02, 48.81 + (i % 7) * 0.015, 4326))
+        WHEN i % 6 = 2 THEN ST_MakeEnvelope(2.2 + i * 0.001, 48.85, 2.20005 + i * 0.001, 48.85005, 4326)
+        ELSE ST_Buffer(ST_Point(2.2 + (i % 13) * 0.017, 48.8 + (i % 9) * 0.011, 4326), 0.004, 8) END
+FROM generate_series(1, 90) i;
+-- One park larger than many tiles, with a hole a tile fits in
+INSERT INTO parks VALUES (1000, 'forest', 1e6, ST_Difference(
+    ST_MakeEnvelope(2.0, 48.6, 2.6, 49.0, 4326), ST_MakeEnvelope(2.1, 48.65, 2.3, 48.75, 4326)));
+
+CREATE TABLE places (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326), label geometry(Point, 4326));
+INSERT INTO places SELECT i, 'place ' || i,
+    ST_MakeEnvelope(2.3 + i * 0.01, 48.85, 2.305 + i * 0.01, 48.855, 4326),
+    -- Some labels far from their polygon
+    CASE WHEN i % 3 = 0 THEN ST_Point(2.5 + i * 0.01, 48.95, 4326) ELSE ST_Point(2.302 + i * 0.01, 48.852, 4326) END
+FROM generate_series(1, 20) i;
+";
+
+/// The layers of [`MIXED_DATA`], for a source with `backend`.
+fn mixed_source(name: &str, schema: &str, backend: &str, extra: &str) -> String {
+    format!(
+        r#"
+[[sources]]
+name = "{name}"
+mbtiles_path = "{{dir}}/{name}.mbtiles"
+min_zoom = 8
+max_zoom = 13
+generation_backend = "{backend}"
+{extra}
+
+[[sources.layers]]
+name = "{name}_pois"
+schema = "{schema}"
+table = "pois"
+[[sources.layers.property_rules]]
+below_zoom = 12
+exclude = ["tags", "score"]
+
+[[sources.layers]]
+name = "{name}_roads"
+schema = "{schema}"
+table = "roads"
+min_zoom = 10
+simplify_tolerance = 0.00001
+
+[[sources.layers]]
+name = "{name}_parks"
+schema = "{schema}"
+table = "parks"
+properties = ["name", "area"]
+filter = "id % 13 <> 0"
+generate_label_points = true
+generate_boundary_lines = true
+
+[[sources.layers]]
+name = "{name}_places"
+schema = "{schema}"
+table = "places"
+max_zoom = 12
+generate_label_points = true
+label_point_column = "label"
+"#
+    )
+}
+
+/// The memory backend draws the same tiles as the native one, with the same
+/// features and properties in each: only geometry differs (clipped to the
+/// buffer). Its MBTiles exports to PMTiles like any other.
+#[tokio::test]
+async fn memory_matches_native_tile_for_tile() {
+    let sources = format!(
+        "{}\n{}",
+        mixed_source("it_meq_native", "it_mem_eq", "native", ""),
+        mixed_source("it_meq_memory", "it_mem_eq", "memory", "")
+    );
+    let Some(db) = TestDb::new("it_mem_eq", MIXED_DATA, &sources).await else {
+        return;
+    };
+    db.generate().await;
+    let native = all_features(&db.store(0));
+    let memory = all_features(&db.store(1));
+    assert!(native.len() > 50, "{} tiles", native.len());
+    let rename = |tiles: TileFeatures, from: &str| {
+        tiles
+            .into_iter()
+            .map(|(t, layers)| {
+                let layers = layers
+                    .into_iter()
+                    .map(|(name, f)| (name.replacen(from, "it_meq", 1), f))
+                    .collect::<BTreeMap<_, _>>();
+                (t, layers)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let native = rename(native, "it_meq_native");
+    let memory = rename(memory, "it_meq_memory");
+    let only_native: Vec<_> = native.keys().filter(|t| !memory.contains_key(t)).collect();
+    let only_memory: Vec<_> = memory.keys().filter(|t| !native.contains_key(t)).collect();
+    assert!(
+        only_native.is_empty() && only_memory.is_empty(),
+        "tiles only native drew: {only_native:?}; only memory: {only_memory:?}"
+    );
+    for (tile, layers) in &native {
+        let theirs = &memory[tile];
+        for (name, feats) in layers {
+            // A polygon's boundary is drawn only where it is: a tile inside
+            // the polygon gets none (natively it gets the whole ring).
+            if name.ends_with("_boundary") {
+                let mine = theirs.get(name).map(Vec::as_slice).unwrap_or_default();
+                assert!(
+                    mine.iter().all(|f| feats.contains(f)),
+                    "{tile:?} {name}: memory drew a boundary native didn't"
+                );
+                continue;
+            }
+            let mine = theirs
+                .get(name)
+                .unwrap_or_else(|| panic!("{tile:?}: no {name} in memory"));
+            if feats != mine {
+                let a: BTreeSet<_> = feats.iter().map(|f| f.0).collect();
+                let b: BTreeSet<_> = mine.iter().map(|f| f.0).collect();
+                panic!(
+                    "{tile:?} {name}: only native {:?}, only memory {:?}",
+                    a.difference(&b).collect::<Vec<_>>(),
+                    b.difference(&a).collect::<Vec<_>>()
+                );
+            }
+        }
+        let without_boundaries = |l: &BTreeMap<String, Vec<(u64, Props)>>| {
+            l.keys().filter(|n| !n.ends_with("_boundary")).count()
+        };
+        assert_eq!(
+            without_boundaries(layers),
+            without_boundaries(theirs),
+            "{tile:?}: layers"
+        );
+    }
+    // Thinning, the late layer and property rules all showed up
+    let at = |z: u8| -> usize {
+        native
+            .iter()
+            .filter(|((tz, _, _), _)| *tz == z)
+            .map(|(_, l)| l.get("it_meq_pois").map_or(0, Vec::len))
+            .sum()
+    };
+    assert!(at(8) < at(13), "points thin out at low zooms");
+    assert!(native
+        .iter()
+        .all(|((z, _, _), l)| *z >= 10 || !l.contains_key("it_meq_roads")));
+
+    // Geometry stays within the tile and its buffer (labels are drawn where
+    // they are, as natively).
+    let store = db.store(1);
+    for (z, x, y) in store.all_tile_coords().unwrap() {
+        let data = store.get_tile_raw_tms(z, x, y).unwrap().unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(data.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        for layer in Tile::decode(raw.as_slice()).unwrap().layers {
+            if layer.name.ends_with("_labels") {
+                continue;
+            }
+            for f in &layer.features {
+                for part in crate::mvt::decode_geometry(&f.geometry) {
+                    for (px, py) in part {
+                        assert!(
+                            (-81..=4177).contains(&px) && (-81..=4177).contains(&py),
+                            "{} at z{z}/{x}/{y}: ({px}, {py})",
+                            layer.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A memory build feeds PMTiles export
+    let pmtiles = db.dir.join("memory.pmtiles");
+    let stats = crate::pmtiles::export_mbtiles(
+        &db.config.sources[1].mbtiles_path,
+        pmtiles.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stats.min_zoom, 8);
+    assert_eq!(stats.max_zoom, 13);
+    let mut archive =
+        crate::pmtiles::ArchiveReader::open(std::fs::File::open(&pmtiles).unwrap()).unwrap();
+    let (z, x, tms_y) = store.all_tile_coords().unwrap()[0];
+    let y = (1u32 << z) - 1 - tms_y;
+    let tile = archive
+        .get_tile(z, x, y)
+        .unwrap()
+        .expect("the tile is in the archive");
+    let mut raw = Vec::new();
+    if is_gzipped(&tile) {
+        flate2::read::GzDecoder::new(tile.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+    } else {
+        raw = tile;
+    }
+    let mut stored = Vec::new();
+    flate2::read::GzDecoder::new(store.get_tile(z, x, y).unwrap().unwrap().as_slice())
+        .read_to_end(&mut stored)
+        .unwrap();
+    assert_eq!(raw, stored);
+}
+
+/// A build that doesn't fit its budget stops loading and fails, leaving the
+/// MBTiles it would have replaced alone; with `fallback = "native"` the
+/// source is generated anyway, with the native backend's tiles.
+#[tokio::test]
+async fn memory_budget_fails_cleanly_or_falls_back() {
+    let sql = "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
+        INSERT INTO pts SELECT i, 'point number ' || i,
+            ST_Point(2.2 + (i % 300) * 0.001, 48.8 + (i / 300) * 0.001, 4326)
+        FROM generate_series(1, 40000) i;";
+    let source = |name: &str, backend: &str, memory: &str| {
+        format!(
+            r#"
+[[sources]]
+name = "{name}"
+mbtiles_path = "{{dir}}/{name}.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "{backend}"
+{memory}
+[[sources.layers]]
+name = "{name}_pts"
+schema = "it_mem_budget"
+table = "pts"
+"#
+        )
+    };
+    let sources = format!(
+        "{}{}{}",
+        source(
+            "it_mb_fail",
+            "memory",
+            "[sources.memory]\nmemory_limit_mb = 1\n"
+        ),
+        source(
+            "it_mb_native",
+            "memory",
+            "[sources.memory]\nmemory_limit_mb = 1\nfallback = \"native\"\n"
+        ),
+        source("it_mb_ref", "native", ""),
+    );
+    let Some(db) = TestDb::new("it_mem_budget", sql, &sources).await else {
+        return;
+    };
+    let reader = db.reader().await;
+
+    // A file from an earlier run
+    let old = MbtilesStore::create(&db.config.sources[0].mbtiles_path).unwrap();
+    old.put_tile(1, 0, 0, b"old").unwrap();
+    drop(old);
+    let err = generate_source(&db.config.sources[0], &reader, None, None)
+        .await
+        .expect_err("over budget");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("memory_limit_mb") && message.contains("1 MB"),
+        "{message}"
+    );
+    assert_eq!(
+        db.store(0).get_tile(1, 0, 0).unwrap().as_deref(),
+        Some(&b"old"[..])
+    );
+    let m = crate::metrics::metrics();
+    assert_eq!(
+        m.memory_builds.with(&["it_mb_fail", "over_budget"]).get(),
+        1
+    );
+    let peak = m.memory_build_peak_bytes.with(&["it_mb_fail"]).get();
+    assert!(
+        peak > 1024 * 1024 && peak < 8 * 1024 * 1024,
+        "stopped near the limit: {peak}"
+    );
+
+    generate_source(&db.config.sources[1], &reader, None, None)
+        .await
+        .unwrap();
+    generate_source(&db.config.sources[2], &reader, None, None)
+        .await
+        .unwrap();
+    let fallback = all_features(&db.store(1));
+    let reference = all_features(&db.store(2));
+    assert!(!fallback.is_empty());
+    assert_eq!(fallback.len(), reference.len());
+    for (tile, layers) in &reference {
+        assert_eq!(
+            layers["it_mb_ref_pts"], fallback[tile]["it_mb_native_pts"],
+            "{tile:?}"
+        );
+    }
+}
+
+/// An on-demand source with `prebuild_max_zoom` serves on demand while its
+/// low zooms build (here, while the build waits for a slot), stores them
+/// when built, renders deeper zooms on demand, and a change drops what it
+/// touched, built or rendered. A change while the build runs keeps the
+/// build from writing the tiles it touched.
+#[tokio::test]
+async fn hybrid_serves_before_during_and_after_its_prebuild() {
+    let Some(db) = TestDb::new(
+        "it_hybrid",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {}), (2, 'Yoyogi', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_hy_parks');",
+            square(PARIS.0, PARIS.1, 0.002),
+            square(TOKYO.0, TOKYO.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_hybrid"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 13
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_hy_parks"
+schema = "it_hybrid"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let source = &db.config.sources[0];
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let registry = crate::registry::tests::registry_for(
+        &db.config,
+        HashMap::from([(source.name.clone(), store.clone())]),
+    );
+    let live = registry.get(&source.name).unwrap();
+    let renderer = crate::ondemand::Renderer::new(4);
+    let name_at = |(lon, lat): (f64, f64), z: u8| {
+        let (renderer, live) = (&renderer, &live);
+        async move {
+            let data = renderer
+                .get_or_render(live, tile_at(lon, lat, z))
+                .await
+                .unwrap()
+                .expect("a tile");
+            decode(&data)["it_hy_parks"][0]["name"].clone()
+        }
+    };
+
+    // Before: the build waits for a slot; tiles render on demand.
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    let status = crate::memory::spawn_prebuild(&live).expect("a pre-build");
+    assert_eq!(status.view().state, crate::memory::status::Phase::Queued);
+    assert_eq!(name_at(PARIS, 10).await, "Luxembourg");
+    assert_eq!(store.lock().await.tile_count().unwrap(), 1);
+    drop(slot);
+    let view = finished(&status).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    assert_eq!(view.progress, 1.0);
+    assert!(view.rows == 2 && view.peak_memory_mb > 0.0, "{view:?}");
+    // After: z10-11 stored for both parks, z12+ only once requested
+    assert_eq!(store.lock().await.tile_count().unwrap(), 4);
+    assert_eq!(view.tiles, 4);
+    let t = tile_at(TOKYO.0, TOKYO.1, 11);
+    let built = store
+        .lock()
+        .await
+        .get_tile(t.z, t.x, t.y)
+        .unwrap()
+        .expect("pre-built");
+    let rendered = crate::generator::render_tile(source, &live.reader, &t)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(features(&built), features(&rendered));
+    assert_eq!(name_at(PARIS, 13).await, "Luxembourg");
+    assert_eq!(store.lock().await.tile_count().unwrap(), 5);
+
+    // A change drops the built and the rendered tiles it touched
+    let (mut rx, listener) = start_watch_on(&db, store.clone()).await;
+    first_update(
+        &db,
+        &mut rx,
+        "UPDATE parks SET name = 'Jardin' WHERE id = 1",
+    )
+    .await;
+    let p = tile_at(PARIS.0, PARIS.1, 11);
+    assert!(store
+        .lock()
+        .await
+        .get_tile(p.z, p.x, p.y)
+        .unwrap()
+        .is_none());
+    assert_eq!(name_at(PARIS, 11).await, "Jardin");
+    assert_eq!(name_at(PARIS, 13).await, "Jardin");
+    listener.abort();
+
+    // During a build: where data changed since it began, it writes nothing.
+    store
+        .lock()
+        .await
+        .delete_tile_range(&crate::tiles::TileRange {
+            z: 10,
+            x_min: 0,
+            x_max: 1023,
+            y_min: 0,
+            y_max: 1023,
+        })
+        .unwrap();
+    let status = Arc::new(crate::memory::status::BuildStatus::new(10, 10));
+    status.mark_dirty(&[Bounds {
+        min_lon: TOKYO.0,
+        min_lat: TOKYO.1,
+        max_lon: TOKYO.0,
+        max_lat: TOKYO.1,
+    }]);
+    crate::memory::prebuild(source, &live.reader, store.clone(), status.clone())
+        .await
+        .unwrap();
+    let paris = tile_at(PARIS.0, PARIS.1, 10);
+    let tokyo = tile_at(TOKYO.0, TOKYO.1, 10);
+    let store = store.lock().await;
+    assert!(store.get_tile(paris.z, paris.x, paris.y).unwrap().is_some());
+    assert!(store.get_tile(tokyo.z, tokyo.x, tokyo.y).unwrap().is_none());
+}
+
+/// Through the admin API: a PUT with `prebuild_max_zoom` starts a build in
+/// the background and GET shows it; re-PUT with a changed definition
+/// cancels it and starts another; re-PUT unchanged keeps a finished one.
+#[tokio::test]
+async fn admin_prebuilds_and_cancels_on_re_put() {
+    let Some(db) = TestDb::new(
+        "it_dyn_build",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let d = Dynamic::start(&db);
+    let parks = [("it_dbu_parks", "parks")];
+    let prebuild = serde_json::json!({ "memory": { "prebuild_max_zoom": 11 } });
+    let build = |body: &serde_json::Value| body["source"]["state"]["build"].clone();
+
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    let (status, body) =
+        d.h.put(
+            "it-dbu",
+            on_demand_source("it_dyn_build", &parks, prebuild.clone()),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    assert_eq!(build(&body)["state"], "queued", "{body}");
+    assert_eq!(build(&body)["max_zoom"], 11);
+    // Served on demand meanwhile
+    assert_eq!(
+        d.name_at("it-dbu", "it_dbu_parks", PARIS).await,
+        "Luxembourg"
+    );
+    let first = d.h.registry.get("it-dbu").unwrap().build_status().unwrap();
+
+    // Changed: the queued build is cancelled, another takes its place
+    let mut changed = prebuild.clone();
+    changed["max_zoom"] = 13.into();
+    let (status, body) =
+        d.h.put(
+            "it-dbu",
+            on_demand_source("it_dyn_build", &parks, changed.clone()),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(
+        finished(&first).await.state,
+        crate::memory::status::Phase::Cancelled
+    );
+    drop(slot);
+    let second = d.h.registry.get("it-dbu").unwrap().build_status().unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    let view = finished(&second).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    let (_, body) = d.h.get("/admin/sources/it-dbu").await;
+    let shown = &body["state"]["build"];
+    assert_eq!(shown["state"], "done", "{body}");
+    assert_eq!(shown["progress"], 1.0);
+    assert_eq!(shown["tiles"], 2);
+    assert!(shown["peak_memory_mb"].as_f64().unwrap() > 0.0);
+
+    // Unchanged: the finished build stands, its tiles kept
+    let (status, body) =
+        d.h.put("it-dbu", on_demand_source("it_dyn_build", &parks, changed))
+            .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["cache_cleared"], false);
+    let third = d.h.registry.get("it-dbu").unwrap().build_status().unwrap();
+    assert!(Arc::ptr_eq(&second, &third));
+    assert_eq!(build(&body)["state"], "done");
+}
+
+/// After a memory build, a change redraws the deeper zooms at once and the
+/// low ones together after `low_zoom_debounce_ms`.
+#[tokio::test]
+async fn memory_updates_redraw_low_zooms_after_their_debounce() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_mem_watch",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_mw_parks');",
+            square(PARIS.0, PARIS.1, 0.02)
+        ),
+        r#"
+[[sources]]
+name = "it_mem_watch"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 3
+max_zoom = 6
+generation_backend = "memory"
+
+[[sources.layers]]
+name = "it_mw_parks"
+schema = "it_mem_watch"
+table = "parks"
+reduce_low_zooms = false
+"#,
+        "low_zoom_max = 4\nlow_zoom_debounce_ms = 300",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let name = |z: u8| {
+        let store = store.clone();
+        async move {
+            layers_at(&*store.lock().await, PARIS.0, PARIS.1, z)["it_mw_parks"][0]["name"].clone()
+        }
+    };
+    for z in 3..=6 {
+        assert_eq!(name(z).await, "Luxembourg", "z{z}");
+    }
+    let (mut rx, listener) = start_watch_on(&db, store.clone()).await;
+    let now = first_update(
+        &db,
+        &mut rx,
+        "UPDATE parks SET name = 'Jardin' WHERE id = 1",
+    )
+    .await;
+    assert!(now.iter().all(|a| a.min_zoom >= 5), "{now:?}");
+    assert_eq!(name(5).await, "Jardin");
+    assert_eq!(name(6).await, "Jardin");
+    let later = next_update(&mut rx, "it_mem_watch").await;
+    assert!(later.iter().all(|a| a.max_zoom <= 4), "{later:?}");
+    assert_eq!(name(3).await, "Jardin");
+    assert_eq!(name(4).await, "Jardin");
+    assert!(
+        crate::metrics::metrics()
+            .low_zoom_flushes
+            .with(&["it_mem_watch"])
+            .get()
+            >= 1
+    );
+    listener.abort();
+}

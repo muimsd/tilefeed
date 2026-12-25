@@ -97,6 +97,24 @@ walking `/aaa/0/0/0.pbf`, `/aab/0/0/0.pbf`, … could grow the registry without 
 | `tilefeed_generate_total` | counter | `source`, `result` | Generation runs. `result`: `success`, `failure` |
 | `tilefeed_generate_duration_seconds` | histogram | `source` | Duration of a full generation |
 
+### Memory builds
+
+[Memory backend](memory-backend.md) builds, and pre-builds of on-demand sources.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `tilefeed_memory_builds_total` | counter | `source`, `result` | Builds. `result`: `success`, `failure`, `over_budget` (the data didn't fit; a fallback may still have generated the source), `cancelled` |
+| `tilefeed_memory_build_duration_seconds` | histogram | `source` | Duration of a build, loading and cutting |
+| `tilefeed_memory_build_rows_total` | counter | `source` | Rows loaded into memory |
+| `tilefeed_memory_build_peak_bytes` | gauge | `source` | The most memory the source's last build held |
+| `tilefeed_memory_build_tiles_total` | counter | `source` | Tiles written by builds |
+| `tilefeed_memory_features_dropped_total` | counter | `source` | Features left out to keep tiles within `max_tile_bytes` and `max_tile_features` |
+| `tilefeed_memory_tiles_limited_total` | counter | `source`, `result` | Tiles over a limit. `result`: `reduced` (features were dropped to fit), `oversize` (still over, or at `max_zoom` where nothing is dropped, written as is) |
+| `tilefeed_memory_builds_running` | gauge | — | Builds running now (at most `[memory] max_concurrent_builds`) |
+| `tilefeed_memory_reserved_bytes` | gauge | — | Memory reserved by running builds from `[memory] memory_limit_mb` |
+| `tilefeed_tile_render_zoom_duration_seconds` | histogram | `zoom` | Time to render one tile from PostGIS (on-demand renders and incremental updates, every backend), by zoom |
+| `tilefeed_low_zoom_flushes_total` | counter | `source` | Held-back low-zoom re-renders applied (`[updates] low_zoom_debounce_ms`) |
+
 ### Incremental updates
 
 | Metric | Type | Labels | Description |

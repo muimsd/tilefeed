@@ -85,11 +85,22 @@ pub async fn start_listener(
 ///
 /// Returns `Err` when the channel closes: the source's worker is no longer
 /// wanted (its source was removed).
+#[cfg(test)]
 async fn next_batch<T>(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
     debounce_ms: u64,
 ) -> Result<Vec<T>> {
     let first = rx.recv().await.context("notification channel closed")?;
+    Ok(fill_batch(rx, first, debounce_ms).await)
+}
+
+/// The batch starting with `first`: it and whatever else arrives within
+/// the debounce window.
+async fn fill_batch<T>(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+    first: T,
+    debounce_ms: u64,
+) -> Vec<T> {
     let mut batch = vec![first];
 
     let deadline = Instant::now() + Duration::from_millis(debounce_ms);
@@ -106,7 +117,7 @@ async fn next_batch<T>(
         }
     }
 
-    Ok(batch)
+    batch
 }
 
 async fn run_listener(
@@ -294,6 +305,114 @@ impl Workers {
 /// arrived meanwhile) before its changes are given up on.
 const UPDATE_RETRIES: u32 = 3;
 
+/// The low zooms up to which a source's updates are held back and applied
+/// together (`[updates] low_zoom_max`): `memory` sources, unless
+/// `low_zoom_debounce_ms` is 0. An on-demand source (pre-built or not) only
+/// drops the tiles an update touches, which costs nothing to do at once and
+/// leaves no stale tile behind.
+fn low_zoom_deferral(config: &AppConfig, source: &crate::config::SourceConfig) -> Option<u8> {
+    (source.uses_memory_encoder()
+        && !source.renders_on_demand()
+        && !config.updates.low_zoom_debounce().is_zero())
+    .then(|| config.updates.low_zoom_max().min(source.max_zoom))
+}
+
+/// Low-zoom changes waiting for their flush.
+#[derive(Default)]
+struct LowZooms {
+    areas: Vec<crate::events::ChangedArea>,
+    layers: BTreeSet<String>,
+    /// When they are applied: one debounce after the first of them arrived,
+    /// however many follow, so a steady stream of edits still lands.
+    due: Option<Instant>,
+    failures: u32,
+}
+
+impl LowZooms {
+    fn add(
+        &mut self,
+        areas: Vec<crate::events::ChangedArea>,
+        layers: &[UpdateEvent],
+        wait: Duration,
+    ) {
+        if areas.is_empty() {
+            return;
+        }
+        self.areas.extend(areas);
+        self.layers
+            .extend(layers.iter().map(|e| e.layer_name.clone()));
+        self.due.get_or_insert_with(|| Instant::now() + wait);
+    }
+}
+
+/// Apply the held-back low-zoom changes of source `name`.
+async fn flush_low_zooms(
+    shared: &WorkerShared,
+    registry: &Registry,
+    name: &str,
+    low: &mut LowZooms,
+) {
+    let Some(source) = registry.get(name) else {
+        *low = LowZooms::default();
+        return;
+    };
+    let reader = source.update_reader().unwrap_or(&shared.default_reader);
+    let started = std::time::Instant::now();
+    info!(
+        "Applying {} held-back low-zoom change(s) for source '{}'",
+        low.areas.len(),
+        name
+    );
+    let result = apply_areas(
+        &shared.config,
+        reader,
+        &source.config,
+        &source.store,
+        &shared.outputs,
+        &low.areas,
+        &low.areas,
+        low.layers.iter().cloned().collect(),
+    )
+    .await;
+    metrics()
+        .update_duration
+        .with(&[name])
+        .observe_since(started);
+    match result {
+        Ok(()) => {
+            metrics().low_zoom_flushes.with(&[name]).inc();
+            *low = LowZooms::default();
+        }
+        Err(e) => {
+            metrics().update_errors.with(&[name]).inc();
+            source
+                .stats
+                .update_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            source.stats.record_error(&e);
+            low.failures += 1;
+            if low.failures <= UPDATE_RETRIES {
+                let wait = Duration::from_secs(1 << (low.failures - 1));
+                error!(
+                    "Failed to apply low-zoom changes of source '{}', retrying in {}s: {:#}",
+                    name,
+                    wait.as_secs(),
+                    e
+                );
+                low.due = Some(Instant::now() + wait);
+            } else {
+                error!(
+                    "Failed to apply low-zoom changes of source '{}', giving up on {} change(s): {:#}",
+                    name,
+                    low.areas.len(),
+                    e
+                );
+                *low = LowZooms::default();
+            }
+        }
+    }
+}
+
 /// Apply one source's notifications, batch by batch, until it is removed.
 async fn source_worker(
     shared: Arc<WorkerShared>,
@@ -302,14 +421,27 @@ async fn source_worker(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<UpdateEvent>,
 ) {
     let debounce_ms = shared.config.updates.debounce_ms.unwrap_or(200);
+    let low_wait = shared.config.updates.low_zoom_debounce();
     let mut retry: Vec<UpdateEvent> = Vec::new();
     let mut failures = 0;
+    let mut low = LowZooms::default();
     loop {
         let events = if retry.is_empty() {
-            match next_batch(&mut rx, debounce_ms).await {
-                Ok(events) => events,
-                Err(_) => return,
-            }
+            // Wait for a notification, or for the low zooms to come due.
+            let first = match low.due {
+                Some(due) => tokio::select! {
+                    event = rx.recv() => event,
+                    _ = tokio::time::sleep_until(due) => {
+                        flush_low_zooms(&shared, &registry, &name, &mut low).await;
+                        continue;
+                    }
+                },
+                None => rx.recv().await,
+            };
+            let Some(first) = first else {
+                return;
+            };
+            fill_batch(&mut rx, first, debounce_ms).await
         } else {
             let mut events = std::mem::take(&mut retry);
             while let Ok(event) = rx.try_recv() {
@@ -343,7 +475,10 @@ async fn source_worker(
             }
         };
         match result {
-            Ok(()) => failures = 0,
+            Ok(deferred) => {
+                failures = 0;
+                low.add(deferred, &events, low_wait);
+            }
             Err(e) => {
                 metrics().update_errors.with(&[&name]).inc();
                 source
@@ -376,12 +511,13 @@ async fn source_worker(
     }
 }
 
-/// Apply `events` to `source` once, with its metrics.
+/// Apply `events` to `source` once, with its metrics. Returns the changes
+/// held back for the low-zoom flush.
 async fn apply_batch(
     shared: &WorkerShared,
     source: &LiveSource,
     events: &[UpdateEvent],
-) -> Result<()> {
+) -> Result<Vec<crate::events::ChangedArea>> {
     let name = source.name();
     info!(
         "Processing batch of {} notification(s) for source '{}'",
@@ -391,6 +527,7 @@ async fn apply_batch(
     let reader = source.update_reader().unwrap_or(&shared.default_reader);
     let events: Vec<&UpdateEvent> = events.iter().collect();
     let started = std::time::Instant::now();
+    let build = source.build_status().filter(|b| !b.phase().finished());
     let result = update_source(
         &shared.config,
         reader,
@@ -398,6 +535,8 @@ async fn apply_batch(
         &source.store,
         &shared.outputs,
         &events,
+        build.as_deref(),
+        low_zoom_deferral(&shared.config, &source.config),
     )
     .await;
     metrics()
@@ -451,7 +590,15 @@ fn parse_notification(payload: &str) -> Result<UpdateEvent> {
     })
 }
 
-/// Update a single source's MBTiles with affected tiles
+/// Update a single source's MBTiles with affected tiles.
+///
+/// With `defer_low` (sources drawn by the memory encoder), the changes at
+/// zooms up to it are not applied now but returned, for the worker to apply
+/// together after `[updates] low_zoom_debounce_ms`: a low-zoom tile covers
+/// a large area that a stream of edits would otherwise re-render each time.
+/// `build`, a pre-build running for the source, learns where data changed,
+/// so it doesn't write tiles there from its older snapshot.
+#[allow(clippy::too_many_arguments)]
 async fn update_source(
     config: &AppConfig,
     reader: &PostgisReader,
@@ -459,12 +606,9 @@ async fn update_source(
     mbtiles: &Arc<Mutex<MbtilesStore>>,
     outputs: &UpdateOutputs,
     events: &[&UpdateEvent],
-) -> Result<()> {
-    let publisher = outputs.publisher.as_ref();
-    let event_tx = outputs.event_tx.as_ref();
-    let cache = outputs.cache.as_ref();
-    let on_demand = source.renders_on_demand();
-    let mut all_affected: Vec<TileCoord> = Vec::new();
+    build: Option<&crate::memory::status::BuildStatus>,
+    defer_low: Option<u8>,
+) -> Result<Vec<crate::events::ChangedArea>> {
     let mut areas: Vec<crate::events::ChangedArea> = Vec::new();
 
     // Current bounds of every changed feature, one query per layer: a batch
@@ -493,53 +637,120 @@ async fn update_source(
         };
 
         let (min_zoom, max_zoom) = source.layer_zoom_range(layer);
-        let mut record = |bounds: &Bounds| {
-            // On-demand sources work on ranges: a big area at deep zooms is
-            // millions of tiles, almost none of them ever rendered.
-            if !on_demand {
-                all_affected.extend(affected_tiles(source, layer, bounds));
-            }
-            areas.push(crate::events::ChangedArea::new(bounds, min_zoom, max_zoom));
-        };
-
         if let Some(bounds) = current
             .get(event.layer_name.as_str())
             .and_then(|b| b.get(&event.feature_id))
         {
-            record(bounds);
+            areas.push(crate::events::ChangedArea::new(bounds, min_zoom, max_zoom));
         }
-
         if let Some(ref old_bounds) = event.old_bounds {
-            record(old_bounds);
+            areas.push(crate::events::ChangedArea::new(
+                old_bounds, min_zoom, max_zoom,
+            ));
         }
     }
+
+    if let Some(build) = build {
+        build.mark_dirty(&areas.iter().map(area_bounds).collect::<Vec<_>>());
+    }
+    let (now, deferred) = split_low_zooms(&areas, defer_low);
+    let layers: Vec<String> = events
+        .iter()
+        .map(|e| e.layer_name.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    apply_areas(
+        config, reader, source, mbtiles, outputs, &now, &areas, layers,
+    )
+    .await?;
+    Ok(deferred)
+}
+
+fn area_bounds(a: &crate::events::ChangedArea) -> Bounds {
+    let [w, s, e, n] = a.bbox;
+    Bounds {
+        min_lon: w,
+        min_lat: s,
+        max_lon: e,
+        max_lat: n,
+    }
+}
+
+/// `areas` split at `defer_low`: the zooms above it, to apply now, and those
+/// up to it, to apply later.
+fn split_low_zooms(
+    areas: &[crate::events::ChangedArea],
+    defer_low: Option<u8>,
+) -> (
+    Vec<crate::events::ChangedArea>,
+    Vec<crate::events::ChangedArea>,
+) {
+    let Some(low) = defer_low else {
+        return (areas.to_vec(), Vec::new());
+    };
+    let mut now = Vec::new();
+    let mut later = Vec::new();
+    for a in areas {
+        if a.min_zoom <= low {
+            later.push(crate::events::ChangedArea {
+                max_zoom: a.max_zoom.min(low),
+                ..*a
+            });
+        }
+        if a.max_zoom > low {
+            now.push(crate::events::ChangedArea {
+                min_zoom: a.min_zoom.max(low + 1),
+                ..*a
+            });
+        }
+    }
+    (now, later)
+}
+
+/// Bring the tiles of `areas` up to date: re-render them, or for an
+/// on-demand source drop them for the next request to render. `bounds` is
+/// widened to cover `widen` (every area of the batch, deferred ones too).
+/// Reports the update to the publisher, webhooks and SSE.
+#[allow(clippy::too_many_arguments)]
+async fn apply_areas(
+    config: &AppConfig,
+    reader: &PostgisReader,
+    source: &crate::config::SourceConfig,
+    mbtiles: &Arc<Mutex<MbtilesStore>>,
+    outputs: &UpdateOutputs,
+    areas: &[crate::events::ChangedArea],
+    widen: &[crate::events::ChangedArea],
+    layers: Vec<String>,
+) -> Result<()> {
+    let publisher = outputs.publisher.as_ref();
+    let event_tx = outputs.event_tx.as_ref();
+    let cache = outputs.cache.as_ref();
+    let on_demand = source.renders_on_demand();
 
     let affected: usize;
     let zooms: std::collections::HashSet<u8>;
     if on_demand {
+        // On-demand sources work on ranges: a big area at deep zooms is
+        // millions of tiles, almost none of them ever rendered.
         let mut ranges: Vec<TileRange> = areas
             .iter()
-            .flat_map(|a| {
-                let [w, s, e, n] = a.bbox;
-                let bounds = Bounds {
-                    min_lon: w,
-                    min_lat: s,
-                    max_lon: e,
-                    max_lat: n,
-                };
-                tile_ranges_for_bounds(&bounds, a.min_zoom, a.max_zoom)
-            })
+            .flat_map(|a| tile_ranges_for_bounds(&area_bounds(a), a.min_zoom, a.max_zoom))
             .collect();
         // An edit in place has the same old and new bounds
         ranges.sort_by_key(|r| (r.z, r.x_min, r.x_max, r.y_min, r.y_max));
         ranges.dedup();
         if ranges.is_empty() {
+            if !widen.is_empty() && areas.is_empty() {
+                // Every change is at deferred zooms: nothing to do yet.
+                return Ok(());
+            }
             info!("No affected tiles for source '{}'", source.name);
             return Ok(());
         }
         // Dropping the tiles is enough: the server renders them afresh the
         // next time they are requested.
-        let deleted = drop_tile_ranges(source, mbtiles, cache, &ranges, &areas).await?;
+        let deleted = drop_tile_ranges(source, mbtiles, cache, &ranges, widen).await?;
         affected = ranges.iter().map(|r| r.tile_count() as usize).sum();
         zooms = ranges.iter().map(|r| r.z).collect();
         info!(
@@ -547,9 +758,16 @@ async fn update_source(
             deleted, source.name
         );
     } else {
+        let mut all_affected: Vec<TileCoord> = areas
+            .iter()
+            .flat_map(|a| tiles_for_bounds(&area_bounds(a), a.min_zoom, a.max_zoom))
+            .collect();
         all_affected.sort_by_key(|t| (t.z, t.x, t.y));
         all_affected.dedup();
         if all_affected.is_empty() {
+            if !widen.is_empty() && areas.is_empty() {
+                return Ok(());
+            }
             info!("No affected tiles for source '{}'", source.name);
             return Ok(());
         }
@@ -560,7 +778,7 @@ async fn update_source(
             let replacements = mbtiles.lock().await.replacement_count();
             let encoded = regenerate_tiles(config, reader, source, &all_affected).await;
             let expect = (attempt < 3).then_some(replacements);
-            if write_tiles(source, mbtiles, cache, &encoded, &areas, expect).await? {
+            if write_tiles(source, mbtiles, cache, &encoded, widen, expect).await? {
                 break;
             }
             attempt += 1;
@@ -590,12 +808,6 @@ async fn update_source(
 
     // Emit event for webhooks and SSE
     if let Some(event_tx) = event_tx {
-        let layers: Vec<String> = events
-            .iter()
-            .map(|e| e.layer_name.clone())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
         let _ = event_tx.send(
             crate::events::TileEvent::update_complete(
                 source.name.clone(),
@@ -604,7 +816,7 @@ async fn update_source(
                 source.max_zoom,
                 layers,
             )
-            .with_areas(areas),
+            .with_areas(areas.to_vec()),
         );
     }
 
@@ -760,6 +972,7 @@ async fn regenerate_tiles(
 
 /// Tiles a change to `layer` within `bounds` can alter: only those at the zooms
 /// the layer (and its derived layers) is encoded at.
+#[cfg(test)]
 fn affected_tiles(
     source: &crate::config::SourceConfig,
     layer: &crate::config::LayerConfig,
@@ -772,6 +985,26 @@ fn affected_tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_zooms_split_off_for_later() {
+        let area = |min_zoom, max_zoom| crate::events::ChangedArea {
+            bbox: [1.0, 2.0, 3.0, 4.0],
+            min_zoom,
+            max_zoom,
+        };
+        let zooms = |v: &[crate::events::ChangedArea]| -> Vec<(u8, u8)> {
+            v.iter().map(|a| (a.min_zoom, a.max_zoom)).collect()
+        };
+        let areas = [area(0, 14), area(2, 3), area(6, 10)];
+        let (now, later) = split_low_zooms(&areas, Some(4));
+        assert_eq!(zooms(&now), [(5, 14), (6, 10)]);
+        assert_eq!(zooms(&later), [(0, 4), (2, 3)]);
+        assert!(later.iter().all(|a| a.bbox == [1.0, 2.0, 3.0, 4.0]));
+        let (now, later) = split_low_zooms(&areas, None);
+        assert_eq!(zooms(&now), [(0, 14), (2, 3), (6, 10)]);
+        assert!(later.is_empty());
+    }
 
     // --- next_batch tests ---
 

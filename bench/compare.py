@@ -1,9 +1,11 @@
 """Compare two MBTiles by decoded tile content, ignoring feature order.
 
-    python3 bench/compare.py a.mbtiles b.mbtiles [--zoom Z]
+    python3 bench/compare.py a.mbtiles b.mbtiles [--zoom Z] [--features]
 
 `--zoom` compares one zoom level only (say the max zoom, where thinning keeps
-every feature).
+every feature). `--features` compares which features (id, type, properties)
+each tile holds, not their geometry: the memory backend clips geometry to
+the tile and its buffer, the native one doesn't.
 """
 import gzip, sqlite3, sys
 from collections import Counter
@@ -32,6 +34,8 @@ def packed(b):
         v, i = varint(b, i); out.append(v)
     return tuple(out)
 
+FEATURES_ONLY = False
+
 def canon(data):
     if data[:2] == b'\x1f\x8b': data = gzip.decompress(data)
     layers = {}
@@ -52,11 +56,14 @@ def canon(data):
                 elif ff == 3: typ = fv
                 elif ff == 4: geom = packed(fv)
             props = tuple(sorted((keys[tags[j]], vals[tags[j+1]]) for j in range(0, len(tags), 2)))
-            out[(fid, typ, geom, props)] += 1
+            out[(fid, typ, None if FEATURES_ONLY else geom, props)] += 1
         layers[name] = out
     return layers
 
 args = sys.argv[1:]
+if "--features" in args:
+    FEATURES_ONLY = True
+    args.remove("--features")
 zoom = None
 if "--zoom" in args:
     i = args.index("--zoom")

@@ -66,6 +66,8 @@ pub struct LiveSource {
     /// Deadline of one on-demand render (sources on a source pool).
     pub render_timeout: Option<Duration>,
     pub stats: SourceStats,
+    /// The source's latest pre-build (`[sources.memory] prebuild_max_zoom`).
+    build: StdMutex<Option<Arc<crate::memory::status::BuildStatus>>>,
     retired: AtomicBool,
     /// Declared last: fields drop in order, so the store's connection is
     /// closed before its files are removed.
@@ -156,6 +158,7 @@ impl LiveSource {
             max_renders,
             render_timeout: parts.render_timeout,
             stats: SourceStats::default(),
+            build: StdMutex::new(None),
             retired: AtomicBool::new(false),
             cleanup: FileCleanup::default(),
         }
@@ -169,6 +172,32 @@ impl LiveSource {
     /// on must be neither stored nor cached.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+        if let Some(build) = self.build_status() {
+            build.cancel();
+        }
+    }
+
+    /// The source's latest pre-build, running or finished.
+    pub fn build_status(&self) -> Option<Arc<crate::memory::status::BuildStatus>> {
+        self.build.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Take the pre-build away without cancelling it, for a definition
+    /// that replaces this one with the same tiles to carry on.
+    pub fn take_build(&self) -> Option<Arc<crate::memory::status::BuildStatus>> {
+        self.build.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Record a new pre-build, cancelling the one before it.
+    pub fn set_build(&self, build: Arc<crate::memory::status::BuildStatus>) {
+        let old = self
+            .build
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(build);
+        if let Some(old) = old {
+            old.cancel();
+        }
     }
 
     pub fn is_retired(&self) -> bool {

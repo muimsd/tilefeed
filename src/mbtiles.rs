@@ -453,6 +453,15 @@ impl MbtilesStore {
         Ok(())
     }
 
+    /// Commit a batch of pre-built tiles. Unlike [`Self::commit_transaction`]
+    /// it doesn't count in `commit_count`: a pre-build is not an update, and
+    /// an on-demand render running meanwhile read data at least as new as
+    /// the build's, so it may still store its tile.
+    pub fn commit_build_transaction(&self) -> Result<()> {
+        self.conn.execute("COMMIT", [])?;
+        Ok(())
+    }
+
     /// Replace every tile and metadata row with those of the MBTiles at
     /// `path`, in one transaction through this connection.
     ///

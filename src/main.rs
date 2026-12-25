@@ -7,6 +7,7 @@ mod filewatch;
 mod generator;
 mod inspect;
 mod mbtiles;
+mod memory;
 mod metrics;
 mod mvt;
 mod ondemand;
@@ -173,6 +174,7 @@ async fn main() -> Result<()> {
         _ => {
             // Commands that need the full config
             let app_config = Arc::new(config::load_config(&cli.config)?);
+            memory::budget::configure(&app_config.memory);
             let publisher =
                 storage::StoragePublisher::from_config(&app_config.publish)?.map(Arc::new);
 
@@ -223,7 +225,7 @@ async fn main() -> Result<()> {
             match cli.command {
                 Commands::Generate => {
                     let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                    generate_all_sources(&app_config, &reader, &event_tx).await?;
+                    generate_all_sources(&app_config, &reader, &event_tx, true).await?;
                     publish_after_generate(&app_config, publisher.as_deref()).await?;
                     info!("Tile generation complete");
                 }
@@ -235,7 +237,7 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &event_tx).await?;
+                        generate_all_sources(&app_config, &reader, &event_tx, true).await?;
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting incremental watcher...");
                     }
@@ -246,11 +248,14 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, serving the existing MBTiles...");
                     } else if !app_config.sources.is_empty() {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &event_tx).await?;
+                        // Pre-builds run in the background once serving.
+                        generate_all_sources(&app_config, &reader, &event_tx, false).await?;
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting server and watcher...");
                     }
-                    serve_and_watch(app_config, publisher, event_tx, baseline, pools).await?;
+                    let prebuild = !skip_generate;
+                    serve_and_watch(app_config, publisher, event_tx, baseline, pools, prebuild)
+                        .await?;
                 }
                 Commands::Validate => {
                     let valid = validate::validate_config(&app_config, &pools).await?;
@@ -269,21 +274,29 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Generate every config source. With `prebuild`, on-demand sources with
+/// `prebuild_max_zoom` are pre-built here too, before this returns (`serve`
+/// pre-builds them in the background instead, while serving).
 async fn generate_all_sources(
     config: &config::AppConfig,
     reader: &postgis::PostgisReader,
     event_tx: &events::EventSender,
+    prebuild: bool,
 ) -> Result<()> {
     for source in &config.sources {
         let start = std::time::Instant::now();
         let own = generation_reader(config, source)?;
-        let result = generator::generate_source(
+        let reader = own.as_ref().unwrap_or(reader);
+        let mut result = generator::generate_source(
             source,
-            own.as_ref().unwrap_or(reader),
+            reader,
             config.tippecanoe_bin.as_deref(),
             config.ogr2ogr_bin.as_deref(),
         )
         .await;
+        if let (true, Ok(()), Some(max)) = (prebuild, &result, source.prebuild_max_zoom()) {
+            result = prebuild_now(source, reader, max).await;
+        }
 
         generator::record_generation(&source.name, start, &result);
         result?;
@@ -295,6 +308,17 @@ async fn generate_all_sources(
         });
     }
     Ok(())
+}
+
+/// Pre-build an on-demand source's low zooms into its (just prepared) MBTiles.
+async fn prebuild_now(
+    source: &config::SourceConfig,
+    reader: &postgis::PostgisReader,
+    max_zoom: u8,
+) -> Result<()> {
+    let store = mbtiles::MbtilesStore::open(&source.mbtiles_path)?;
+    let status = Arc::new(memory::status::BuildStatus::new(source.min_zoom, max_zoom));
+    memory::prebuild(source, reader, Arc::new(Mutex::new(store)), status).await
 }
 
 async fn publish_after_generate(
@@ -503,12 +527,19 @@ async fn serve_and_watch(
     event_tx: events::EventSender,
     baseline: filewatch::Baseline,
     pools: Arc<pools::Pools>,
+    prebuild: bool,
 ) -> Result<()> {
     // Lazy, like the watcher: with --skip-generate, stored tiles are served
     // even while PostgreSQL is unreachable, and rendering starts once it is.
     // Renders of sources on `[database]` use this pool of their own.
     let render_reader = postgis::PostgisReader::lazy(&config.database)?;
     let registry = open_registry(&config, &pools, &render_reader)?;
+    if prebuild {
+        // Into the stores just prepared; their tiles render on demand meanwhile.
+        for live in registry.list() {
+            memory::spawn_prebuild(&live);
+        }
+    }
 
     info!(
         "Starting server and watcher for {} source(s)",

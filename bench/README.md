@@ -47,3 +47,27 @@ The database runs on the same machine, so round trips are almost free; against
 a database in another region, per-tile query counts matter far more than here.
 Tile counts and sizes differ between native and Tippecanoe by design:
 Tippecanoe drops and coalesces features at low zooms, native keeps every one.
+
+## Memory backend against native
+
+`memory.sh` generates one source (100,000 points from z0, 20,000 parcels from
+z6, to `BENCH_MAX_ZOOM`, default 12) with each backend given, and reports
+wall time, the statements PostgreSQL ran (from `pg_stat_statements`, reset
+before each run; the server needs `shared_preload_libraries=pg_stat_statements`)
+and the process's peak resident memory (from `/usr/bin/time`):
+
+```bash
+docker run -d --name tilefeed-pg -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -p 127.0.0.1:55432:5432 imresamu/postgis:17-3.5 \
+  -c shared_preload_libraries=pg_stat_statements
+docker exec -i tilefeed-pg psql -U postgres -q -v scale=0.5 < bench/data.sql
+
+cargo build --release
+BENCH_OUT=/tmp/bench-memory bench/memory.sh target/release/tilefeed native memory
+python3 bench/compare.py /tmp/bench-memory/native.mbtiles /tmp/bench-memory/memory.mbtiles --features
+```
+
+Each row is `backend seconds tiles total_bytes queries peak_rss_mb`. The memory
+backend clips geometry to the tile and the native one doesn't, so compare
+their tiles with `--features` (which features each tile holds, with their
+properties); see [the memory backend's differences](../docs/memory-backend.md#differences-from-the-native-backend).
