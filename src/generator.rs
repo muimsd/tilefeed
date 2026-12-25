@@ -51,7 +51,7 @@ async fn prepare_on_demand(source: &SourceConfig, reader: &PostgisReader) -> Res
 /// Union of every layer's extent in EPSG:4326, or `None` when no layer has rows.
 /// Derived geometries lie within their source geometry, except points from a
 /// label_point_column, which get_layer_extent also covers.
-async fn data_extent(
+pub(crate) async fn data_extent(
     source: &SourceConfig,
     reader: &PostgisReader,
 ) -> Result<Option<crate::postgis::Bounds>> {
@@ -69,7 +69,7 @@ async fn data_extent(
 
 /// The MBTiles `bounds` metadata, as Tippecanoe writes it. TileJSON (and the
 /// map preview) read it to know where the data is.
-fn write_bounds(store: &MbtilesStore, extent: &crate::postgis::Bounds) -> Result<()> {
+pub(crate) fn write_bounds(store: &MbtilesStore, extent: &crate::postgis::Bounds) -> Result<()> {
     store.set_metadata(
         "bounds",
         &format!(
@@ -658,6 +658,9 @@ mod tests {
             watch_files: vec![],
             layers: vec![],
             tippecanoe: TippecanoeConfig::default(),
+            database: None,
+            channel: None,
+            max_concurrent_renders: None,
         }
     }
 

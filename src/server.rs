@@ -12,23 +12,23 @@ use axum::{
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
 
 use crate::cache::{CachedTile, Lookup, TileCache};
 use crate::config::{AppConfig, ServeConfig};
 use crate::events::{EventSender, Subscription, TileEvent};
-use crate::mbtiles::MbtilesStore;
 use crate::metrics::{metrics, GaugeGuard};
 use crate::ondemand::Renderer;
+use crate::registry::{Origin, Registry};
 use crate::viewport::{EventsQuery, Viewport};
-
-type Stores = HashMap<String, Arc<Mutex<MbtilesStore>>>;
 
 #[derive(Clone)]
 struct AppState {
-    stores: HashMap<String, Arc<Mutex<MbtilesStore>>>,
+    /// Every source served, resolved per request: sources the admin API adds,
+    /// replaces or removes are seen by the next request.
+    registry: Arc<Registry>,
     config: Arc<AppConfig>,
     event_tx: Option<EventSender>,
     cache: Option<Arc<TileCache>>,
@@ -56,13 +56,13 @@ fn to_hex(bytes: &[u8]) -> String {
 /// spawned task after the process has already reported itself started.
 pub fn build_server(
     config: &Arc<AppConfig>,
-    stores: HashMap<String, Arc<Mutex<MbtilesStore>>>,
+    registry: Arc<Registry>,
     event_tx: Option<EventSender>,
     cache: Option<Arc<TileCache>>,
     renderer: Option<Arc<Renderer>>,
 ) -> Result<TileServer> {
-    let watched = cache.clone().map(|cache| (cache, stores.clone()));
-    let state = app_state(config, stores, event_tx, cache, renderer)?;
+    let watched = cache.clone().map(|cache| (cache, registry.clone()));
+    let state = app_state(config, registry, event_tx, cache, renderer)?;
 
     Ok(TileServer {
         addr: crate::metrics::bind_addr(config.serve.host(), config.serve.port()),
@@ -73,7 +73,7 @@ pub fn build_server(
 
 fn app_state(
     config: &Arc<AppConfig>,
-    stores: HashMap<String, Arc<Mutex<MbtilesStore>>>,
+    registry: Arc<Registry>,
     event_tx: Option<EventSender>,
     cache: Option<Arc<TileCache>>,
     renderer: Option<Arc<Renderer>>,
@@ -81,7 +81,7 @@ fn app_state(
     let cache_control = header::HeaderValue::from_str(&config.serve.cache_control())
         .map_err(|e| anyhow::anyhow!("Invalid Cache-Control value: {}", e))?;
     Ok(AppState {
-        stores,
+        registry,
         config: config.clone(),
         event_tx,
         cache,
@@ -94,22 +94,28 @@ fn app_state(
 pub struct TileServer {
     addr: String,
     router: Router,
-    /// The cache and the stores it caches, watched for outside writes.
-    watched: Option<(Arc<TileCache>, Stores)>,
+    /// The cache and the sources it caches, watched for outside writes.
+    watched: Option<(Arc<TileCache>, Arc<Registry>)>,
 }
 
 /// How often each MBTiles file is checked for commits by other processes.
 const EXTERNAL_WRITE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl TileServer {
+    /// The routes, for tests that send requests without binding.
+    #[cfg(test)]
+    pub fn into_router(self) -> Router {
+        self.router
+    }
+
     pub async fn run(self) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(&self.addr).await?;
         info!("Tile server listening on http://{}", self.addr);
 
-        if let Some((cache, stores)) = self.watched {
+        if let Some((cache, registry)) = self.watched {
             tokio::spawn(clear_cache_on_external_writes(
                 cache,
-                stores,
+                registry,
                 EXTERNAL_WRITE_POLL,
             ));
         }
@@ -148,16 +154,25 @@ fn build_router(config: &AppConfig, state: AppState) -> Result<Router> {
 /// which is exactly the case to catch.
 async fn clear_cache_on_external_writes(
     cache: Arc<TileCache>,
-    stores: HashMap<String, Arc<Mutex<MbtilesStore>>>,
+    registry: Arc<Registry>,
     poll: std::time::Duration,
 ) {
-    let mut last: HashMap<String, i64> = HashMap::new();
+    // By source definition: a replaced source starts a new baseline (its
+    // store may be another connection, whose `data_version` is its own).
+    let mut last: HashMap<(String, u64), i64> = HashMap::new();
     let mut interval = tokio::time::interval(poll);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        for (source, store) in &stores {
-            let version = match store.lock().await.data_version() {
+        let sources = registry.list();
+        last.retain(|(name, version), _| {
+            sources
+                .iter()
+                .any(|s| s.name() == name && s.version == *version)
+        });
+        for live in &sources {
+            let source = live.name();
+            let version = match live.store.lock().await.data_version() {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(
@@ -167,7 +182,7 @@ async fn clear_cache_on_external_writes(
                     continue;
                 }
             };
-            match last.insert(source.clone(), version) {
+            match last.insert((source.to_string(), live.version), version) {
                 Some(previous) if previous != version => {
                     let cleared = cache.clear_source(source);
                     info!(
@@ -237,13 +252,16 @@ async fn serve_tile(
         }
     };
 
-    let store = match state.stores.get(&source) {
+    // Held for the whole request: a source replaced meanwhile serves this
+    // request from the definition it started with.
+    let live = match state.registry.get(&source) {
         Some(s) => s,
         None => {
             m.tile_requests.with(&[UNKNOWN_SOURCE, "not_found"]).inc();
             return (StatusCode::NOT_FOUND, "Source not found").into_response();
         }
     };
+    let store = &live.store;
 
     // x and y must address a tile at zoom z; past z30 the TMS flip overflows.
     if z > 30 || x >= (1u32 << z) || y >= (1u32 << z) {
@@ -251,8 +269,8 @@ async fn serve_tile(
         return (StatusCode::NOT_FOUND, "Tile coordinates out of range").into_response();
     }
 
-    let source_config = state.config.sources.iter().find(|s| s.name == source);
-    let in_range = source_config.is_some_and(|s| (s.min_zoom..=s.max_zoom).contains(&z));
+    let src = &live.config;
+    let in_range = (src.min_zoom..=src.max_zoom).contains(&z);
     // Only zooms the source actually has are cached, so requests outside its
     // range (overzoom probes, crawlers) cannot push real tiles out.
     let cache = state.cache.as_ref().filter(|_| in_range);
@@ -283,10 +301,10 @@ async fn serve_tile(
         .observe_since(read_started);
 
     // A tile an on-demand source has not rendered yet (or an update dropped)
-    let tile_data = match (&tile_data, &state.renderer, source_config) {
-        (None, Some(renderer), Some(src)) if in_range && src.renders_on_demand() => {
+    let tile_data = match (&tile_data, &state.renderer) {
+        (None, Some(renderer)) if in_range && src.renders_on_demand() => {
             match renderer
-                .get_or_render(src, store, crate::tiles::TileCoord { z, x, y })
+                .get_or_render(&live, crate::tiles::TileCoord { z, x, y })
                 .await
             {
                 Ok(data) => data,
@@ -317,8 +335,14 @@ async fn serve_tile(
         }
     };
 
+    // A replaced source's tile may come from the old definition: never cache
+    // it. (Checked after the lookup, and retiring comes before the cache is
+    // cleared, so an insert that passes this was looked up before the clear
+    // and is refused by its generation.)
     if let (Some(cache), Some(generation)) = (cache, generation) {
-        cache.insert(&source, z, x, y, tile.clone(), generation);
+        if !live.is_retired() {
+            cache.insert(&source, z, x, y, tile.clone(), generation);
+        }
     }
 
     tile_response(&tile, &headers, &source, &state.cache_control)
@@ -407,8 +431,9 @@ async fn serve_tilejson(
         }
     };
 
-    let source_config = match state.config.sources.iter().find(|s| s.name == source) {
-        Some(s) => s,
+    let live = state.registry.get(&source);
+    let source_config = match live.as_deref() {
+        Some(s) => &s.config,
         None => {
             metrics()
                 .tilejson_requests
@@ -470,8 +495,8 @@ async fn serve_tilejson(
         "vector_layers": layers,
     });
     // Where the data is, so a client (the preview at `/`) can frame it.
-    let bounds = match state.stores.get(&source) {
-        Some(store) => store.lock().await.bounds().unwrap_or_else(|e| {
+    let bounds = match &live {
+        Some(live) => live.store.lock().await.bounds().unwrap_or_else(|e| {
             warn!("Cannot read bounds of source '{}': {:#}", source, e);
             None
         }),
@@ -565,10 +590,14 @@ async fn serve_preview(State(state): State<AppState>) -> Response {
     if !state.config.serve.preview_enabled() {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
+    // Only the config file's sources: the page is public, and the names of
+    // sources added through the admin API may identify tenants.
     let sources: Vec<serde_json::Value> = state
-        .config
-        .sources
+        .registry
+        .list()
         .iter()
+        .filter(|s| s.origin == Origin::Config)
+        .map(|s| &s.config)
         .map(
             |s| serde_json::json!({ "name": s.name, "minzoom": s.min_zoom, "maxzoom": s.max_zoom }),
         )
@@ -614,9 +643,9 @@ async fn sse_handler(
         .event_tx
         .as_ref()
         .ok_or((StatusCode::NOT_FOUND, "Not Found".to_string()))?;
-    let mut viewport =
-        Viewport::parse(&query, state.config.sources.iter().map(|s| s.name.as_str()))
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let names = state.registry.names();
+    let mut viewport = Viewport::parse(&query, names.iter().map(String::as_str))
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let since = query.since.or_else(|| {
         headers
             .get("last-event-id")
@@ -805,9 +834,12 @@ fn resync_sse() -> SseEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mbtiles::MbtilesStore;
+    use crate::registry::tests::registry_for;
     use axum::body::Body;
     use axum::http::Request;
     use axum::response::Response;
+    use tokio::sync::Mutex;
     use tower::util::ServiceExt;
 
     fn make_test_config() -> AppConfig {
@@ -853,6 +885,9 @@ mod tests {
                     label_points: Vec::new(),
                 }],
                 tippecanoe: TippecanoeConfig::default(),
+                database: None,
+                channel: None,
+                max_concurrent_renders: None,
             }],
             updates: UpdateConfig::default(),
             publish: PublishConfig::default(),
@@ -861,6 +896,8 @@ mod tests {
             serve: ServeConfig::default(),
             webhook: WebhookConfig::default(),
             metrics: MetricsConfig::default(),
+            admin: None,
+            source_pools: SourcePoolsConfig::default(),
         }
     }
 
@@ -912,7 +949,8 @@ mod tests {
         cache: Option<Arc<TileCache>>,
     ) -> Result<Router> {
         let config = Arc::new(config);
-        let state = app_state(&config, stores, event_tx, cache, None)?;
+        let registry = registry_for(&config, stores);
+        let state = app_state(&config, registry, event_tx, cache, None)?;
         build_router(&config, state)
     }
 
@@ -931,10 +969,10 @@ mod tests {
         store.set_metadata("bounds", "2,48,3,49").unwrap();
         let mut stores = HashMap::new();
         stores.insert("test_source".to_string(), Arc::new(Mutex::new(store)));
-        let reader = crate::postgis::PostgisReader::lazy(&config.database).unwrap();
+        let registry = registry_for(&config, stores);
         let config = Arc::new(config);
-        let renderer = Some(Arc::new(Renderer::new(reader)));
-        let state = app_state(&config, stores, None, None, renderer).unwrap();
+        let renderer = Some(Arc::new(Renderer::new(4)));
+        let state = app_state(&config, registry, None, None, renderer).unwrap();
         (path, build_router(&config, state).unwrap())
     }
 
@@ -1532,16 +1570,13 @@ mod tests {
         let mut stores = HashMap::new();
         stores.insert("test_source".to_string(), store.clone());
         let cache = Arc::new(TileCache::new(1 << 20, None));
-        let app = try_make_app_with_cache(
-            make_test_config(),
-            stores.clone(),
-            None,
-            Some(cache.clone()),
-        )
-        .unwrap();
+        let registry = registry_for(&make_test_config(), stores);
+        let config = Arc::new(make_test_config());
+        let state = app_state(&config, registry.clone(), None, Some(cache.clone()), None).unwrap();
+        let app = build_router(&config, state).unwrap();
         let task = tokio::spawn(clear_cache_on_external_writes(
             cache.clone(),
-            stores,
+            registry,
             std::time::Duration::from_millis(10),
         ));
 

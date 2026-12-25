@@ -96,6 +96,14 @@ const SRID_TTL: Duration = Duration::from_secs(60);
 /// `ST_Transform` with their longitude wrapped into [-180, 180].
 const MERCATOR_MAX_X: &str = "20037508.342789244";
 
+/// Limits of a source connection pool (`[source_pools]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolLimits {
+    pub max_size: usize,
+    pub connect_timeout: Duration,
+    pub query_timeout: Duration,
+}
+
 #[derive(Clone)]
 pub struct PostgisReader {
     pool: Pool,
@@ -250,6 +258,52 @@ impl PostgisReader {
             pool,
             srids: SridCache::default(),
         })
+    }
+
+    /// [`lazy`](Self::lazy), for a source pool: `limits.max_size`
+    /// connections, connecting and waiting for a free connection give up
+    /// after their timeouts, and the server cancels any statement running
+    /// longer than `limits.query_timeout` (`statement_timeout`), so a slow
+    /// database fails its own queries instead of holding connections.
+    pub fn lazy_with_limits(config: &DatabaseConfig, limits: PoolLimits) -> Result<Self> {
+        let tls = crate::pgtls::make_tls_connector(config)?;
+        let mut pg = config.pg_config();
+        let options = format!("-c statement_timeout={}", limits.query_timeout.as_millis());
+        pg.connect_timeout(limits.connect_timeout).options(&options);
+        let manager = Manager::from_config(
+            pg,
+            tls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager)
+            .max_size(limits.max_size.max(1))
+            .runtime(Runtime::Tokio1)
+            .create_timeout(Some(limits.connect_timeout))
+            .recycle_timeout(Some(limits.connect_timeout))
+            .wait_timeout(Some(limits.query_timeout))
+            .build()
+            .context("Failed to build connection pool")?;
+        Ok(Self {
+            pool,
+            srids: SridCache::default(),
+        })
+    }
+
+    /// Close the idle connections unused for `idle` or longer. Returns how
+    /// many were closed.
+    pub fn close_idle(&self, idle: Duration) -> usize {
+        self.pool
+            .retain(|_, metrics| metrics.last_used() < idle)
+            .removed
+            .len()
+    }
+
+    /// Open connections and how many of them are idle.
+    pub fn connections(&self) -> (usize, usize) {
+        let status = self.pool.status();
+        (status.size, status.available)
     }
 
     /// Look every column's SRID up again on next use. Called before a full

@@ -2,17 +2,32 @@ use anyhow::Result;
 use tracing::info;
 
 use crate::config::AppConfig;
+use crate::pools::Pools;
 use crate::postgis::PostgisReader;
 
-/// Validate the configuration against the actual database
-pub async fn validate_config(config: &AppConfig) -> Result<bool> {
+/// Validate the configuration against the actual database (each source's
+/// own, for sources with a `database`).
+pub async fn validate_config(config: &AppConfig, pools: &Pools) -> Result<bool> {
     info!("Connecting to database for validation...");
-    let reader = PostgisReader::connect(&config.database).await?;
+    let default = if config.sources.iter().any(|s| s.database.is_none()) {
+        Some(PostgisReader::connect(&config.database).await?)
+    } else {
+        None
+    };
 
     let mut all_valid = true;
 
     for source in &config.sources {
         println!("Source: {}", source.name);
+        let pool = crate::source_pool(config, pools, source)?;
+        let reader = match (&pool, &default) {
+            (Some(pool), _) => &pool.reader,
+            (None, Some(default)) => default,
+            (None, None) => unreachable!("connected for every source without a database"),
+        };
+        if let Some(pool) = &pool {
+            println!("  Database: {}", pool.key.label());
+        }
         println!("  MBTiles path: {}", source.mbtiles_path);
         println!("  Zoom range: {} - {}", source.min_zoom, source.max_zoom);
 

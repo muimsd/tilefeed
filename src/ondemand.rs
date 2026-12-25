@@ -14,24 +14,27 @@
 
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell, Semaphore};
+use tokio::sync::{OnceCell, Semaphore};
 
-use crate::config::SourceConfig;
-use crate::mbtiles::MbtilesStore;
-use crate::metrics::metrics;
-use crate::postgis::PostgisReader;
+use crate::metrics::{metrics, GaugeGuard};
+use crate::registry::LiveSource;
 use crate::tiles::TileCoord;
 
-type TileKey = (String, u8, u32, u32);
+/// A tile of one definition of a source: a replaced source's renders are
+/// never shared with its successor's.
+type TileKey = (String, u64, u8, u32, u32);
 /// The outcome of one render, shared by every request that waited for it.
 type Shared = Arc<OnceCell<Option<Vec<u8>>>>;
 
 pub struct Renderer {
-    reader: PostgisReader,
-    /// Bounds concurrent renders by the pool size. The renderer has a pool of
-    /// its own (`pool_size` connections, opened as needed), so renders can't
-    /// take the connections incremental updates use.
+    /// Bounds concurrent renders over every source (`[serve]
+    /// max_concurrent_renders`). Each source's own cap
+    /// (`LiveSource::render_permits`, by default its pool size) is taken
+    /// first, so a source whose database hangs holds at most its own share
+    /// of these, and renders can't take the connections incremental updates
+    /// use (the renderer reads through pools of its own).
     permits: Semaphore,
     /// The tiles being rendered: concurrent requests for one tile share one
     /// render, empty or not, instead of each querying PostGIS in turn.
@@ -60,12 +63,23 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// Counts a render in the source's stats while it runs.
+struct InFlight<'a>(&'a LiveSource);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0
+            .stats
+            .renders_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Renderer {
-    pub fn new(reader: PostgisReader) -> Self {
-        let permits = Semaphore::new(reader.max_connections().max(1));
+    /// A renderer running at most `max_concurrent` renders at once.
+    pub fn new(max_concurrent: usize) -> Self {
         Self {
-            reader,
-            permits,
+            permits: Semaphore::new(max_concurrent.max(1)),
             in_flight: Default::default(),
         }
     }
@@ -74,11 +88,16 @@ impl Renderer {
     /// `None` means the tile is empty.
     pub async fn get_or_render(
         &self,
-        source: &SourceConfig,
-        store: &Mutex<MbtilesStore>,
+        source: &LiveSource,
         tile: TileCoord,
     ) -> Result<Option<Vec<u8>>> {
-        let key = (source.name.clone(), tile.z, tile.x, tile.y);
+        let key = (
+            source.name().to_string(),
+            source.version,
+            tile.z,
+            tile.x,
+            tile.y,
+        );
         let shared = self
             .in_flight
             .lock()
@@ -94,19 +113,19 @@ impl Renderer {
         // A failed render leaves the cell empty: the next waiter tries again.
         let data = claim
             .shared
-            .get_or_try_init(|| self.render_unless_stored(source, store, tile))
+            .get_or_try_init(|| self.render_unless_stored(source, tile))
             .await?;
         Ok(data.clone())
     }
 
     async fn render_unless_stored(
         &self,
-        source: &SourceConfig,
-        store: &Mutex<MbtilesStore>,
+        source: &LiveSource,
         tile: TileCoord,
     ) -> Result<Option<Vec<u8>>> {
+        let name = source.name();
         let (bounds, commits) = {
-            let store = store.lock().await;
+            let store = source.store.lock().await;
             if let Some(data) = store.get_tile(tile.z, tile.x, tile.y)? {
                 return Ok(Some(data));
             }
@@ -114,53 +133,65 @@ impl Renderer {
         };
 
         if !bounds.is_some_and(|b| intersects(&tile, b)) {
-            metrics()
-                .tiles_rendered
-                .with(&[&source.name, "empty"])
-                .inc();
+            metrics().tiles_rendered.with(&[name, "empty"]).inc();
             return Ok(None);
         }
 
         let started = std::time::Instant::now();
         let rendered = {
+            // The source's own cap first: waiting on it holds nothing global.
+            let _source_permit = source.render_permits.acquire().await?;
             let _permit = self.permits.acquire().await?;
-            crate::generator::render_tile(source, &self.reader, &tile).await
+            source
+                .stats
+                .renders_in_flight
+                .fetch_add(1, Ordering::Relaxed);
+            let _in_flight = InFlight(source);
+            let _gauge = GaugeGuard::new(metrics().renders_in_flight.with(&[name]));
+            let render = crate::generator::render_tile(&source.config, &source.reader, &tile);
+            match source.render_timeout {
+                Some(limit) => match tokio::time::timeout(limit, render).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "rendering took longer than {}s",
+                        limit.as_secs()
+                    )),
+                },
+                None => render.await,
+            }
         };
         metrics()
             .tile_render_duration
-            .with(&[&source.name])
+            .with(&[name])
             .observe_since(started);
         let data = match rendered {
             Ok(data) => data,
             Err(e) => {
-                metrics()
-                    .tiles_rendered
-                    .with(&[&source.name, "failure"])
-                    .inc();
+                metrics().tiles_rendered.with(&[name, "failure"]).inc();
+                source.stats.render_failures.fetch_add(1, Ordering::Relaxed);
+                source.stats.record_error(&e);
                 return Err(e);
             }
         };
 
         let Some(data) = data else {
-            metrics()
-                .tiles_rendered
-                .with(&[&source.name, "empty"])
-                .inc();
+            metrics().tiles_rendered.with(&[name, "empty"]).inc();
             return Ok(None);
         };
 
         // An update committed while we queried may have dropped this tile
-        // after we read older rows: serve what we have, but don't keep it.
+        // after we read older rows, and a replaced source's renders were
+        // drawn from the old definition: serve what we have, but don't keep it.
         let result = {
-            let store = store.lock().await;
-            if store.commit_count() == commits {
+            let store = source.store.lock().await;
+            if store.commit_count() == commits && !source.is_retired() {
                 store.put_tile(tile.z, tile.x, tile.y, &data)?;
                 "stored"
             } else {
                 "discarded"
             }
         };
-        metrics().tiles_rendered.with(&[&source.name, result]).inc();
+        metrics().tiles_rendered.with(&[name, result]).inc();
         Ok(Some(data))
     }
 }

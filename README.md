@@ -38,6 +38,7 @@ Full generation exports PostGIS layers through one of three backends (Tippecanoe
 - Three generation backends: [Tippecanoe](docs/tippecanoe.md), GDAL (ogr2ogr), and native Rust MVT encoder
 - [Tiles on demand](docs/configuration.md#on-demand): `generation_backend = "on_demand"` skips generation and renders each tile from PostGIS the first time it is requested, for datasets too large to tile up front
 - Multiple sources: separate MBTiles outputs with independent layers and zoom ranges
+- [Sources at runtime](#sources-at-runtime-admin-api): an opt-in admin API adds, replaces and removes sources while `serve` runs, each with its own database role and NOTIFY channel, for one process serving many tenants
 - [Per-layer zoom ranges](docs/configuration.md#per-layer-zoom-range) (`min_zoom`/`max_zoom`) within a source, honoured by every backend and by incremental updates
 - Incremental tile regeneration using PostgreSQL LISTEN/NOTIFY with debounced batching
 - [Watching source files](docs/configuration.md#watching-source-files): a source read from a GeoPackage, shapefile or other file through OGR_FDW regenerates when the file changes (`watch_files`)
@@ -245,6 +246,46 @@ tilefeed watch      # incremental updates only
 tilefeed serve --skip-generate
 ```
 
+## Sources at runtime (admin API)
+
+One `serve` process can serve many tenants' sources, added and removed while it
+runs. Add an `[admin]` section (it's off without one) and a token:
+
+```toml
+[admin]
+bind = "127.0.0.1:3001"                  # or a Unix socket path
+cache_dir = "/var/lib/tilefeed/sources"
+# token_env = "TILEFEED_ADMIN_TOKEN"     # default
+```
+
+```bash
+export TILEFEED_ADMIN_TOKEN="$(openssl rand -hex 32)"
+tilefeed serve
+
+curl -X PUT http://127.0.0.1:3001/admin/sources/tenant-42 \
+  -H "Authorization: Bearer $TILEFEED_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"generation_backend": "on_demand", "min_zoom": 0, "max_zoom": 14,
+       "channel": "tenant_42",
+       "database": {"user": "tenant_42", "password_env": "TILEFEED_PG_TENANT_42"},
+       "layers": [{"name": "parks", "schema": "tenant_42", "table": "parks"}]}'
+# tiles: http://localhost:3000/tenant-42/{z}/{x}/{y}.pbf
+```
+
+A definition is a `[[sources]]` entry as JSON, checked exactly as a config file
+is; a bad one is refused with the reason and the running source keeps serving.
+A replace swaps the source atomically, dropping its cached tiles only when the
+change alters them. Each source can have its own database settings (pooled,
+small and lazy, with connect and query timeouts) and its own NOTIFY channel (one
+listener connection LISTENs on all of them), and its own cap on concurrent
+renders, so a slow tenant database doesn't hold up the others. Passwords never
+appear in logs, errors, the API, metrics or TileJSON.
+
+**Nothing is persisted**: after a restart only the config file's sources exist,
+and whatever manages the sources must PUT them again. See the
+[admin API reference](docs/admin-api.md) for the endpoints, JSON shapes, status
+codes and errors.
+
 ## Documentation
 
 | Doc | Description |
@@ -252,6 +293,7 @@ tilefeed serve --skip-generate
 | [Configuration Reference](docs/configuration.md) | All config fields, sections, and generation backends |
 | [Tippecanoe Settings](docs/tippecanoe.md) | Fine-tuning Tippecanoe tile generation |
 | [Tile Serving](docs/serving.md) | Built-in HTTP server, SSE, webhooks, and external alternatives |
+| [Admin API](docs/admin-api.md) | Adding, replacing and removing sources at runtime |
 | [Metrics](docs/metrics.md) | Prometheus metrics, scrape setup, and example queries |
 | [PMTiles Export](docs/pmtiles.md) | Single-file archives for static hosting |
 | [Derived Layers](docs/derived-layers.md) | Auto-generated label points and boundary lines |
@@ -261,7 +303,7 @@ tilefeed serve --skip-generate
 
 1. PostgreSQL trigger emits `pg_notify('tile_update', ...)`
 2. tilefeed debounces notifications into a batch
-3. Events are routed to the correct source based on layer name
+3. Events are routed to every source on the notification's channel that has its layer
 4. Affected tiles are derived from new/old feature bounds
 5. Tiles are regenerated and written into the source's MBTiles, and exactly those tiles are dropped from the server's tile cache
 6. MBTiles artifact is published if `publish_on_update = true`

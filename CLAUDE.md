@@ -72,7 +72,7 @@ docker compose up --build      # rebuild after code changes
 
 ### Multi-source model
 
-The config defines one or more `[[sources]]`, each producing an independent MBTiles file with its own layers and zoom range. Notifications are routed to the correct source by matching the layer name.
+The config defines `[[sources]]`, each producing an independent MBTiles file with its own layers and zoom range. Under `serve`, the opt-in admin API (`[admin]`, `admin.rs`) adds, replaces and removes sources at runtime. Every running source is an `Arc<LiveSource>` in the `Registry` (`registry.rs`); nothing holds a source across requests except the request using it. Notifications are routed to every source on the notification's channel that has its layer name.
 
 ### Data flow
 
@@ -85,6 +85,9 @@ The config defines one or more `[[sources]]`, each producing an independent MBTi
 ### Key modules
 
 - **`main.rs`** — CLI (clap), wires up all components, graceful shutdown (SIGTERM/Ctrl+C)
+- **`registry.rs`** — The running sources: `LiveSource` (definition, store, reader, channel, render permits, per-source stats) in a map that is swapped whole on insert/remove, plus `ListenerState`. Replacing or removing a source `retire()`s the old one; a retired source's renders and reads are served but never stored or cached. `route(channel, layer)` is the notification routing; `subscribe()` wakes the listener when sources change.
+- **`admin.rs`** — The admin API (`/admin/sources/{id}`, `/admin/health`) on its own listener (TCP or Unix socket), behind a constant-time bearer-token check. A PUT parses and validates with `SourceConfig::validate` (the config file's checks) plus admin rules (id charset, `mbtiles_path` confined to `cache_dir`, `password_env` prefix, unknown keys), prepares everything that can fail, and only then swaps. On-demand admin sources get a new render cache file `on_demand/{id}-{n}.mbtiles` per definition that draws differently (never a reused path: SQLite WAL files of an old open connection would be deleted under the new one); the file is deleted when the last `Arc` of its `LiveSource` drops. Nothing is persisted.
+- **`pools.rs`** — Connection pools of sources with their own `database`, keyed by every setting (password as a SHA-256), held weakly so a pool goes with its last source, reaped of idle connections. `[source_pools]` sizes them and sets the connect/query timeouts.
 - **`postgis.rs`** — PostGIS reader using `deadpool-postgres` connection pool. Exports GeoJSON, queries features by bounds or ID. Supports filter expressions, multiple geometry columns, and layer validation.
 - **`pgtls.rs`** — rustls connector for PostgreSQL (`sslmode`/`sslrootcert`, libpq semantics). Shared by the pool and the LISTEN connection; both are built from `DatabaseConfig::pg_config()`, never from a connection string. tokio-postgres calls `make_tls_connect` for every connection (hostname `""` for Unix sockets, even with TLS disabled), so the connector must never fail on construction — `PgTls` substitutes a placeholder name and `pg_config()` disables TLS for socket hosts.
 - **`mbtiles.rs`** — SQLite MBTiles store with WAL mode. Auto-materializes Tippecanoe's `tiles` view into a writable table on open. Includes inspect/diff query methods.
@@ -112,7 +115,9 @@ The config defines one or more `[[sources]]`, each producing an independent MBTi
 - **WAL mode for SQLite**: Enabled on open for concurrent read/write support.
 - **No `.await` while holding MBTiles lock**: The updater pre-computes all tile data (PostGIS queries + MVT encoding) before acquiring the `Arc<Mutex<MbtilesStore>>` lock for batch writes.
 - **Tippecanoe creates views, not tables**: The MBTiles `open()` method detects and materializes the `tiles` view into a real table so incremental writes work.
-- **Layer→source routing**: `AppConfig::find_source_for_layer()` maps a notification's layer name to the owning source. Each source maintains its own MBTiles store.
+- **Layer→source routing**: `Registry::route(channel, layer)` gives every source on the notification's channel with that layer (derived layers included); each gets the events in its own worker task (`updater.rs`), debounced and applied separately, so one slow source doesn't hold up another. The single listener connection LISTENs/UNLISTENs as the registry's channel set changes.
+- **Passwords never leave the process**: `DatabaseConfig` and `SourceDatabaseConfig` have hand-written `Debug` and serialize the password as `[redacted]`; pool labels are `user@host:port/dbname`. Keep it so for any new field holding a secret.
+- **Cache races with replaced sources**: the order is retire old → clear its cache → insert new. Anything that stores or caches a tile checks `is_retired()` (and the store's `commit_count`) first, and the in-flight render key includes the source `version`. An update batch that ran while its source was replaced is applied again to the successor (`source_worker`), and a served-file source keeps its open store across a replace with the same path, so one file never has two writers.
 - **Auto-reconnect**: The LISTEN/NOTIFY listener reconnects with exponential backoff if the PostgreSQL connection drops.
 - **One route parameter per path segment**: axum rejects patterns like `/{y}.pbf` or `/{source}.json` at startup (a panic, inside the spawned server task). File extensions are captured as part of the parameter and parsed in the handler.
 - **PMTiles tile IDs are XYZ, MBTiles rows are TMS**: `all_tile_coords()` returns TMS rows and pairs with `get_tile_raw_tms()`; `get_tile()` takes XYZ and flips internally. Mixing the two silently drops or mis-maps tiles.
