@@ -158,12 +158,37 @@ pub fn children_within(parents: &[TileCoord], extent: &Bounds) -> Vec<TileCoord>
     out
 }
 
-/// Convert tile-relative coordinates (0..extent) to pixel within tile
-pub fn world_to_tile_coords(lon: f64, lat: f64, tile: &TileCoord, extent: u32) -> (i32, i32) {
-    let bounds = tile.bounds();
-    let x = ((lon - bounds.min_lon) / (bounds.max_lon - bounds.min_lon) * extent as f64) as i32;
-    let y = ((bounds.max_lat - lat) / (bounds.max_lat - bounds.min_lat) * extent as f64) as i32;
+/// Latitude where the Web Mercator square ends (tile y 0 and 2^z - 1).
+pub const MAX_MERCATOR_LAT: f64 = 85.051_128_779_806_59;
+
+/// A longitude and latitude in Web Mercator "world" coordinates: x and y in
+/// [0, 1] across the whole square, y growing southwards, as tile x and y do
+/// (`tile.x = floor(x * 2^z)`). Latitudes past the square are clamped to it.
+pub fn lonlat_to_world(lon: f64, lat: f64) -> (f64, f64) {
+    let x = (lon + 180.0) / 360.0;
+    let lat = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT).to_radians();
+    let y = (1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0;
     (x, y)
+}
+
+/// World coordinates (see [`lonlat_to_world`]) in the units of `tile`:
+/// 0..extent across it, y down. Not rounded.
+pub fn world_to_tile_units(wx: f64, wy: f64, tile: &TileCoord, extent: u32) -> (f64, f64) {
+    let n = (1u64 << tile.z) as f64;
+    let e = f64::from(extent);
+    (
+        (wx * n - f64::from(tile.x)) * e,
+        (wy * n - f64::from(tile.y)) * e,
+    )
+}
+
+/// A longitude and latitude as integer coordinates in `tile` (0..extent, y
+/// down), in Web Mercator: what an MVT holds. Truncated, as positions inside
+/// the tile always were.
+pub fn world_to_tile_coords(lon: f64, lat: f64, tile: &TileCoord, extent: u32) -> (i32, i32) {
+    let (wx, wy) = lonlat_to_world(lon, lat);
+    let (x, y) = world_to_tile_units(wx, wy, tile, extent);
+    (x as i32, y as i32)
 }
 
 #[cfg(test)]
@@ -597,6 +622,111 @@ mod tests {
     }
 
     // --- world_to_tile_coords edge cases ---
+
+    #[test]
+    fn tile_coords_pin_known_mercator_positions() {
+        // y = (0.5 - asinh(tan(lat)) / 2π) * 2^z * 4096 - tile.y * 4096
+        // 45°N: world y 0.35972..., z0 -> 1473.4 (a straight line through
+        // latitude gave 964).
+        let z0 = TileCoord { z: 0, x: 0, y: 0 };
+        assert_eq!(world_to_tile_coords(0.0, 45.0, &z0, 4096), (2048, 1473));
+        // z3: world y * 8 = 2.8778, so tile y 2 at 0.8778 of it (3595.4).
+        let z3 = TileCoord { z: 3, x: 4, y: 2 };
+        assert_eq!(world_to_tile_coords(0.0, 45.0, &z3, 4096), (0, 3595));
+        // The equator is the middle of the world, and of the z1 tiles' edge.
+        assert_eq!(world_to_tile_coords(0.0, 0.0, &z0, 4096), (2048, 2048));
+        let z1 = TileCoord { z: 1, x: 1, y: 1 };
+        assert_eq!(world_to_tile_coords(0.0, 0.0, &z1, 4096), (0, 0));
+        // 60°S at z0: world y 0.70960..., 2906.5.
+        assert_eq!(world_to_tile_coords(-90.0, -60.0, &z0, 4096), (1024, 2906));
+    }
+
+    #[test]
+    fn tile_coords_near_a_tile_edge_at_z10() {
+        // A point 2 tile units inside the top edge of a z10 tile at 51.5°N
+        // lands 2 units in, not wherever the latitude span would put it.
+        let tile = TileCoord {
+            z: 10,
+            x: 511,
+            y: 340,
+        };
+        let b = tile.bounds();
+        let n = 1024.0 * 4096.0;
+        // The latitude of world y (tile.y + 2/4096) / 2^10.
+        let wy = (f64::from(tile.y) * 4096.0 + 2.5) / n;
+        let lat = (std::f64::consts::PI * (1.0 - 2.0 * wy))
+            .sinh()
+            .atan()
+            .to_degrees();
+        assert!(lat < b.max_lat && lat > b.min_lat);
+        let lon = b.min_lon + (b.max_lon - b.min_lon) * 1.5 / 4096.0;
+        assert_eq!(world_to_tile_coords(lon, lat, &tile, 4096), (1, 2));
+    }
+
+    #[test]
+    fn tile_edges_land_on_zero_and_the_extent() {
+        for tile in [
+            TileCoord { z: 0, x: 0, y: 0 },
+            TileCoord { z: 3, x: 4, y: 2 },
+            TileCoord {
+                z: 10,
+                x: 511,
+                y: 340,
+            },
+            TileCoord {
+                z: 14,
+                x: 8192,
+                y: 5461,
+            },
+        ] {
+            let b = tile.bounds();
+            let (x0, y0) = world_to_tile_coords(b.min_lon, b.max_lat, &tile, 4096);
+            assert_eq!((x0, y0), (0, 0), "{tile:?} top-left");
+            let (x1, y1) = world_to_tile_coords(b.max_lon, b.min_lat, &tile, 4096);
+            assert!(
+                (x1 - 4096).abs() <= 1 && (y1 - 4096).abs() <= 1,
+                "{tile:?} bottom-right: {x1},{y1}"
+            );
+            // The south edge of this tile is the north edge of the next
+            let below = TileCoord {
+                y: tile.y + 1,
+                ..tile
+            };
+            if tile.z > 0 {
+                let (_, y) = world_to_tile_coords(b.min_lon, b.min_lat, &below, 4096);
+                assert!(y.abs() <= 1, "{tile:?}: {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn tile_coords_are_web_mercator_inside_the_tile() {
+        // 45°N sits at Mercator y = 0.5 - asinh(tan 45°) / 2π of the world,
+        // 1473 of 4096 at z0, not the 964 a straight line through latitude
+        // gives.
+        let world = TileCoord { z: 0, x: 0, y: 0 };
+        let (_, y) = world_to_tile_coords(0.0, 45.0, &world, 4096);
+        assert_eq!(y, 1473);
+        // A point lands in the tile tile_range_for_bounds puts it in, at the
+        // same place whichever zoom asks.
+        for (lon, lat) in [(2.305, 48.855), (-73.98, 40.75), (139.7, 35.65)] {
+            let (wx, wy) = lonlat_to_world(lon, lat);
+            for z in [0u8, 5, 12, 18] {
+                let p = Bounds {
+                    min_lon: lon,
+                    min_lat: lat,
+                    max_lon: lon,
+                    max_lat: lat,
+                };
+                let t = tiles_for_bounds(&p, z, z).remove(0);
+                let (x, y) = world_to_tile_coords(lon, lat, &t, 4096);
+                assert!((0..4096).contains(&x) && (0..4096).contains(&y), "z{z}");
+                let n = (1u64 << z) as f64;
+                assert_eq!(t.x, (wx * n).floor() as u32);
+                assert_eq!(t.y, (wy * n).floor() as u32);
+            }
+        }
+    }
 
     #[test]
     fn test_world_to_tile_coords_higher_zoom() {
