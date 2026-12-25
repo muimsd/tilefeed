@@ -210,6 +210,14 @@ impl MbtilesStore {
         if Path::new(path).exists() {
             std::fs::remove_file(path)?;
         }
+        // A WAL left behind by a process that didn't close the old file
+        // would be replayed into the new one.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let companion = format!("{path}{suffix}");
+            if Path::new(&companion).exists() {
+                std::fs::remove_file(&companion)?;
+            }
+        }
 
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to create MBTiles at {}", path))?;

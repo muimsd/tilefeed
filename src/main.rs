@@ -1,3 +1,4 @@
+mod admin;
 mod cache;
 mod config;
 mod diff;
@@ -13,7 +14,9 @@ mod ondemand;
 mod pg_tests;
 mod pgtls;
 mod pmtiles;
+mod pools;
 mod postgis;
+mod registry;
 mod server;
 mod storage;
 mod tiles;
@@ -24,7 +27,6 @@ mod webhook;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -213,41 +215,45 @@ async fn main() -> Result<()> {
             // Before any startup generation, so a watched file changed while
             // it runs is regenerated afterwards.
             let baseline = filewatch::Baseline::capture(&app_config);
+            let pools = Arc::new(pools::Pools::new(&app_config.source_pools));
+            if app_config.admin.is_some() && !matches!(cli.command, Commands::Serve { .. }) {
+                warn!("[admin] is only served by `serve`; ignoring it");
+            }
 
             match cli.command {
                 Commands::Generate => {
                     let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                    generate_all_sources(&app_config, &reader, &event_tx).await?;
+                    generate_all_sources(&app_config, &reader, &pools, &event_tx).await?;
                     publish_after_generate(&app_config, publisher.as_deref()).await?;
                     info!("Tile generation complete");
                 }
                 Commands::Watch => {
-                    watch_updates(app_config, publisher, event_tx, baseline).await?;
+                    watch_updates(app_config, publisher, event_tx, baseline, pools).await?;
                 }
                 Commands::Run { skip_generate } => {
                     if skip_generate {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &event_tx).await?;
+                        generate_all_sources(&app_config, &reader, &pools, &event_tx).await?;
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting incremental watcher...");
                     }
-                    watch_updates(app_config, publisher, event_tx, baseline).await?;
+                    watch_updates(app_config, publisher, event_tx, baseline, pools).await?;
                 }
                 Commands::Serve { skip_generate } => {
                     if skip_generate {
                         info!("Skipping generation, serving the existing MBTiles...");
-                    } else {
+                    } else if !app_config.sources.is_empty() {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &event_tx).await?;
+                        generate_all_sources(&app_config, &reader, &pools, &event_tx).await?;
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting server and watcher...");
                     }
-                    serve_and_watch(app_config, publisher, event_tx, baseline).await?;
+                    serve_and_watch(app_config, publisher, event_tx, baseline, pools).await?;
                 }
                 Commands::Validate => {
-                    let valid = validate::validate_config(&app_config).await?;
+                    let valid = validate::validate_config(&app_config, &pools).await?;
                     if !valid {
                         std::process::exit(1);
                     }
@@ -266,13 +272,16 @@ async fn main() -> Result<()> {
 async fn generate_all_sources(
     config: &config::AppConfig,
     reader: &postgis::PostgisReader,
+    pools: &pools::Pools,
     event_tx: &events::EventSender,
 ) -> Result<()> {
     for source in &config.sources {
         let start = std::time::Instant::now();
+        // A source with its own database is generated through its pool.
+        let pool = source_pool(config, pools, source)?;
         let result = generator::generate_source(
             source,
-            reader,
+            pool.as_ref().map_or(reader, |p| &p.reader),
             config.tippecanoe_bin.as_deref(),
             config.ogr2ogr_bin.as_deref(),
         )
@@ -309,16 +318,49 @@ async fn publish_after_generate(
     Ok(())
 }
 
-fn open_stores(
+/// The shared pool of a config source with its own `database`; `None` for
+/// one on `[database]`.
+pub(crate) fn source_pool(
     config: &config::AppConfig,
-) -> Result<HashMap<String, Arc<Mutex<mbtiles::MbtilesStore>>>> {
-    let mut stores = HashMap::new();
+    pools: &pools::Pools,
+    source: &config::SourceConfig,
+) -> Result<Option<Arc<pools::SharedPool>>> {
+    let Some(db) = &source.database else {
+        return Ok(None);
+    };
+    let db = db
+        .resolve(&config.database)
+        .with_context(|| format!("source '{}': database", source.name))?;
+    Ok(Some(pools.get(&db)?))
+}
+
+/// Open every config source's MBTiles into a registry. `reader` serves the
+/// sources on `[database]` (their renders); the others get their pool.
+fn open_registry(
+    config: &config::AppConfig,
+    pools: &pools::Pools,
+    reader: &postgis::PostgisReader,
+) -> Result<Arc<registry::Registry>> {
+    let registry = Arc::new(registry::Registry::new());
     for source in &config.sources {
         let store = mbtiles::MbtilesStore::open(&source.mbtiles_path)
             .with_context(|| format!("Cannot open source '{}'", source.name))?;
-        stores.insert(source.name.clone(), Arc::new(Mutex::new(store)));
+        let pool = source_pool(config, pools, source)?;
+        let render_timeout = pool.is_some().then(|| pools.limits().query_timeout);
+        registry.insert(Arc::new(registry::LiveSource::new(registry::SourceParts {
+            config: source.clone(),
+            store: Arc::new(Mutex::new(store)),
+            reader: pool.as_ref().map_or(reader, |p| &p.reader).clone(),
+            pool,
+            origin: registry::Origin::Config,
+            channel: source
+                .channel
+                .clone()
+                .unwrap_or_else(|| config.updates.channel().to_string()),
+            render_timeout,
+        })));
     }
-    Ok(stores)
+    Ok(registry)
 }
 
 /// Count each source's tiles in the background and report them.
@@ -326,12 +368,11 @@ fn open_stores(
 /// `SELECT COUNT(*)` is a full scan, seconds of it on a large MBTiles, so it must
 /// not sit between process start and the first served tile — the whole point of
 /// `--skip-generate`. Tiles are served while this runs.
-fn spawn_tile_count_report(
-    stores: &HashMap<String, Arc<Mutex<mbtiles::MbtilesStore>>>,
-) -> tokio::task::JoinHandle<()> {
-    let stores: Vec<(String, Arc<Mutex<mbtiles::MbtilesStore>>)> = stores
+fn spawn_tile_count_report(registry: &registry::Registry) -> tokio::task::JoinHandle<()> {
+    let stores: Vec<(String, Arc<Mutex<mbtiles::MbtilesStore>>)> = registry
+        .list()
         .iter()
-        .map(|(name, store)| (name.clone(), store.clone()))
+        .map(|s| (s.name().to_string(), s.store.clone()))
         .collect();
 
     tokio::spawn(async move {
@@ -384,19 +425,23 @@ async fn watch_updates(
     publisher: Option<Arc<storage::StoragePublisher>>,
     event_tx: events::EventSender,
     baseline: filewatch::Baseline,
+    pools: Arc<pools::Pools>,
 ) -> Result<()> {
     if !config.updates.listen_enabled() && !config.watches_files() {
         anyhow::bail!(
             "[updates] listen = false leaves `watch` nothing to do; use `serve`, or remove the setting"
         );
     }
-    let stores = open_stores(&config)?;
+    // Nothing renders on demand here; the reader is only a placeholder.
+    let reader = postgis::PostgisReader::lazy(&config.database)?;
+    let registry = open_registry(&config, &pools, &reader)?;
 
     info!(
         "Watching PostgreSQL notifications for {} source(s)",
-        stores.len()
+        registry.len()
     );
-    spawn_tile_count_report(&stores);
+    spawn_tile_count_report(&registry);
+    let reaper = pools.spawn_reaper();
 
     let metrics_task = spawn_metrics_exporter(&config, false);
 
@@ -405,9 +450,9 @@ async fn watch_updates(
         event_tx: Some(event_tx),
         cache: None,
     };
-    let mut file_watch = watch_files(&config, &stores, &outputs, baseline)?;
+    let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
     let mut listener_task = if config.updates.listen_enabled() {
-        tokio::spawn(start_listener(config.clone(), stores, outputs))
+        tokio::spawn(start_listener(config.clone(), registry, outputs))
     } else {
         tokio::spawn(std::future::pending::<Result<()>>())
     };
@@ -427,6 +472,7 @@ async fn watch_updates(
     }
 
     file_watch.abort();
+    reaper.abort();
 
     if let Some(task) = metrics_task {
         task.abort();
@@ -440,11 +486,20 @@ async fn serve_and_watch(
     publisher: Option<Arc<storage::StoragePublisher>>,
     event_tx: events::EventSender,
     baseline: filewatch::Baseline,
+    pools: Arc<pools::Pools>,
 ) -> Result<()> {
-    let stores = open_stores(&config)?;
+    // Lazy, like the watcher: with --skip-generate, stored tiles are served
+    // even while PostgreSQL is unreachable, and rendering starts once it is.
+    // Renders of sources on `[database]` use this pool of their own.
+    let render_reader = postgis::PostgisReader::lazy(&config.database)?;
+    let registry = open_registry(&config, &pools, &render_reader)?;
 
-    info!("Starting server and watcher for {} source(s)", stores.len());
-    spawn_tile_count_report(&stores);
+    info!(
+        "Starting server and watcher for {} source(s)",
+        registry.len()
+    );
+    spawn_tile_count_report(&registry);
+    let reaper = pools.spawn_reaper();
 
     let metrics_task = spawn_metrics_exporter(&config, true);
 
@@ -469,9 +524,9 @@ async fn serve_and_watch(
         event_tx: Some(event_tx.clone()),
         cache: tile_cache.clone(),
     };
-    let mut file_watch = watch_files(&config, &stores, &outputs, baseline)?;
+    let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
     let mut listener_task = if config.updates.listen_enabled() {
-        tokio::spawn(start_listener(config.clone(), stores.clone(), outputs))
+        tokio::spawn(start_listener(config.clone(), registry.clone(), outputs))
     } else {
         if config.watches_files() {
             info!("[updates] listen = false: watching only the sources' watch_files");
@@ -480,18 +535,30 @@ async fn serve_and_watch(
         }
         tokio::spawn(std::future::pending::<Result<()>>())
     };
-    // Lazy, like the watcher: with --skip-generate, stored tiles are served
-    // even while PostgreSQL is unreachable, and rendering starts once it is.
-    let renderer = if config.sources.iter().any(|s| s.renders_on_demand()) {
-        let reader = postgis::PostgisReader::lazy(&config.database)?;
-        Some(Arc::new(ondemand::Renderer::new(reader)))
-    } else {
-        None
+    // Admin sources may render on demand, so the admin API needs a renderer.
+    let renderer = (config.admin.is_some() || config.sources.iter().any(|s| s.renders_on_demand()))
+        .then(|| {
+            Arc::new(ondemand::Renderer::new(
+                config.serve.max_concurrent_renders(),
+            ))
+        });
+    // Built before spawning: a routing, `[metrics] path` or admin token
+    // problem must stop startup here, not from inside a background task.
+    let admin = match &config.admin {
+        Some(_) => Some(admin::build_admin(
+            config.clone(),
+            registry.clone(),
+            pools.clone(),
+            tile_cache.clone(),
+        )?),
+        None => None,
     };
-    // Built before spawning: a routing or `[metrics] path` problem must stop
-    // startup here, not from inside a background task.
-    let server = server::build_server(&config, stores, Some(event_tx), tile_cache, renderer)?;
+    let server = server::build_server(&config, registry, Some(event_tx), tile_cache, renderer)?;
     let mut server_task = tokio::spawn(server.run());
+    let mut admin_task = match admin {
+        Some(admin) => tokio::spawn(admin.run()),
+        None => tokio::spawn(std::future::pending::<Result<()>>()),
+    };
 
     tokio::select! {
         result = &mut listener_task => {
@@ -500,19 +567,25 @@ async fn serve_and_watch(
         result = &mut server_task => {
             result??;
         }
+        result = &mut admin_task => {
+            result??;
+        }
         result = &mut file_watch => {
             file_watch_stopped(result)?;
         }
         _ = shutdown_signal() => {
             listener_task.abort();
             server_task.abort();
+            admin_task.abort();
             let _ = listener_task.await;
             let _ = server_task.await;
+            let _ = admin_task.await;
             info!("Server and watcher shut down");
         }
     }
 
     file_watch.abort();
+    reaper.abort();
     if let Some(task) = metrics_task {
         task.abort();
     }
@@ -524,12 +597,12 @@ async fn serve_and_watch(
 /// any, so callers can always `select!` on it.
 fn watch_files(
     config: &Arc<config::AppConfig>,
-    stores: &HashMap<String, Arc<Mutex<mbtiles::MbtilesStore>>>,
+    registry: &Arc<registry::Registry>,
     outputs: &updater::UpdateOutputs,
     baseline: filewatch::Baseline,
 ) -> Result<tokio::task::JoinHandle<()>> {
     Ok(
-        filewatch::spawn(config.clone(), stores.clone(), outputs.clone(), baseline)?
+        filewatch::spawn(config.clone(), registry.clone(), outputs.clone(), baseline)?
             .unwrap_or_else(|| tokio::spawn(std::future::pending())),
     )
 }

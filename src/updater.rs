@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
@@ -13,10 +13,11 @@ use crate::events::EventSender;
 use crate::mbtiles::MbtilesStore;
 use crate::metrics::metrics;
 use crate::postgis::{Bounds, PostgisReader};
+use crate::registry::Registry;
 use crate::storage::StoragePublisher;
 use crate::tiles::{tile_ranges_for_bounds, tiles_for_bounds, TileCoord, TileRange};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct UpdateEvent {
     layer_name: String,
     feature_id: i64,
@@ -31,12 +32,31 @@ pub struct UpdateOutputs {
     pub cache: Option<Arc<TileCache>>,
 }
 
-/// Start the LISTEN/NOTIFY listener for incremental tile updates with auto-reconnect
+/// Start the LISTEN/NOTIFY listener for incremental tile updates with auto-reconnect.
+///
+/// One connection (to `[updates] listen_database`, else `[database]`)
+/// LISTENs on the channels of every source in `registry`, following it as
+/// sources come and go. Each notification goes to the sources on its channel
+/// that have its layer, and each source applies its updates in a task of its
+/// own, so a source whose database is slow delays only its own updates.
 pub async fn start_listener(
     config: Arc<AppConfig>,
-    stores: HashMap<String, Arc<Mutex<MbtilesStore>>>,
+    registry: Arc<Registry>,
     outputs: UpdateOutputs,
 ) -> Result<()> {
+    let listen_db = match &config.updates.listen_database {
+        Some(db) => db
+            .resolve(&config.database)
+            .context("[updates] listen_database")?,
+        None => config.database.clone(),
+    };
+    // Config sources on `[database]` update through this pool; the others
+    // through their own.
+    let workers = Workers::new(
+        config.clone(),
+        PostgisReader::lazy(&config.database)?,
+        outputs,
+    );
     let mut retry_count: u32 = 0;
     let max_retry_delay_secs: u64 = 60;
 
@@ -44,10 +64,11 @@ pub async fn start_listener(
         // The listener only stops when the connection is gone. A real shutdown
         // aborts this task instead, so neither outcome here means "we are done":
         // returning would end the process, taking the HTTP tile server with it.
-        let reason = match run_listener(&config, &stores, &outputs).await {
+        let reason = match run_listener(&listen_db, &registry, &workers).await {
             Ok(()) => "listener stopped without an error".to_string(),
             Err(e) => format!("{:#}", e),
         };
+        registry.listener.set_connected(false);
 
         retry_count += 1;
         metrics().listener_reconnects.get().inc();
@@ -62,17 +83,13 @@ pub async fn start_listener(
 
 /// Collect a debounced batch of notifications.
 ///
-/// Returns `Err` when the channel closes, which only happens when the PostgreSQL
-/// connection task has exited — the caller must reconnect rather than treat it as
-/// a clean stop.
+/// Returns `Err` when the channel closes: the source's worker is no longer
+/// wanted (its source was removed).
 async fn next_batch<T>(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
     debounce_ms: u64,
 ) -> Result<Vec<T>> {
-    let first = rx
-        .recv()
-        .await
-        .context("PostgreSQL notification channel closed")?;
+    let first = rx.recv().await.context("notification channel closed")?;
     let mut batch = vec![first];
 
     let deadline = Instant::now() + Duration::from_millis(debounce_ms);
@@ -93,26 +110,21 @@ async fn next_batch<T>(
 }
 
 async fn run_listener(
-    config: &AppConfig,
-    stores: &HashMap<String, Arc<Mutex<MbtilesStore>>>,
-    outputs: &UpdateOutputs,
+    listen_db: &crate::config::DatabaseConfig,
+    registry: &Arc<Registry>,
+    workers: &Workers,
 ) -> Result<()> {
-    let tls = crate::pgtls::make_tls_connector(&config.database)?;
-    let (client, mut connection) = config
-        .database
-        .pg_config()
-        .connect(tls)
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to connect for LISTEN/NOTIFY (sslmode={})",
-                config.database.sslmode.as_str()
-            )
-        })?;
+    let tls = crate::pgtls::make_tls_connector(listen_db)?;
+    let (client, mut connection) = listen_db.pg_config().connect(tls).await.with_context(|| {
+        format!(
+            "Failed to connect for LISTEN/NOTIFY (sslmode={})",
+            listen_db.sslmode.as_str()
+        )
+    })?;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<tokio_postgres::Notification>();
 
-    tokio::spawn(async move {
+    let pump = tokio::spawn(async move {
         let mut stream = futures_util::stream::poll_fn(move |cx| connection.poll_message(cx));
 
         while let Some(msg) = stream.next().await {
@@ -133,43 +145,196 @@ async fn run_listener(
             }
         }
     });
+    // Dropping the client alone leaves the pump running while a query is
+    // still in flight; it must stop with this connection.
+    let _pump = AbortOnDrop(pump);
 
-    // `validate` allows only plain lowercase identifiers here, so quoting is enough.
-    let channel = config.updates.channel();
-    client
-        .execute(&format!("LISTEN \"{channel}\""), &[])
-        .await
-        .context("Failed to LISTEN")?;
+    let mut changes = registry.subscribe();
+    let mut listening = BTreeSet::new();
+    sync_channels(&client, registry, &mut listening).await?;
+    registry.listener.set_connected(true);
 
-    info!("Listening for {} notifications on PostgreSQL", channel);
-
-    let reader = PostgisReader::connect(&config.database).await?;
-    let debounce_ms = config.updates.debounce_ms.unwrap_or(200);
-
-    // Debounce loop: collect events over a window, then batch-process
     loop {
-        let events = next_batch(&mut rx, debounce_ms).await?;
-
-        info!("Processing batch of {} notification(s)", events.len());
-
-        let mut parsed_events = Vec::new();
-        for notification in &events {
-            let payload = notification.payload();
-            match parse_notification(payload) {
-                Ok(event) => parsed_events.push(event),
-                Err(e) => {
-                    metrics().notifications.with(&["invalid_payload"]).inc();
-                    warn!("Invalid notification payload '{}': {}", payload, e);
+        tokio::select! {
+            notification = rx.recv() => {
+                let notification = notification.context("PostgreSQL notification channel closed")?;
+                workers.dispatch(registry, &notification);
+            }
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return Ok(());
                 }
+                sync_channels(&client, registry, &mut listening).await?;
+                workers.prune(registry);
             }
         }
+    }
+}
 
-        if !parsed_events.is_empty() {
-            if let Err(e) =
-                handle_batch_update(config, &reader, stores, outputs, &parsed_events).await
-            {
-                error!("Failed to handle update batch: {}", e);
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// LISTEN on every source's channel, and UNLISTEN those no source uses any
+/// more. `listening` is what this connection listens on.
+async fn sync_channels(
+    client: &tokio_postgres::Client,
+    registry: &Registry,
+    listening: &mut BTreeSet<String>,
+) -> Result<()> {
+    let wanted = registry.channels();
+    // Channel names are validated as plain lowercase identifiers, so quoting
+    // is enough.
+    for channel in wanted.difference(listening) {
+        client
+            .execute(&format!("LISTEN \"{channel}\""), &[])
+            .await
+            .with_context(|| format!("Failed to LISTEN on {channel}"))?;
+        info!("Listening for {} notifications on PostgreSQL", channel);
+    }
+    for channel in listening.difference(&wanted) {
+        client
+            .execute(&format!("UNLISTEN \"{channel}\""), &[])
+            .await
+            .with_context(|| format!("Failed to UNLISTEN {channel}"))?;
+        info!(
+            "No source uses channel {} any more; stopped listening",
+            channel
+        );
+    }
+    *listening = wanted;
+    registry.listener.set_channels(listening);
+    Ok(())
+}
+
+/// Applies each source's updates in a task of its own, debounced per source.
+struct Workers {
+    shared: Arc<WorkerShared>,
+    queues: std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<UpdateEvent>>>,
+}
+
+struct WorkerShared {
+    config: Arc<AppConfig>,
+    /// For config sources on `[database]`.
+    default_reader: PostgisReader,
+    outputs: UpdateOutputs,
+}
+
+impl Workers {
+    fn new(config: Arc<AppConfig>, default_reader: PostgisReader, outputs: UpdateOutputs) -> Self {
+        Self {
+            shared: Arc::new(WorkerShared {
+                config,
+                default_reader,
+                outputs,
+            }),
+            queues: Default::default(),
+        }
+    }
+
+    /// Route a notification to the sources on its channel that have its layer.
+    fn dispatch(&self, registry: &Arc<Registry>, notification: &tokio_postgres::Notification) {
+        let payload = notification.payload();
+        let event = match parse_notification(payload) {
+            Ok(event) => event,
+            Err(e) => {
+                metrics().notifications.with(&["invalid_payload"]).inc();
+                warn!("Invalid notification payload '{}': {}", payload, e);
+                return;
             }
+        };
+        let sources = registry.route(notification.channel(), &event.layer_name);
+        if sources.is_empty() {
+            metrics().notifications.with(&["unknown_layer"]).inc();
+            warn!(
+                "Unknown layer '{}' on channel {}, not in any source",
+                event.layer_name,
+                notification.channel()
+            );
+            return;
+        }
+        metrics().notifications.with(&["routed"]).inc();
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        for source in sources {
+            let name = source.name().to_string();
+            let event = event.clone();
+            let event = match queues.get(&name) {
+                Some(tx) => match tx.send(event) {
+                    Ok(()) => continue,
+                    Err(e) => e.0,
+                },
+                None => event,
+            };
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let _ = tx.send(event);
+            queues.insert(name.clone(), tx);
+            tokio::spawn(source_worker(
+                self.shared.clone(),
+                registry.clone(),
+                name,
+                rx,
+            ));
+        }
+    }
+
+    /// Stop the workers of removed sources.
+    fn prune(&self, registry: &Registry) {
+        self.queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|name, _| registry.get(name).is_some());
+    }
+}
+
+/// Apply one source's notifications, batch by batch, until it is removed.
+async fn source_worker(
+    shared: Arc<WorkerShared>,
+    registry: Arc<Registry>,
+    name: String,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<UpdateEvent>,
+) {
+    let debounce_ms = shared.config.updates.debounce_ms.unwrap_or(200);
+    while let Ok(events) = next_batch(&mut rx, debounce_ms).await {
+        // The source as it is now: a replaced source's updates go to its
+        // successor.
+        let Some(source) = registry.get(&name) else {
+            return;
+        };
+        info!(
+            "Processing batch of {} notification(s) for source '{}'",
+            events.len(),
+            name
+        );
+        let reader = source.update_reader().unwrap_or(&shared.default_reader);
+        let events: Vec<&UpdateEvent> = events.iter().collect();
+        let started = std::time::Instant::now();
+        let result = update_source(
+            &shared.config,
+            reader,
+            &source.config,
+            &source.store,
+            &shared.outputs,
+            &events,
+        )
+        .await;
+
+        metrics()
+            .update_duration
+            .with(&[&name])
+            .observe_since(started);
+        metrics().update_batches.with(&[&name]).inc();
+        if let Err(e) = result {
+            metrics().update_errors.with(&[&name]).inc();
+            source
+                .stats
+                .update_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            source.stats.record_error(&e);
+            error!("Failed to update source '{}': {:#}", name, e);
         }
     }
 }
@@ -215,66 +380,6 @@ fn parse_notification(payload: &str) -> Result<UpdateEvent> {
         feature_id: parts[1].parse()?,
         old_bounds: None,
     })
-}
-
-/// Handle a batch of update events: group by source, deduplicate affected tiles, regenerate
-async fn handle_batch_update(
-    config: &AppConfig,
-    reader: &PostgisReader,
-    stores: &HashMap<String, Arc<Mutex<MbtilesStore>>>,
-    outputs: &UpdateOutputs,
-    events: &[UpdateEvent],
-) -> Result<()> {
-    // Group events by source name
-    let mut events_by_source: HashMap<String, Vec<&UpdateEvent>> = HashMap::new();
-
-    for event in events {
-        match config.find_source_for_layer(&event.layer_name) {
-            Some(source) => {
-                metrics().notifications.with(&["routed"]).inc();
-                events_by_source
-                    .entry(source.name.clone())
-                    .or_default()
-                    .push(event);
-            }
-            None => {
-                metrics().notifications.with(&["unknown_layer"]).inc();
-                warn!("Unknown layer '{}', not in any source", event.layer_name);
-            }
-        }
-    }
-
-    // Process each affected source independently
-    for (source_name, source_events) in &events_by_source {
-        let source = config
-            .sources
-            .iter()
-            .find(|s| &s.name == source_name)
-            .unwrap();
-
-        let store = match stores.get(source_name) {
-            Some(s) => s,
-            None => {
-                error!("No MBTiles store for source '{}'", source_name);
-                continue;
-            }
-        };
-
-        let started = std::time::Instant::now();
-        let result = update_source(config, reader, source, store, outputs, source_events).await;
-
-        metrics()
-            .update_duration
-            .with(&[source_name])
-            .observe_since(started);
-        metrics().update_batches.with(&[source_name]).inc();
-        if result.is_err() {
-            metrics().update_errors.with(&[source_name]).inc();
-        }
-        result?;
-    }
-
-    Ok(())
 }
 
 /// Update a single source's MBTiles with affected tiles

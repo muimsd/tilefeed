@@ -190,6 +190,18 @@ impl<M> Family<M> {
         self.with(&[])
     }
 
+    /// Drop every series whose `source` label is `source`, so a removed
+    /// source's series don't stay in the registry for good.
+    fn forget_source(&self, source: &str) {
+        let Some(i) = self.label_names.iter().position(|l| *l == "source") else {
+            return;
+        };
+        self.children
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|labels, _| labels[i] != source);
+    }
+
     /// Label sets sorted by label values, so exposition output is deterministic.
     fn sorted_children(&self) -> Vec<(Vec<String>, Arc<M>)> {
         let mut entries: Vec<(Vec<String>, Arc<M>)> = self
@@ -336,6 +348,8 @@ pub struct Metrics {
     /// `result` is one of: stored, empty, discarded, failure.
     pub tiles_rendered: Family<Counter>,
     pub tile_render_duration: Family<Histogram>,
+    /// On-demand renders running now, by source.
+    pub renders_in_flight: Family<Gauge>,
     /// `result` is one of: ok, source_not_found.
     pub tilejson_requests: Family<Counter>,
     pub sse_clients: Family<Gauge>,
@@ -361,6 +375,16 @@ pub struct Metrics {
     pub update_errors: Family<Counter>,
     pub update_duration: Family<Histogram>,
     pub listener_reconnects: Family<Counter>,
+    /// NOTIFY channels the listener is LISTENing on.
+    pub listen_channels: Family<Gauge>,
+
+    // --- Sources ---
+    /// Sources being served, by `origin` (`config` or `admin`).
+    pub sources: Family<Gauge>,
+    /// Connection pools of sources with their own database settings.
+    pub source_pools: Family<Gauge>,
+    /// Admin API requests, by endpoint and HTTP status.
+    pub admin_requests: Family<Counter>,
 
     // --- Webhooks ---
     /// `result` is one of: success, http_error, transport_error.
@@ -429,6 +453,12 @@ impl Metrics {
                 "Time spent rendering a tile from PostGIS on request, by source.",
                 &["source"],
                 || Histogram::new(SLOW_BUCKETS),
+            ),
+            renders_in_flight: Family::new(
+                "tilefeed_renders_in_flight",
+                "On-demand tile renders running now, by source.",
+                &["source"],
+                Gauge::default,
             ),
             tilejson_requests: Family::new(
                 "tilefeed_tilejson_requests_total",
@@ -534,6 +564,31 @@ impl Metrics {
                 &[],
                 Counter::default,
             ),
+            listen_channels: Family::new(
+                "tilefeed_listen_channels",
+                "NOTIFY channels the listener is LISTENing on.",
+                &[],
+                Gauge::default,
+            ),
+
+            sources: Family::new(
+                "tilefeed_sources",
+                "Sources being served, by origin (config file or admin API).",
+                &["origin"],
+                Gauge::default,
+            ),
+            source_pools: Family::new(
+                "tilefeed_source_pools",
+                "Open connection pools of sources with their own database settings.",
+                &[],
+                Gauge::default,
+            ),
+            admin_requests: Family::new(
+                "tilefeed_admin_requests_total",
+                "Admin API requests, by endpoint and HTTP status.",
+                &["endpoint", "status"],
+                Counter::default,
+            ),
 
             webhook_requests: Family::new(
                 "tilefeed_webhook_requests_total",
@@ -604,6 +659,28 @@ impl Metrics {
             .set(1);
     }
 
+    /// Forget a removed source's series. A source added again starts from 0.
+    pub fn forget_source(&self, source: &str) {
+        self.mbtiles_tiles_at_open.forget_source(source);
+        self.tile_requests.forget_source(source);
+        self.tile_bytes.forget_source(source);
+        self.tile_read_duration.forget_source(source);
+        self.tiles_rendered.forget_source(source);
+        self.tile_render_duration.forget_source(source);
+        self.renders_in_flight.forget_source(source);
+        self.tilejson_requests.forget_source(source);
+        self.tile_cache_requests.forget_source(source);
+        self.tile_cache_invalidations.forget_source(source);
+        self.generate_total.forget_source(source);
+        self.generate_duration.forget_source(source);
+        self.update_batches.forget_source(source);
+        self.tiles_written.forget_source(source);
+        self.tiles_deleted.forget_source(source);
+        self.tile_encode_errors.forget_source(source);
+        self.update_errors.forget_source(source);
+        self.update_duration.forget_source(source);
+    }
+
     /// Seconds since the registry was created (process start, in practice).
     pub fn uptime_seconds(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
@@ -629,6 +706,7 @@ impl Metrics {
         self.tile_read_duration.encode(&mut out);
         self.tiles_rendered.encode(&mut out);
         self.tile_render_duration.encode(&mut out);
+        self.renders_in_flight.encode(&mut out);
         self.tilejson_requests.encode(&mut out);
         self.sse_clients.encode(&mut out);
         self.sse_connections.encode(&mut out);
@@ -648,6 +726,11 @@ impl Metrics {
         self.update_errors.encode(&mut out);
         self.update_duration.encode(&mut out);
         self.listener_reconnects.encode(&mut out);
+        self.listen_channels.encode(&mut out);
+
+        self.sources.encode(&mut out);
+        self.source_pools.encode(&mut out);
+        self.admin_requests.encode(&mut out);
 
         self.webhook_requests.encode(&mut out);
         self.webhook_retries.encode(&mut out);

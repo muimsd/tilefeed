@@ -71,6 +71,7 @@ scrape_configs:
 | `tilefeed_tile_read_duration_seconds` | histogram | `source` | Time spent reading a tile out of MBTiles |
 | `tilefeed_tiles_rendered_total` | counter | `source`, `result` | Tiles rendered from PostGIS on request ([`on_demand`](configuration.md#on-demand) sources). `result`: `stored`, `empty` (no features, or outside the source's bounds), `discarded` (an update landed mid-render, so the tile was served but not kept), `failure` |
 | `tilefeed_tile_render_duration_seconds` | histogram | `source` | Time spent rendering a tile from PostGIS on request |
+| `tilefeed_renders_in_flight` | gauge | `source` | On-demand renders running now (at most the source's `max_concurrent_renders`) |
 | `tilefeed_tilejson_requests_total` | counter | `source`, `result` | TileJSON requests. `result`: `ok`, `not_found`, `bad_request` |
 | `tilefeed_sse_clients` | gauge | — | SSE clients currently connected to `/events` |
 | `tilefeed_sse_connections_total` | counter | — | SSE connections opened since start |
@@ -108,11 +109,23 @@ walking `/aaa/0/0/0.pbf`, `/aab/0/0/0.pbf`, … could grow the registry without 
 | `tilefeed_update_errors_total` | counter | `source` | Update batches that failed |
 | `tilefeed_update_duration_seconds` | histogram | `source` | Duration of an update batch |
 | `tilefeed_listener_reconnects_total` | counter | — | PostgreSQL LISTEN/NOTIFY reconnection attempts |
+| `tilefeed_listen_channels` | gauge | — | Channels the listener LISTENs on (the distinct `channel`s of all sources) |
 
 A rising `unknown_layer` count means a database trigger is passing a layer name that
 no `[[sources.layers]]` declares — the notification is dropped and those tiles go
 stale. `tilefeed_listener_reconnects_total` climbing means the database connection
 keeps dropping, during which updates are missed entirely.
+
+### Sources and the admin API
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `tilefeed_sources` | gauge | `origin` | Sources being served. `origin`: `config` (the config file), `admin` (the [admin API](admin-api.md)) |
+| `tilefeed_source_pools` | gauge | — | Open connection pools of sources with their own `database` settings |
+| `tilefeed_admin_requests_total` | counter | `endpoint`, `status` | Admin API requests. `endpoint`: `health`, `list`, `get`, `put`, `delete`, `other`, `any` (refused for a missing or wrong token); `status`: the HTTP status |
+
+A source deleted through the admin API takes its `source`-labelled series with it.
+No metric carries a password or connection string.
 
 ### Webhooks
 

@@ -1,8 +1,10 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub database: DatabaseConfig,
+    /// Optional when `[admin]` is set: sources can then all be added at runtime.
+    #[serde(default)]
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub updates: UpdateConfig,
@@ -18,9 +20,17 @@ pub struct AppConfig {
     pub webhook: WebhookConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// The admin API (`[admin]`): sources added, replaced and removed at
+    /// runtime. Off unless the section is present.
+    #[serde(default)]
+    pub admin: Option<AdminConfig>,
+    /// Connection pools of sources with their own `database` (and of admin
+    /// sources), `[source_pools]`.
+    #[serde(default)]
+    pub source_pools: SourcePoolsConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DatabaseConfig {
     pub host: String,
     pub port: u16,
@@ -40,8 +50,229 @@ pub struct DatabaseConfig {
     pub sslrootcert: Option<String>,
 }
 
+/// Written by hand so the password never reaches a log line or error message.
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &REDACTED)
+            .field("dbname", &self.dbname)
+            .field("pool_size", &self.pool_size)
+            .field("sslmode", &self.sslmode)
+            .field("sslrootcert", &self.sslrootcert)
+            .finish()
+    }
+}
+
+/// What a password is shown as, wherever a config is printed or returned.
+pub const REDACTED: &str = "[redacted]";
+
+fn serialize_redacted<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(_) => serializer.serialize_some(REDACTED),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// A source's own database connection (`[sources.database]`, or `database`
+/// in an admin API definition). Every key falls back to `[database]`'s.
+///
+/// The password is the exception: `password` or `password_env` when set;
+/// otherwise `[database]`'s only when host, port and user are all the same as
+/// there (so it is never sent to another server or for another role), else
+/// none (trust, peer or certificate authentication).
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SourceDatabaseConfig {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub password: Option<String>,
+    /// Name of an environment variable holding the password, read when the
+    /// source is loaded (or PUT).
+    pub password_env: Option<String>,
+    pub dbname: Option<String>,
+    pub sslmode: Option<SslMode>,
+    pub sslrootcert: Option<String>,
+}
+
+impl std::fmt::Debug for SourceDatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceDatabaseConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field("password_env", &self.password_env)
+            .field("dbname", &self.dbname)
+            .field("sslmode", &self.sslmode)
+            .field("sslrootcert", &self.sslrootcert)
+            .finish()
+    }
+}
+
+impl SourceDatabaseConfig {
+    /// Static checks, run with the rest of the config's validation.
+    pub fn validate(&self, what: &str) -> anyhow::Result<()> {
+        if self.password.is_some() && self.password_env.is_some() {
+            anyhow::bail!("{what}: set password or password_env, not both");
+        }
+        if let Some(var) = &self.password_env {
+            let ok = !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ok {
+                anyhow::bail!(
+                    "{what}: password_env must name an environment variable (letters, digits and _)"
+                );
+            }
+        }
+        if self.host.as_deref().is_some_and(|h| h.trim().is_empty()) {
+            anyhow::bail!("{what}: host is empty");
+        }
+        if self.dbname.as_deref().is_some_and(|d| d.is_empty()) {
+            anyhow::bail!("{what}: dbname is empty");
+        }
+        if self.user.as_deref().is_some_and(|u| u.is_empty()) {
+            anyhow::bail!("{what}: user is empty");
+        }
+        Ok(())
+    }
+
+    /// The full connection settings: these, with `default`'s filling the gaps.
+    /// Reads `password_env` from the environment, so this is where a missing
+    /// variable is reported. The error never contains the password.
+    pub fn resolve(&self, default: &DatabaseConfig) -> anyhow::Result<DatabaseConfig> {
+        let host = self.host.clone().unwrap_or_else(|| default.host.clone());
+        let port = self.port.unwrap_or(default.port);
+        let user = self.user.clone().unwrap_or_else(|| default.user.clone());
+        let password = match (&self.password, &self.password_env) {
+            (Some(_), Some(_)) => anyhow::bail!("set password or password_env, not both"),
+            (Some(password), None) => password.clone(),
+            (None, Some(var)) => std::env::var(var).map_err(|_| {
+                anyhow::anyhow!("password_env: environment variable {var} is not set")
+            })?,
+            (None, None)
+                if host == default.host && port == default.port && user == default.user =>
+            {
+                default.password.clone()
+            }
+            (None, None) => String::new(),
+        };
+        Ok(DatabaseConfig {
+            host,
+            port,
+            user,
+            password,
+            dbname: self
+                .dbname
+                .clone()
+                .unwrap_or_else(|| default.dbname.clone()),
+            pool_size: None,
+            sslmode: self.sslmode.unwrap_or(default.sslmode),
+            sslrootcert: self
+                .sslrootcert
+                .clone()
+                .or_else(|| default.sslrootcert.clone()),
+        })
+    }
+
+    /// Whether `other` reads the same data: the same server and database. A
+    /// change of role or password alone leaves rendered tiles valid.
+    pub fn same_data(this: Option<&Self>, other: Option<&Self>) -> bool {
+        let target = |d: Option<&Self>| {
+            d.map(|d| (d.host.clone(), d.port, d.dbname.clone()))
+                .unwrap_or_default()
+        };
+        target(this) == target(other)
+    }
+}
+
+/// `[admin]`: the admin API, which adds, replaces and removes sources while
+/// `serve` runs. Nothing is persisted: the sources it adds are gone after a
+/// restart, and whatever manages them PUTs them again.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminConfig {
+    /// Where the admin API listens: `host:port` (keep it on a private
+    /// address, e.g. `127.0.0.1:3001`), or a Unix socket path (`/run/…` or
+    /// `unix:/run/…`).
+    pub bind: String,
+    /// Environment variable holding the bearer token every request must send
+    /// (default `TILEFEED_ADMIN_TOKEN`). The admin API refuses to start
+    /// without it.
+    pub token_env: Option<String>,
+    /// Directory holding admin sources' MBTiles files. A source's
+    /// `mbtiles_path`, when given, is relative to it and can't leave it.
+    pub cache_dir: String,
+    /// Prefix an admin source's `database.password_env` must start with
+    /// (default `TILEFEED_PG_`), so a definition can't read any variable of
+    /// the process environment.
+    pub password_env_prefix: Option<String>,
+}
+
+/// The default `[admin] token_env`.
+pub const DEFAULT_ADMIN_TOKEN_ENV: &str = "TILEFEED_ADMIN_TOKEN";
+/// The default `[admin] password_env_prefix`.
+pub const DEFAULT_PASSWORD_ENV_PREFIX: &str = "TILEFEED_PG_";
+
+impl AdminConfig {
+    pub fn token_env(&self) -> &str {
+        self.token_env.as_deref().unwrap_or(DEFAULT_ADMIN_TOKEN_ENV)
+    }
+
+    pub fn password_env_prefix(&self) -> &str {
+        self.password_env_prefix
+            .as_deref()
+            .unwrap_or(DEFAULT_PASSWORD_ENV_PREFIX)
+    }
+
+    /// The Unix socket path `bind` names, if it names one.
+    pub fn unix_socket(&self) -> Option<&str> {
+        let bind = self.bind.trim();
+        bind.strip_prefix("unix:")
+            .or_else(|| bind.starts_with('/').then_some(bind))
+    }
+}
+
+/// `[source_pools]`: the connection pools of sources with their own
+/// `database` and of admin sources. Sources with identical connection
+/// settings share one pool.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SourcePoolsConfig {
+    /// Connections per pool (default 2).
+    pub max_size: Option<usize>,
+    /// Close a pooled connection unused for this long, in seconds (default 300).
+    pub idle_timeout_secs: Option<u64>,
+    /// Give up connecting after this long, in seconds (default 5).
+    pub connect_timeout_secs: Option<u64>,
+    /// Statement timeout of every query, and the deadline of an on-demand
+    /// render, in seconds (default 30).
+    pub query_timeout_secs: Option<u64>,
+}
+
+impl SourcePoolsConfig {
+    pub fn max_size(&self) -> usize {
+        self.max_size.unwrap_or(2)
+    }
+
+    pub fn idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.idle_timeout_secs.unwrap_or(300))
+    }
+
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.connect_timeout_secs.unwrap_or(5))
+    }
+
+    pub fn query_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.query_timeout_secs.unwrap_or(30))
+    }
+}
+
 /// PostgreSQL TLS mode. Mirrors libpq's `sslmode` values (except "allow").
-#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum SslMode {
     /// Never use TLS.
@@ -85,7 +316,7 @@ impl SslMode {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationBackend {
     /// Use Tippecanoe (default, requires tippecanoe binary)
@@ -101,7 +332,7 @@ pub enum GenerationBackend {
 }
 
 /// How a polygon's label point is derived.
-#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LabelPointMethod {
     /// ST_PointOnSurface: always inside the polygon, the right choice for labels (default).
@@ -112,7 +343,7 @@ pub enum LabelPointMethod {
 }
 
 /// One derived point layer in `label_points`: how its points are computed and the suffix of its name.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LabelPointSpec {
     #[serde(default)]
@@ -214,7 +445,7 @@ impl LayerConfig {
 /// the points of the zoom above.
 pub const DEFAULT_DROP_RATE: f64 = 2.5;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SourceConfig {
     pub name: String,
     pub mbtiles_path: String,
@@ -231,9 +462,21 @@ pub struct SourceConfig {
     pub layers: Vec<LayerConfig>,
     #[serde(default)]
     pub tippecanoe: TippecanoeConfig,
+    /// This source's own database connection; every key it leaves out is
+    /// `[database]`'s. Sources with identical settings share a pool.
+    #[serde(default)]
+    pub database: Option<SourceDatabaseConfig>,
+    /// The NOTIFY channel this source's tables announce changes on (default:
+    /// `[updates] channel`).
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// At most this many of the source's tiles are rendered on demand at once
+    /// (default: the size of its connection pool). Further requests wait.
+    #[serde(default)]
+    pub max_concurrent_renders: Option<usize>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
 pub struct TippecanoeConfig {
     // Feature dropping strategies (mutually exclusive in practice)
     /// Drop the densest features to keep tiles under size limit
@@ -284,7 +527,7 @@ pub struct TippecanoeConfig {
     pub extra_args: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct LayerConfig {
     pub name: String,
     pub schema: Option<String>,
@@ -340,7 +583,7 @@ pub struct LayerConfig {
     pub reduce_low_zooms: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PropertyRule {
     /// Zoom level below which properties are excluded
     pub below_zoom: u8,
@@ -376,6 +619,11 @@ pub struct UpdateConfig {
     /// a database its own channel, and pass the same name to `notify_tile_update` as its third argument, so one
     /// instance's writes don't clear another's tiles.
     pub channel: Option<String>,
+    /// The database the LISTEN connection goes to (default `[database]`);
+    /// every key it leaves out is `[database]`'s, as in a source's `database`.
+    /// NOTIFY doesn't cross databases: only sources whose tables live in this
+    /// database are updated by notifications.
+    pub listen_database: Option<SourceDatabaseConfig>,
 }
 
 /// The default NOTIFY channel.
@@ -396,6 +644,7 @@ impl Default for UpdateConfig {
             listen: None,
             file_poll_secs: None,
             channel: None,
+            listen_database: None,
         }
     }
 }
@@ -477,6 +726,9 @@ pub struct ServeConfig {
     /// behind a proxy. Used for the tile URLs in TileJSON; without it they are
     /// built from the request's `Host` (and `X-Forwarded-Proto`).
     pub public_url: Option<String>,
+    /// At most this many tiles are rendered on demand at once, over every
+    /// source (default 64). Each source has its own, smaller cap too.
+    pub max_concurrent_renders: Option<usize>,
 }
 
 impl Default for ServeConfig {
@@ -489,6 +741,7 @@ impl Default for ServeConfig {
             cache: TileCacheConfig::default(),
             preview: None,
             public_url: None,
+            max_concurrent_renders: None,
         }
     }
 }
@@ -536,6 +789,10 @@ impl ServeConfig {
 
     pub fn preview_enabled(&self) -> bool {
         self.preview.unwrap_or(true)
+    }
+
+    pub fn max_concurrent_renders(&self) -> usize {
+        self.max_concurrent_renders.unwrap_or(64)
     }
 
     pub fn cache_control(&self) -> String {
@@ -656,6 +913,7 @@ impl DatabaseConfig {
 
 impl AppConfig {
     /// Find which source owns a given layer name (including derived layers like _labels, _boundary)
+    #[cfg(test)]
     pub fn find_source_for_layer(&self, layer_name: &str) -> Option<&SourceConfig> {
         self.sources.iter().find(|s| {
             s.layers.iter().any(|l| {
@@ -910,87 +1168,188 @@ impl AppConfig {
             }
         }
         for source in &self.sources {
-            source.validate_layer_zooms()?;
-            if source.watch_files.iter().any(|f| f.trim().is_empty()) {
-                anyhow::bail!("source \"{}\": watch_files has an empty path", source.name);
-            }
-            let bad_rate = |rate: Option<f64>| rate.is_some_and(|r| !r.is_finite() || r < 0.0);
-            if bad_rate(source.tippecanoe.drop_rate) {
-                anyhow::bail!(
-                    "source \"{}\": [sources.tippecanoe] drop_rate must be a number of at least 0",
-                    source.name
-                );
-            }
-            for layer in &source.layers {
-                if bad_rate(layer.drop_rate) {
-                    anyhow::bail!(
-                        "layer \"{}\": drop_rate must be a number of at least 0 (1 or 0 keeps every point)",
-                        layer.name
-                    );
-                }
-            }
+            source.validate()?;
         }
         if self.updates.file_poll_secs == Some(0) {
             anyhow::bail!("[updates] file_poll_secs must be at least 1");
         }
         if let Some(ch) = &self.updates.channel {
-            // LISTEN takes an identifier, not a parameter: only plain lowercase names, at most 63 bytes.
-            let ok = !ch.is_empty()
-                && ch.len() <= 63
-                && ch.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-                && ch
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-            if !ok {
-                anyhow::bail!(
-                    "[updates] channel \"{}\" must be lowercase letters, digits and _ (at most 63, not starting with a digit)",
-                    ch
-                );
+            check_channel(ch, "[updates] channel")?;
+        }
+        if let Some(db) = &self.updates.listen_database {
+            db.validate("[updates] listen_database")?;
+        }
+        if self.serve.max_concurrent_renders == Some(0) {
+            anyhow::bail!("[serve] max_concurrent_renders must be at least 1");
+        }
+        let pools = &self.source_pools;
+        if pools.max_size == Some(0) {
+            anyhow::bail!("[source_pools] max_size must be at least 1");
+        }
+        for (key, value) in [
+            ("idle_timeout_secs", pools.idle_timeout_secs),
+            ("connect_timeout_secs", pools.connect_timeout_secs),
+            ("query_timeout_secs", pools.query_timeout_secs),
+        ] {
+            if value == Some(0) {
+                anyhow::bail!("[source_pools] {key} must be at least 1");
             }
         }
-        check_label_point_columns(self)?;
-        check_label_point_lists(self)?;
-        check_unique_layer_names(self)?;
+        if let Some(admin) = &self.admin {
+            if admin.bind.trim().is_empty() || admin.unix_socket() == Some("") {
+                anyhow::bail!("[admin] bind must be host:port or a Unix socket path");
+            }
+            if admin.cache_dir.trim().is_empty() {
+                anyhow::bail!("[admin] cache_dir must name a directory");
+            }
+            if admin.token_env().is_empty() {
+                anyhow::bail!("[admin] token_env must name an environment variable");
+            }
+        }
         Ok(())
     }
 }
 
-/// `label_points`: suffixes are plain, unique per layer, and don't clash with `_boundary`; the list replaces the
-/// single-layer keys rather than mixing with them.
-fn check_label_point_lists(cfg: &AppConfig) -> anyhow::Result<()> {
-    for source in &cfg.sources {
+/// A NOTIFY channel name. LISTEN takes an identifier, not a parameter: only
+/// plain lowercase names, at most 63 bytes, so quoting it is enough.
+pub fn check_channel(ch: &str, what: &str) -> anyhow::Result<()> {
+    let ok = !ch.is_empty()
+        && ch.len() <= 63
+        && ch.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && ch
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !ok {
+        anyhow::bail!(
+            "{what} \"{ch}\" must be lowercase letters, digits and _ (at most 63, not starting with a digit)"
+        );
+    }
+    Ok(())
+}
+
+impl SourceConfig {
+    /// The checks `load_config` runs on each `[[sources]]` entry; the admin API
+    /// runs the same ones on every PUT.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let source = self;
+        source.validate_layer_zooms()?;
+        if source.watch_files.iter().any(|f| f.trim().is_empty()) {
+            anyhow::bail!("source \"{}\": watch_files has an empty path", source.name);
+        }
+        let bad_rate = |rate: Option<f64>| rate.is_some_and(|r| !r.is_finite() || r < 0.0);
+        if bad_rate(source.tippecanoe.drop_rate) {
+            anyhow::bail!(
+                "source \"{}\": [sources.tippecanoe] drop_rate must be a number of at least 0",
+                source.name
+            );
+        }
         for layer in &source.layers {
-            if layer.label_points.is_empty() {
-                continue;
-            }
-            if layer.generate_label_points || layer.label_point_column.is_some() {
+            if bad_rate(layer.drop_rate) {
                 anyhow::bail!(
-                    "layer \"{}\": use either label_points or generate_label_points/label_point_column, not both",
+                    "layer \"{}\": drop_rate must be a number of at least 0 (1 or 0 keeps every point)",
                     layer.name
                 );
             }
-            let mut seen: Vec<&str> = Vec::new();
-            for p in &layer.label_points {
-                let s = p.suffix.as_str();
-                let plain = s.len() >= 2
-                    && s.starts_with('_')
-                    && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if !plain {
-                    anyhow::bail!(
-                        "layer \"{}\": label_points suffix \"{}\" must start with _ and use only letters, digits and _",
-                        layer.name,
-                        s
-                    );
-                }
-                if seen.contains(&s) || (layer.generate_boundary_lines && s == "_boundary") {
-                    anyhow::bail!(
-                        "layer \"{}\": label_points suffix \"{}\" is used twice",
-                        layer.name,
-                        s
-                    );
-                }
-                seen.push(s);
+        }
+        if let Some(ch) = &source.channel {
+            check_channel(ch, &format!("source \"{}\": channel", source.name))?;
+        }
+        if source.max_concurrent_renders == Some(0) {
+            anyhow::bail!(
+                "source \"{}\": max_concurrent_renders must be at least 1",
+                source.name
+            );
+        }
+        if let Some(db) = &source.database {
+            db.validate(&format!("source \"{}\": database", source.name))?;
+        }
+        check_identifiers(source)?;
+        check_source_label_point_columns(source)?;
+        check_source_label_point_lists(source)?;
+        check_source_unique_layer_names(source)?;
+        Ok(())
+    }
+
+    /// Whether `other` draws different tiles, so tiles rendered or cached for
+    /// this definition must not be served for it. Pool, channel and render
+    /// limits don't change a tile; the layers, zooms and the data they read do.
+    pub fn draws_differently(&self, other: &SourceConfig) -> bool {
+        self.min_zoom != other.min_zoom
+            || self.max_zoom != other.max_zoom
+            || self.generation_backend != other.generation_backend
+            || self.layers != other.layers
+            || self.tippecanoe != other.tippecanoe
+            || !SourceDatabaseConfig::same_data(self.database.as_ref(), other.database.as_ref())
+    }
+}
+
+/// Table, schema and column names are spliced into SQL as quoted identifiers
+/// (`"name"`), so they must not contain a double quote (or NUL), which would
+/// end the identifier early. Such a name never worked; now it is reported.
+fn check_identifiers(source: &SourceConfig) -> anyhow::Result<()> {
+    for layer in &source.layers {
+        let mut names: Vec<(&str, &str)> = vec![("table", layer.table.as_str())];
+        if let Some(schema) = &layer.schema {
+            names.push(("schema", schema));
+        }
+        if let Some(col) = &layer.geometry_column {
+            names.push(("geometry_column", col));
+        }
+        if let Some(col) = &layer.id_column {
+            names.push(("id_column", col));
+        }
+        for col in layer.geometry_columns.iter().flatten() {
+            names.push(("geometry_columns", col));
+        }
+        for col in layer.properties.iter().flatten() {
+            names.push(("properties", col));
+        }
+        for (key, name) in names {
+            if name.is_empty() || name.contains(['"', '\0']) {
+                anyhow::bail!(
+                    "layer \"{}\": {key} {name:?} must be a non-empty name without double quotes",
+                    layer.name
+                );
             }
+        }
+    }
+    Ok(())
+}
+
+/// `label_points`: suffixes are plain, unique per layer, and don't clash with `_boundary`; the list replaces the
+/// single-layer keys rather than mixing with them.
+fn check_source_label_point_lists(source: &SourceConfig) -> anyhow::Result<()> {
+    for layer in &source.layers {
+        if layer.label_points.is_empty() {
+            continue;
+        }
+        if layer.generate_label_points || layer.label_point_column.is_some() {
+            anyhow::bail!(
+                "layer \"{}\": use either label_points or generate_label_points/label_point_column, not both",
+                layer.name
+            );
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for p in &layer.label_points {
+            let s = p.suffix.as_str();
+            let plain = s.len() >= 2
+                && s.starts_with('_')
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !plain {
+                anyhow::bail!(
+                    "layer \"{}\": label_points suffix \"{}\" must start with _ and use only letters, digits and _",
+                    layer.name,
+                    s
+                );
+            }
+            if seen.contains(&s) || (layer.generate_boundary_lines && s == "_boundary") {
+                anyhow::bail!(
+                    "layer \"{}\": label_points suffix \"{}\" is used twice",
+                    layer.name,
+                    s
+                );
+            }
+            seen.push(s);
         }
     }
     Ok(())
@@ -998,15 +1357,30 @@ fn check_label_point_lists(cfg: &AppConfig) -> anyhow::Result<()> {
 
 /// Within a source, every tile layer name (layers and the layers derived from them) is unique: a tile keeps one set of
 /// features per name, and the Tippecanoe export writes one file per name, so a clash silently drops a layer.
-fn check_unique_layer_names(cfg: &AppConfig) -> anyhow::Result<()> {
-    for source in &cfg.sources {
-        let mut seen = std::collections::HashSet::new();
-        for name in source.all_layer_names() {
-            if !seen.insert(name.clone()) {
+fn check_source_unique_layer_names(source: &SourceConfig) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for name in source.all_layer_names() {
+        if !seen.insert(name.clone()) {
+            anyhow::bail!(
+                "source \"{}\": layer name \"{}\" is used twice (derived layers are named {{layer}}_labels, {{layer}}_boundary or {{layer}}{{suffix}})",
+                source.name,
+                name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `label_point_column` is spliced into SQL as a quoted identifier, so only plain identifiers are allowed.
+fn check_source_label_point_columns(source: &SourceConfig) -> anyhow::Result<()> {
+    for layer in &source.layers {
+        if let Some(col) = &layer.label_point_column {
+            let ok = !col.is_empty() && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ok {
                 anyhow::bail!(
-                    "source \"{}\": layer name \"{}\" is used twice (derived layers are named {{layer}}_labels, {{layer}}_boundary or {{layer}}{{suffix}})",
-                    source.name,
-                    name
+                    "layer \"{}\": label_point_column \"{}\" must be a plain column name (letters, digits, underscore)",
+                    layer.name,
+                    col
                 );
             }
         }
@@ -1014,24 +1388,11 @@ fn check_unique_layer_names(cfg: &AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `label_point_column` is spliced into SQL as a quoted identifier, so only plain identifiers are allowed.
+#[cfg(test)]
 fn check_label_point_columns(cfg: &AppConfig) -> anyhow::Result<()> {
-    for source in &cfg.sources {
-        for layer in &source.layers {
-            if let Some(col) = &layer.label_point_column {
-                let ok =
-                    !col.is_empty() && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if !ok {
-                    anyhow::bail!(
-                        "layer \"{}\": label_point_column \"{}\" must be a plain column name (letters, digits, underscore)",
-                        layer.name,
-                        col
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
+    cfg.sources
+        .iter()
+        .try_for_each(check_source_label_point_columns)
 }
 
 #[cfg(test)]
@@ -1073,6 +1434,9 @@ mod tests {
             watch_files: vec![],
             layers: layer_names.iter().map(|l| sample_layer(l)).collect(),
             tippecanoe: TippecanoeConfig::default(),
+            database: None,
+            channel: None,
+            max_concurrent_renders: None,
         }
     }
 
@@ -1096,6 +1460,8 @@ mod tests {
             serve: ServeConfig::default(),
             webhook: WebhookConfig::default(),
             metrics: MetricsConfig::default(),
+            admin: None,
+            source_pools: SourcePoolsConfig::default(),
         }
     }
 

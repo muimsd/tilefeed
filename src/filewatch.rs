@@ -152,7 +152,7 @@ impl Watch {
 /// watches files.
 pub fn spawn(
     config: Arc<AppConfig>,
-    stores: HashMap<String, Arc<Mutex<MbtilesStore>>>,
+    registry: Arc<crate::registry::Registry>,
     outputs: UpdateOutputs,
     baseline: Baseline,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
@@ -213,15 +213,18 @@ pub fn spawn(
                 if !watch.poll(sig, Instant::now()) {
                     continue;
                 }
-                let Some(store) = stores.get(&source.name) else {
+                let Some(live) = registry.get(&source.name) else {
                     continue;
                 };
+                let store = &live.store;
+                // A source with its own database regenerates through its pool.
+                let reader = live.update_reader().unwrap_or(&reader);
                 info!(
                     "Source '{}': watched files changed, regenerating",
                     source.name
                 );
                 let started = std::time::Instant::now();
-                let result = regenerate(&config, &reader, source, store).await;
+                let result = regenerate(&config, reader, source, store).await;
                 crate::generator::record_generation(&source.name, started, &result);
                 match result {
                     Ok(()) => {

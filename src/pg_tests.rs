@@ -484,7 +484,7 @@ async fn start_watch_on(
     let rx = bus.subscribe();
     let listener = tokio::spawn(start_listener(
         Arc::new(db.config.clone()),
-        stores,
+        crate::registry::tests::registry_for(&db.config, stores),
         UpdateOutputs {
             event_tx: Some(bus),
             ..Default::default()
@@ -1473,12 +1473,18 @@ table = "parks"
         assert_eq!(store.tile_count().unwrap(), 0);
         assert_eq!(store.metadata_bounds().unwrap(), None);
     }
-    let renderer = crate::ondemand::Renderer::new(db.reader().await);
+    let live = crate::registry::tests::registry_for(
+        &db.config,
+        HashMap::from([(source.name.clone(), store.clone())]),
+    )
+    .get(&source.name)
+    .unwrap();
+    let renderer = crate::ondemand::Renderer::new(4);
     let render = |(lon, lat): (f64, f64), z: u8| {
-        let (renderer, store) = (&renderer, &store);
+        let (renderer, live) = (&renderer, &live);
         async move {
             renderer
-                .get_or_render(source, store, tile_at(lon, lat, z))
+                .get_or_render(live, tile_at(lon, lat, z))
                 .await
                 .unwrap()
                 .map(|data| decode(&data))
@@ -1604,9 +1610,10 @@ table = "parks"
     stores.insert("it_watch_files".to_string(), store.clone());
     let bus = create_event_bus();
     let mut rx = bus.subscribe();
+    let registry = crate::registry::tests::registry_for(&config, stores);
     let watcher = crate::filewatch::spawn(
         config,
-        stores,
+        registry,
         UpdateOutputs {
             event_tx: Some(bus),
             ..Default::default()
@@ -1656,4 +1663,314 @@ table = "parks"
     // The scratch file is cleaned up
     assert!(!db.dir.join("out.mbtiles.regen").exists());
     watcher.abort();
+}
+
+/// The admin API and tile server of `serve`, over the test database, with the
+/// production listener following its sources.
+struct Dynamic {
+    h: crate::admin::tests::Harness,
+    rx: EventRx,
+    listener: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Dynamic {
+    fn start(db: &TestDb) -> Self {
+        let h = crate::admin::tests::Harness::new(db.config.clone());
+        let bus = create_event_bus();
+        let rx = bus.subscribe();
+        let listener = tokio::spawn(start_listener(
+            h.config.clone(),
+            h.registry.clone(),
+            UpdateOutputs {
+                event_tx: Some(bus),
+                cache: Some(h.cache.clone()),
+                ..Default::default()
+            },
+        ));
+        Self { h, rx, listener }
+    }
+
+    /// Wait until the listener LISTENs on exactly `channels`.
+    async fn listening(&self, channels: &[&str]) {
+        let want: BTreeSet<String> = channels.iter().map(|c| c.to_string()).collect();
+        for _ in 0..500 {
+            if self.h.registry.listener.channels() == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "listening on {:?}, not {want:?}",
+            self.h.registry.listener.channels()
+        );
+    }
+
+    /// The decoded tile of source `id` at `(lon, lat)`, `None` when empty.
+    async fn tile(
+        &self,
+        id: &str,
+        (lon, lat): (f64, f64),
+        z: u8,
+    ) -> Option<BTreeMap<String, Vec<Props>>> {
+        let t = tile_at(lon, lat, z);
+        let (status, body) = self
+            .h
+            .fetch(&format!("/{id}/{}/{}/{}.pbf", t.z, t.x, t.y))
+            .await;
+        match status {
+            axum::http::StatusCode::OK => Some(decode(&body)),
+            axum::http::StatusCode::NO_CONTENT => None,
+            other => panic!("tile of {id}: {other} {}", String::from_utf8_lossy(&body)),
+        }
+    }
+
+    async fn name_at(&self, id: &str, layer: &str, at: (f64, f64)) -> String {
+        let tile = self.tile(id, at, 12).await.expect("a tile");
+        tile[layer][0]["name"].clone()
+    }
+}
+
+impl Drop for Dynamic {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+fn on_demand_source(
+    schema: &str,
+    layers: &[(&str, &str)],
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut definition = serde_json::json!({
+        "generation_backend": "on_demand",
+        "min_zoom": 10,
+        "max_zoom": 12,
+        "layers": layers
+            .iter()
+            .map(|(name, table)| serde_json::json!({ "name": name, "schema": schema, "table": table }))
+            .collect::<Vec<_>>(),
+    });
+    if let serde_json::Value::Object(extra) = extra {
+        definition.as_object_mut().unwrap().extend(extra);
+    }
+    definition
+}
+
+/// A source added at runtime serves tiles; replaced with another layer, it
+/// serves that layer too (nothing cached from before); updated rows reach it
+/// through the listener; a bad PUT leaves it serving; removed, it is a 404
+/// and its render cache is gone.
+#[tokio::test]
+async fn admin_sources_are_added_replaced_updated_and_removed() {
+    let Some(db) = TestDb::new(
+        "it_dyn",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_dyn_parks', '', 'it_dyn');
+             CREATE TABLE lakes (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO lakes VALUES (1, 'Grand Bassin', {lake});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+            lake = square(PARIS.0, PARIS.1, 0.001),
+        ),
+        "",
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::start(&db);
+    let parks = [("it_dyn_parks", "parks")];
+    let both = [("it_dyn_parks", "parks"), ("it_dyn_lakes", "lakes")];
+    let channel = serde_json::json!({ "channel": "it_dyn" });
+
+    let (status, body) =
+        d.h.put(
+            "it-dyn",
+            on_demand_source("it_dyn", &parks, channel.clone()),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    assert_eq!(
+        d.name_at("it-dyn", "it_dyn_parks", PARIS).await,
+        "Luxembourg"
+    );
+    assert_eq!(d.tile("it-dyn", TOKYO, 12).await, None, "outside the data");
+    let first_file =
+        std::path::PathBuf::from(&d.h.registry.get("it-dyn").unwrap().config.mbtiles_path);
+    assert!(first_file.starts_with(d.h.dir.join("on_demand")));
+
+    // Replaced with a second layer: the tile cached and stored above is not served again
+    let (status, body) =
+        d.h.put("it-dyn", on_demand_source("it_dyn", &both, channel.clone()))
+            .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["cache_cleared"], true);
+    let tile = d.tile("it-dyn", PARIS, 12).await.unwrap();
+    assert_eq!(tile["it_dyn_lakes"][0]["name"], "Grand Bassin");
+    assert_eq!(tile["it_dyn_parks"][0]["name"], "Luxembourg");
+    assert!(!first_file.exists(), "the old render cache is removed");
+
+    // The listener heard about the source and routes its channel to it
+    d.listening(&["it_dyn"]).await;
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "it-dyn").await;
+    assert_eq!(d.name_at("it-dyn", "it_dyn_parks", PARIS).await, "Jardin");
+
+    // A definition the database rejects changes nothing
+    let missing = on_demand_source(
+        "it_dyn",
+        &[("it_dyn_parks", "no_such_table")],
+        channel.clone(),
+    );
+    let (status, body) = d.h.put("it-dyn", missing).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        "{body}"
+    );
+    assert_eq!(body["error"]["code"], "database_error");
+    let tile = d.tile("it-dyn", PARIS, 12).await.unwrap();
+    assert!(
+        tile.contains_key("it_dyn_lakes"),
+        "still the replaced source"
+    );
+
+    let file = std::path::PathBuf::from(&d.h.registry.get("it-dyn").unwrap().config.mbtiles_path);
+    assert!(file.exists());
+    assert_eq!(
+        d.h.delete("it-dyn").await,
+        axum::http::StatusCode::NO_CONTENT
+    );
+    let t = tile_at(PARIS.0, PARIS.1, 12);
+    let uri = format!("/it-dyn/{}/{}/{}.pbf", t.z, t.x, t.y);
+    assert_eq!(d.h.fetch(&uri).await.0, axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        d.h.fetch("/it-dyn.json").await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert!(!file.exists(), "the render cache goes with the source");
+    // And nobody listens on its channel any more
+    d.listening(&[]).await;
+}
+
+/// Two tenants, each on a database role of its own that can read only its
+/// table, and each announcing changes on a channel of its own with the same
+/// layer name: each source reads through its own pool and hears only its own
+/// channel.
+#[tokio::test]
+async fn admin_sources_on_their_own_roles_and_channels() {
+    let roles = "DROP ROLE IF EXISTS it_dyn_role_a; DROP ROLE IF EXISTS it_dyn_role_b;";
+    let Some(db) = TestDb::new(
+        "it_dyn2",
+        &format!(
+            "{roles}
+             CREATE ROLE it_dyn_role_a LOGIN PASSWORD 'tenant-a-pw';
+             CREATE ROLE it_dyn_role_b LOGIN PASSWORD 'tenant-b-pw';
+             GRANT USAGE ON SCHEMA it_dyn2 TO it_dyn_role_a, it_dyn_role_b;
+             CREATE TABLE a_parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO a_parks VALUES (1, 'A park', {sq});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON a_parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_dyn_a');
+             CREATE TABLE b_parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO b_parks VALUES (1, 'B park', {sq});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON b_parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_dyn_b');
+             GRANT SELECT ON a_parks TO it_dyn_role_a;
+             GRANT SELECT ON b_parks TO it_dyn_role_b;",
+            sq = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        "",
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::start(&db);
+    let tenant = |role: &str, table: &str, channel: &str| {
+        on_demand_source(
+            "it_dyn2",
+            &[("parks", table)],
+            serde_json::json!({
+                "channel": channel,
+                "database": { "user": role, "password": format!("{role}-pw") },
+            }),
+        )
+    };
+    for (id, role, table, channel) in [
+        ("tenant-a", "it_dyn_role_a", "a_parks", "it_dyn_a"),
+        ("tenant-b", "it_dyn_role_b", "b_parks", "it_dyn_b"),
+    ] {
+        let (status, body) = d.h.put(id, tenant(role, table, channel)).await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{id}: {body}");
+    }
+    // A role can't read another tenant's table
+    let (status, body) =
+        d.h.put("tenant-x", tenant("it_dyn_role_a", "b_parks", "it_dyn_a"))
+            .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        "{body}"
+    );
+    assert_eq!(body["error"]["code"], "database_error");
+    assert!(d.h.registry.get("tenant-x").is_none());
+
+    assert_eq!(d.name_at("tenant-a", "parks", PARIS).await, "A park");
+    assert_eq!(d.name_at("tenant-b", "parks", PARIS).await, "B park");
+    let (_, health) = d.h.get("/admin/health").await;
+    let mut pools: Vec<String> = health["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            p["database"]
+                .as_str()
+                .unwrap()
+                .split('@')
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    pools.sort();
+    // tenant-x's pool went with the refused PUT
+    assert_eq!(pools, ["it_dyn_role_a", "it_dyn_role_b"]);
+
+    d.listening(&["it_dyn_a", "it_dyn_b"]).await;
+    db.exec("UPDATE a_parks SET name = 'A park, renamed' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "tenant-a").await;
+    assert_eq!(
+        d.name_at("tenant-a", "parks", PARIS).await,
+        "A park, renamed"
+    );
+    assert_eq!(d.name_at("tenant-b", "parks", PARIS).await, "B park");
+    // tenant-b heard nothing
+    let heard = tokio::time::timeout(
+        Duration::from_millis(1500),
+        next_update(&mut d.rx, "tenant-b"),
+    )
+    .await;
+    assert!(heard.is_err(), "tenant-b updated by tenant-a's channel");
+
+    db.exec("UPDATE b_parks SET name = 'B park, renamed' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "tenant-b").await;
+    assert_eq!(
+        d.name_at("tenant-b", "parks", PARIS).await,
+        "B park, renamed"
+    );
+
+    assert_eq!(
+        d.h.delete("tenant-b").await,
+        axum::http::StatusCode::NO_CONTENT
+    );
+    d.listening(&["it_dyn_a"]).await;
+
+    drop(d);
+    db.exec(&format!("DROP SCHEMA it_dyn2 CASCADE; {roles}"))
+        .await;
 }

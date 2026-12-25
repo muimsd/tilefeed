@@ -73,6 +73,8 @@ flag rather than changing its command.
 | `GET /health` | Health check (returns `ok`) |
 | `GET /metrics` | [Prometheus metrics](metrics.md) (enabled by default, unless `[metrics] port` moves them to their own listener) |
 
+Sources added through the [admin API](admin-api.md) are served on the same routes, resolved per request: a source added is served by the next request, one removed is a 404. The preview at `/` lists only the config file's sources.
+
 ### Features
 
 - **ETags** — SHA-256 based content hashing with `If-None-Match` / 304 Not Modified support
