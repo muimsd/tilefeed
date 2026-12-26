@@ -7125,7 +7125,8 @@ properties = [\"name\"]
 
 /// Lookups of ids an update can't find as they are: a type without `=`
 /// compares text, ids the column's type rejects are left out (alone or
-/// beside valid ones), and an integer column takes only integers.
+/// beside valid ones, by its input or a domain's CHECK), a typmod is kept
+/// (`char(8)`), and an integer column takes only integers.
 #[tokio::test]
 async fn feature_bounds_of_odd_ids() {
     let Some(db) = TestDb::new(
@@ -7136,7 +7137,12 @@ async fn feature_bounds_of_odd_ids() {
              CREATE TABLE uuids (id uuid PRIMARY KEY, geom geometry(Point, 4326));
              INSERT INTO uuids VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', ST_Point({p}, 4326));
              CREATE TABLE ints (id int PRIMARY KEY, geom geometry(Point, 4326));
-             INSERT INTO ints VALUES (3, ST_Point({p}, 4326));",
+             INSERT INTO ints VALUES (3, ST_Point({p}, 4326));
+             CREATE TABLE chars (id char(8) PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO chars VALUES ('abc', ST_Point({p}, 4326));
+             CREATE DOMAIN code AS text CHECK (VALUE ~ '^[a-z]+$');
+             CREATE TABLE codes (id code PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO codes VALUES ('ok', ST_Point({p}, 4326));",
             p = format_args!("{}, {}", PARIS.0, PARIS.1)
         ),
         r#"
@@ -7160,6 +7166,16 @@ table = "uuids"
 name = "it_odd_ints"
 schema = "it_odd_ids"
 table = "ints"
+
+[[sources.layers]]
+name = "it_odd_chars"
+schema = "it_odd_ids"
+table = "chars"
+
+[[sources.layers]]
+name = "it_odd_codes"
+schema = "it_odd_ids"
+table = "codes"
 "#,
     )
     .await
@@ -7194,6 +7210,16 @@ table = "ints"
     assert_eq!(
         found(2, &["3", "03", "x", "3.0", "4"]).await,
         BTreeSet::from(["3".to_string(), "03".to_string()])
+    );
+    // Cast to character(8), not character(1), which would make it 'a'.
+    assert_eq!(
+        found(3, &["abc", "abc  "]).await,
+        BTreeSet::from(["abc".to_string(), "abc  ".to_string()])
+    );
+    // A domain's CHECK rejects an id as its type's input would.
+    assert_eq!(
+        found(4, &["ok", "NOT OK"]).await,
+        BTreeSet::from(["ok".to_string()])
     );
 }
 

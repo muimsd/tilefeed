@@ -99,7 +99,9 @@ pub(crate) enum IdKind {
     IntegerDomain,
     /// Any other type (uuid, text, numeric, …): the MVT id is
     /// [`hashed_id_sql`] of the id's text, and updates compare in the
-    /// column's own type, `type_name` (`format_type`), so its index is used.
+    /// column's own type, `type_name` (`format_type` with the column's
+    /// modifier: `character` alone is `character(1)`, and a cast to it would
+    /// cut ids to one letter), so its index is used.
     Hashed { type_name: String },
 }
 
@@ -142,7 +144,7 @@ pub(crate) fn hashed_id_sql(id_expr: &str) -> String {
 /// another SRID (`ALTER … TYPE geometry(…, 3857) USING ST_Transform(…)`)
 /// would get a prefilter in the wrong units and lose rows; this bounds that
 /// to a minute. A full generation also clears the cache
-/// ([`PostgisReader::forget_srids`]).
+/// ([`PostgisReader::forget_columns`]).
 const SRID_TTL: Duration = Duration::from_secs(60);
 
 /// Web Mercator's x at ±180°. 3857 geometries beyond it come back from
@@ -357,10 +359,11 @@ fn bounds_of(row: &Row) -> Bounds {
     }
 }
 
-/// A value the statement couldn't take (SQLSTATE class 22): an id that
-/// isn't valid for the column's type.
+/// A value the statement couldn't take: an id that isn't valid for the
+/// column's type (SQLSTATE class 22), or fails its domain's `CHECK` (23514).
 fn is_data_exception(e: &tokio_postgres::Error) -> bool {
-    e.code().is_some_and(|c| c.code().starts_with("22"))
+    e.code()
+        .is_some_and(|c| c.code().starts_with("22") || *c == SqlState::CHECK_VIOLATION)
 }
 
 impl PostgisReader {
@@ -488,7 +491,7 @@ impl PostgisReader {
             .query_opt(
                 "SELECT a.atttypid::oid IN (20, 21, 23),
                         t.typtype = 'd' AND t.typbasetype IN (20, 21, 23),
-                        format_type(a.atttypid, NULL)
+                        format_type(a.atttypid, a.atttypmod)
                  FROM pg_attribute a
                  JOIN pg_class c ON c.oid = a.attrelid
                  JOIN pg_namespace n ON n.oid = c.relnamespace
