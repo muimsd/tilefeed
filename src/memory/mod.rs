@@ -34,5 +34,5 @@ pub(crate) mod work;
 pub(crate) use build::{
     discard_work, generate, generate_auto, is_panicked, prebuild, prebuild_work, remove_build_work,
     remove_build_work_file, remove_stale_work, render_tile, reset_prebuild, spawn_prebuild,
-    start_prebuilds, Start,
+    spawn_prebuild_with, start_prebuilds, Start,
 };

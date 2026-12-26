@@ -167,6 +167,9 @@ pub struct BuildStatus {
     /// older, so it doesn't write tiles there (the updater has dropped or
     /// will re-render them). `None` once the build has finished.
     dirty: Mutex<Option<Vec<Bounds>>>,
+    /// Started by an admin reset ([`crate::memory::Start::reset`]): one
+    /// stopped before it ends starts again with it.
+    reset: AtomicBool,
 }
 
 /// The build was cancelled.
@@ -220,7 +223,17 @@ impl BuildStatus {
             cancelled: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             dirty: Mutex::new(Some(Vec::new())),
+            reset: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn note_reset(&self) {
+        self.reset.store(true, Ordering::Release);
+    }
+
+    /// Whether an admin reset started it ([`Self::note_reset`]).
+    pub(crate) fn is_reset(&self) -> bool {
+        self.reset.load(Ordering::Acquire)
     }
 
     pub fn view(&self) -> BuildView {

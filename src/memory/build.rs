@@ -1896,6 +1896,9 @@ pub(crate) fn spawn_prebuild_with(
 ) -> Option<Arc<BuildStatus>> {
     let max = live.config.prebuild_max_zoom()?;
     let status = Arc::new(BuildStatus::new(live.config.min_zoom, max));
+    if start.reset {
+        status.note_reset();
+    }
     live.set_build(status.clone());
     if live.is_retired() {
         status.cancel();

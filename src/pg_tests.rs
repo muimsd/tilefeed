@@ -6177,6 +6177,138 @@ table = "parks"
     db.exec("DROP SCHEMA it_pbc CASCADE").await;
 }
 
+/// A definition moved to another channel keeps nothing it rendered before
+/// the listener LISTENs there: a write announced on it meanwhile reached
+/// nobody. Its store isn't reused, so each of its renders is listed again.
+#[tokio::test]
+async fn a_definition_moved_to_another_channel_drops_what_it_rendered_before() {
+    let Some(db) = TestDb::new(
+        "it_chg",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::start(&db);
+    let parks = [("it_chg_parks", "parks")];
+    let on = |channel: &str| {
+        on_demand_source("it_chg", &parks, serde_json::json!({ "channel": channel }))
+    };
+    let (status, body) = d.h.put("it-chg", on("it_chg_a")).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    d.listening(&["it_chg_a"]).await;
+
+    // Nothing listens while it moves and renders
+    d.listener.abort();
+    let (status, body) = d.h.put("it-chg", on("it_chg_b")).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(
+        d.name_at("it-chg", "it_chg_parks", PARIS).await,
+        "Luxembourg"
+    );
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+
+    d.listen();
+    d.listening(&["it_chg_b"]).await;
+    let mut name = String::new();
+    for _ in 0..100 {
+        name = d.name_at("it-chg", "it_chg_parks", PARIS).await;
+        if name == "Jardin" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        name, "Jardin",
+        "a tile rendered before LISTEN on its new channel stayed"
+    );
+
+    drop(d);
+    db.exec("DROP SCHEMA it_chg CASCADE").await;
+}
+
+/// An admin reset's pre-build stopped at the first LISTEN before its reset
+/// took effect (waiting for the work file an earlier build holds) starts
+/// again as a reset: after five crashes, a full build, not none.
+#[tokio::test]
+async fn a_reset_prebuild_stopped_at_the_first_listen_starts_again_as_one() {
+    use crate::memory::crash::{fingerprint, work_lock, Journal, Step};
+    use crate::memory::status::{BuildStatus, Phase};
+    let Some(db) = TestDb::new_with_updates(
+        "it_pbr",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        r#"
+[[sources]]
+name = "it_pbr"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_pbr_parks"
+schema = "it_pbr"
+table = "parks"
+"#,
+        "channel = \"it_pbr_a\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let live = d.h.registry.get("it_pbr").unwrap();
+    let work = crate::memory::prebuild_work(&live.config).unwrap();
+    let fp = fingerprint(&live.config, "prebuild", (10, 11));
+    // Five crashes: a pre-build without a reset doesn't start
+    for _ in 0..5 {
+        let mut j = Journal::open("it_pbr", &fp, &work, true);
+        j.begin(1, 0, &BuildStatus::new(10, 11));
+        std::mem::forget(j);
+    }
+    // An earlier build still holds the work file
+    let held = work_lock(&work).lock_owned().await;
+    let early = crate::memory::reset_prebuild(&live).expect("a pre-build");
+
+    d.listen();
+    d.listening(&["it_pbr_a"]).await;
+    let mut later = None;
+    for _ in 0..200 {
+        later = live.build_status().filter(|b| !Arc::ptr_eq(b, &early));
+        if later.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let later = later.expect("no pre-build started once it listened");
+    drop(held);
+    assert_eq!(finished(&early).await.state, Phase::Cancelled);
+    let view = finished(&later).await;
+    assert_eq!(
+        view.state,
+        Phase::Done,
+        "started again without its reset: {view:?}"
+    );
+    assert_eq!(view.recovery.step, Step::Full);
+
+    drop(d);
+    db.exec("DROP SCHEMA it_pbr CASCADE").await;
+}
+
 /// A definition added on a channel the listener already LISTENs on reads
 /// nothing from before: its pre-build carries on, not started again.
 #[tokio::test]

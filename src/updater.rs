@@ -447,7 +447,7 @@ enum Job {
     CatchUp,
     /// The listener LISTENs on the on-demand source's channel now, and
     /// dropped the tiles rendered before ([`drop_unheard`], [`hear`]).
-    Heard(Heard),
+    Heard(Told),
 }
 
 impl Workers {
@@ -609,7 +609,12 @@ impl Workers {
                 source.store.lock().await.heard();
             } else if new {
                 let heard = drop_unheard(&self.shared, &source).await;
-                self.send(registry, source.name(), Job::Heard(heard));
+                let told = Told {
+                    version: source.version,
+                    store: source.store.clone(),
+                    heard,
+                };
+                self.send(registry, source.name(), Job::Heard(told));
             }
         }
     }
@@ -948,12 +953,7 @@ async fn source_worker_with(
                 Job::CatchUp => catch_up = true,
                 // Two in one batch (a definition replaced in between):
                 // neither's catch-up or event may be lost.
-                Job::Heard(told) => {
-                    heard = Some(match heard {
-                        Some(earlier) => Heard::merge(earlier, told),
-                        None => told,
-                    })
-                }
+                Job::Heard(told) => heard = Some(Told::then(heard, told)),
             }
         }
         if let Some(told) = heard {
@@ -1553,8 +1553,7 @@ async fn drop_unheard(shared: &WorkerShared, source: &LiveSource) -> Heard {
         use crate::memory::status::Phase;
         match build.phase() {
             Phase::Queued | Phase::Loading | Phase::Cutting => {
-                stop_build(source);
-                source.prebuild_when_heard();
+                source.prebuild_when_heard_with(stop_build(source));
             }
             Phase::Done => source.prebuild_when_heard(),
             Phase::Failed | Phase::Cancelled | Phase::Disabled => {}
@@ -1597,6 +1596,40 @@ async fn drop_unheard(shared: &WorkerShared, source: &LiveSource) -> Heard {
     }
 }
 
+/// A [`Heard`] for definition `version` of a source, whose tiles are in
+/// `store`.
+struct Told {
+    version: u64,
+    store: Arc<Mutex<MbtilesStore>>,
+    heard: Heard,
+}
+
+impl Told {
+    /// `later` after `earlier`, in one batch: merged when they are about one
+    /// store (a definition replaced, its store kept), else the newer
+    /// definition's (the older one is gone, and its tiles with it).
+    fn then(earlier: Option<Told>, later: Told) -> Told {
+        match earlier {
+            Some(earlier) if Arc::ptr_eq(&earlier.store, &later.store) => Told {
+                version: earlier.version.max(later.version),
+                heard: Heard::merge(earlier.heard, later.heard),
+                store: later.store,
+            },
+            Some(earlier) if earlier.version > later.version => earlier,
+            _ => later,
+        }
+    }
+
+    /// Whether it is about `source`: that on-demand definition, or one that
+    /// replaced it and serves the same store. Not one after it on another
+    /// store (its own first LISTEN tells it), nor a source that doesn't
+    /// render on demand.
+    fn is_for(&self, source: &LiveSource) -> bool {
+        source.config.renders_on_demand()
+            && (source.version == self.version || Arc::ptr_eq(&source.store, &self.store))
+    }
+}
+
 /// After [`drop_unheard`], in source `name`'s worker: tell the clients when
 /// it served tiles read before, and start `serve`'s startup pre-build
 /// ([`LiveSource::prebuild_when_heard`]). When the tiles couldn't be dropped
@@ -1606,12 +1639,18 @@ async fn hear(
     shared: &Arc<WorkerShared>,
     registry: &Registry,
     name: &str,
-    heard: Heard,
+    told: Told,
     catchup: &mut Catchup,
 ) {
-    let Some(source) = registry.get(name) else {
+    let Some(source) = registry.get(name).filter(|s| told.is_for(s)) else {
+        tracing::debug!(
+            "Source '{}': definition {} was heard, but is no longer served",
+            name,
+            told.version
+        );
         return;
     };
+    let heard = told.heard;
     let prebuild = source.take_prebuild_when_heard();
     match heard {
         Heard::Before => {}
@@ -1639,8 +1678,8 @@ async fn hear(
             return;
         }
     }
-    if prebuild {
-        crate::memory::spawn_prebuild(&source);
+    if let Some(start) = prebuild {
+        crate::memory::spawn_prebuild_with(&source, start);
     }
 }
 
@@ -1780,7 +1819,7 @@ async fn regenerate(
     let mut open = true;
     // First-LISTEN results for an on-demand successor, merged as the
     // worker merges a batch's: handled once the regeneration ends.
-    let mut heard: Option<Heard> = None;
+    let mut heard: Option<Told> = None;
     let ended = {
         let generation = generate_scratch(shared, &source.config, &scratch, &lock);
         tokio::pin!(generation);
@@ -1801,12 +1840,7 @@ async fn regenerate(
                     }
                     // For an on-demand definition that replaced this one:
                     // kept for it (its catch-up or event must not be lost).
-                    Some(Job::Heard(told)) => {
-                        heard = Some(match heard.take() {
-                            Some(earlier) => Heard::merge(earlier, told),
-                            None => told,
-                        });
-                    }
+                    Some(Job::Heard(told)) => heard = Some(Told::then(heard.take(), told)),
                     // Removed: finish, and swap nothing in.
                     None => open = false,
                 },
@@ -2033,16 +2067,24 @@ async fn catch_up_step(
 }
 
 /// Stop `source`'s pre-build, if any, so it writes nothing more: copies into
-/// the store skip dirty tiles, checked under its lock.
-fn stop_build(source: &LiveSource) {
-    if let Some(build) = source.build_status() {
-        build.mark_dirty(&[Bounds {
-            min_lon: -180.0,
-            min_lat: -90.0,
-            max_lon: 180.0,
-            max_lat: 90.0,
-        }]);
-        build.cancel();
+/// the store skip dirty tiles, checked under its lock. Returns how the one
+/// replacing it starts: as an admin reset if it was one that hadn't ended
+/// (the crash count may not have started over yet).
+fn stop_build(source: &LiveSource) -> crate::memory::Start {
+    let Some(build) = source.build_status() else {
+        return crate::memory::Start::default();
+    };
+    let reset = build.is_reset() && build.phase() != crate::memory::status::Phase::Done;
+    build.mark_dirty(&[Bounds {
+        min_lon: -180.0,
+        min_lat: -90.0,
+        max_lon: 180.0,
+        max_lat: 90.0,
+    }]);
+    build.cancel();
+    crate::memory::Start {
+        reset,
+        ..Default::default()
     }
 }
 
@@ -2059,7 +2101,7 @@ async fn drop_rendered(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let name = source.name();
-    stop_build(source);
+    let start = stop_build(source);
     let deleted = {
         let store = source.store.lock().await;
         store.note_catch_up_write();
@@ -2080,7 +2122,7 @@ async fn drop_rendered(
     // Its rendered tiles were dropped: an on-demand source's update.
     source.status.updated(deleted);
     if source.config.prebuild_max_zoom().is_some() {
-        crate::memory::spawn_prebuild(source);
+        crate::memory::spawn_prebuild_with(source, start);
     }
     // One per source: a widening still running from an earlier reconnect
     // may have read the extent before this outage's rows.
@@ -3163,6 +3205,80 @@ mod tests {
         source.retire();
     }
 
+    /// A first-LISTEN result reaches the definition it was for, or one that
+    /// replaced it on the same store; not one on another store (told at its
+    /// own first LISTEN).
+    #[tokio::test]
+    async fn a_heard_reaches_only_its_definition_or_its_store() {
+        let failed = || Heard::Failed(anyhow::anyhow!("more than 10000 tiles were rendered"));
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let workers = Workers::new(config, reader, UpdateOutputs::default(), None);
+        let gone = |source: Arc<LiveSource>| async move {
+            for _ in 0..40 {
+                if tile(&source).await.is_none() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        };
+        let on_demand = |name: &str| {
+            Arc::new(crate::registry::tests::on_demand_test_source(
+                name,
+                "c",
+                &["parks"],
+            ))
+        };
+
+        // Replaced on another store: its catch-up isn't the new one's
+        let registry = Arc::new(Registry::new());
+        let old = on_demand("od_heard_other");
+        let new = on_demand("od_heard_other");
+        new.store.lock().await.put_tile(5, 1, 1, b"new").unwrap();
+        registry.insert(new.clone());
+        workers.send(
+            &registry,
+            "od_heard_other",
+            Job::Heard(told(&old, failed())),
+        );
+        assert!(
+            !gone(new.clone()).await,
+            "a catch-up for the definition before reached the new one"
+        );
+
+        // Replaced on the same store: its tiles are the new one's
+        let same = Arc::new(LiveSource::new(crate::registry::SourceParts {
+            config: new.config.clone(),
+            store: new.store.clone(),
+            reader: new.reader.clone(),
+            pool: None,
+            origin: new.origin,
+            channel: "c".to_string(),
+            render_timeout: None,
+        }));
+        registry.insert(same.clone());
+        workers.send(
+            &registry,
+            "od_heard_other",
+            Job::Heard(told(&new, failed())),
+        );
+        assert!(gone(same.clone()).await, "the store wasn't caught up");
+
+        old.retire();
+        new.retire();
+        same.retire();
+    }
+
+    /// What the listener sends `source`'s worker at its first LISTEN.
+    fn told(source: &LiveSource, heard: Heard) -> Told {
+        Told {
+            version: source.version,
+            store: source.store.clone(),
+            heard,
+        }
+    }
+
     /// Two first-LISTEN results in one batch (a definition replaced right
     /// after, on the same store, whose own finds it taken): the earlier
     /// one's catch-up still runs.
@@ -3181,8 +3297,16 @@ mod tests {
         let workers = Workers::new(config, reader, UpdateOutputs::default(), None);
         // Queued before the worker runs: one batch
         let failed = Heard::Failed(anyhow::anyhow!("more than 10000 tiles were rendered"));
-        workers.send(&registry, "od_heard_twice", Job::Heard(failed));
-        workers.send(&registry, "od_heard_twice", Job::Heard(Heard::Before));
+        workers.send(
+            &registry,
+            "od_heard_twice",
+            Job::Heard(told(&source, failed)),
+        );
+        workers.send(
+            &registry,
+            "od_heard_twice",
+            Job::Heard(told(&source, Heard::Before)),
+        );
         let mut gone = false;
         for _ in 0..100 {
             if tile(&source).await.is_none() {
@@ -3879,7 +4003,7 @@ mod tests {
             gate.started.notified().await;
             registry.insert(successor.clone());
             let failed = Heard::Failed(anyhow::anyhow!("more than 10000 tiles were rendered"));
-            tx.send(Job::Heard(failed)).unwrap();
+            tx.send(Job::Heard(told(&successor, failed))).unwrap();
             // Taken in by the regeneration before it goes on
             tokio::time::sleep(Duration::from_millis(100)).await;
             gate.go.notify_one();

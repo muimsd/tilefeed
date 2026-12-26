@@ -76,6 +76,8 @@ pub struct LiveSource {
     /// Its startup pre-build waits for the listener to LISTEN on its
     /// channel ([`Self::prebuild_when_heard`]).
     prebuild_when_heard: AtomicBool,
+    /// And starts as an admin reset ([`Self::prebuild_when_heard_with`]).
+    prebuild_reset_when_heard: AtomicBool,
     /// Declared last: fields drop in order, so the store's connection is
     /// closed before its files are removed.
     cleanup: FileCleanup,
@@ -169,6 +171,7 @@ impl LiveSource {
             build: StdMutex::new(None),
             retired: AtomicBool::new(false),
             prebuild_when_heard: AtomicBool::new(false),
+            prebuild_reset_when_heard: AtomicBool::new(false),
             cleanup: FileCleanup::default(),
         }
     }
@@ -225,13 +228,29 @@ impl LiveSource {
     /// until then, which nobody announces. Set too when one ran before
     /// (`updater::drop_unheard`).
     pub fn prebuild_when_heard(&self) {
+        self.prebuild_when_heard_with(crate::memory::Start::default());
+    }
+
+    /// [`Self::prebuild_when_heard`], started as `start` says: an admin
+    /// reset's stopped, it starts again as one.
+    pub fn prebuild_when_heard_with(&self, start: crate::memory::Start) {
+        if start.reset {
+            self.prebuild_reset_when_heard
+                .store(true, Ordering::Release);
+        }
         self.prebuild_when_heard.store(true, Ordering::Release);
     }
 
-    /// Whether its pre-build waited for the listener
-    /// ([`Self::prebuild_when_heard`]); only once.
-    pub fn take_prebuild_when_heard(&self) -> bool {
-        self.prebuild_when_heard.swap(false, Ordering::AcqRel)
+    /// How its pre-build that waited for the listener starts
+    /// ([`Self::prebuild_when_heard`]), if one did; only once.
+    pub fn take_prebuild_when_heard(&self) -> Option<crate::memory::Start> {
+        if !self.prebuild_when_heard.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(crate::memory::Start {
+            reset: self.prebuild_reset_when_heard.swap(false, Ordering::AcqRel),
+            ..Default::default()
+        })
     }
 
     /// Delete the source's MBTiles files once the last user of this

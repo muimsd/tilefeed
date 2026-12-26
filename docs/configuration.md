@@ -337,7 +337,11 @@ read the tables then too: the tiles it copied are dropped the same way, one
 still running writes nothing more, and either starts over. Only those: tiles
 it didn't draw (an earlier run's, under `serve --skip-generate`) stay, and
 nothing else catches up. A source added on a channel already LISTENed on
-read nothing before it, so nothing of it is dropped. Past 10,000 such tiles, the source catches up
+read nothing before it, so nothing of it is dropped. An admin on-demand
+source moved to another channel starts on a fresh render cache, so the same
+holds there for what it renders until the listener LISTENs on the new
+channel. A stopped pre-build that an admin reset started starts again as a
+reset. Past 10,000 such tiles, the source catches up
 as after a reconnect instead. When a source is done, `tilefeed_reconnect_refreshes_total` counts it and
 SSE clients and webhooks get an `update_complete` without `areas` (every
 viewport receives it), or a `generate_complete` for a regeneration.
