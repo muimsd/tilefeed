@@ -105,7 +105,7 @@ The config defines `[[sources]]`, each producing an independent MBTiles file wit
 - **`metrics.rs`** — Prometheus registry (counters, gauges, histograms) and text exposition format, plus a dedicated listener for commands with no tile server. Process-wide singleton via `metrics()`. Labels must stay low-cardinality and must never carry request-supplied values.
 - **`storage.rs`** — Publishing abstraction for MBTiles artifact sync to local filesystem, S3 (`aws s3 cp`), Mapbox Studio, or custom shell command.
 - **`tiles.rs`** — Tile math: XYZ coordinate ↔ lon/lat bounds conversion, tiles-for-bounds enumeration, quadtree child expansion (`children_within`).
-- **`config.rs`** — Config deserialization from TOML + env vars (prefix `TILES_`, `__` between nested keys: `TILES_DATABASE__PASSWORD`).
+- **`config.rs`** — Config deserialization from TOML + env vars (prefix `TILES_`, `__` between nested keys: `TILES_DATABASE__PASSWORD`)). Env values stay strings (no `try_parsing`, which would mangle passwords like `0123`); a new list-typed key outside `[[sources]]` must be added to `ENV_LIST_KEYS` (comma-split), or setting it from the environment fails to load.
 - **`pmtiles.rs`** — PMTiles v3 writer: Hilbert tile IDs, varint directories with leaf fallback, content dedup and run collapsing. Archives are verified by re-reading before `export` reports success.
 - **`inspect.rs`** — MBTiles inspection (metadata, tile counts per zoom, sizes).
 - **`validate.rs`** — Config validation against database (tables, columns, triggers).
