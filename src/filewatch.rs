@@ -530,7 +530,7 @@ mod tests {
                 &format!(
                     r#"
 name = "fw_scratch"
-mbtiles_path = "{}/out.mbtiles"
+mbtiles_path = '{}/out.mbtiles'
 min_zoom = 0
 max_zoom = 4
 generation_backend = "memory"

@@ -491,7 +491,15 @@ mod tests {
             // A batch not committed when the process dies is not finished.
             store.begin_transaction().unwrap();
             record_units(&store, &[Unit::Zoom(3)]).unwrap();
-            std::mem::forget(store);
+            // A process that dies lets go of the file. Windows can't remove
+            // or replace one a forgotten connection still has open, as the
+            // other definition below does: closing it rolls the batch back,
+            // as dying would.
+            if cfg!(windows) {
+                drop(store);
+            } else {
+                std::mem::forget(store);
+            }
         }
         let (store, progress) = open(&path, "fp1", "s", "d", false).unwrap();
         assert_eq!(progress.zooms, HashSet::from([2]));

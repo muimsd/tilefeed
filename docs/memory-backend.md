@@ -370,13 +370,14 @@ isn't replaced: then the generation fails rather than replace a file that
 is in use, and its work file stays as it is, so `generate --resume` puts
 its tiles in place without cutting them again.
 
-**Another process.** A build holds an advisory lock (`flock`, on
-`<work file>.lock`, removed with the lock) for as long as it runs. Another
+**Another process.** A build holds a lock on `<work file>.lock` (an
+advisory `flock` on Unix; on Windows the file opened with no sharing),
+removed with the lock, for as long as it runs. Another
 tilefeed process neither deletes that work file (at startup, or cleaning
 up) nor builds into it: a second build into the same work file (the same
 config file source, or admin source and definition) fails with `another tilefeed process is building '…' into …`, and its
-running attempt is not taken for a crash. Unix only; elsewhere, don't run
-two builds of one source at once. A pre-build writes `<mbtiles_path>.prebuild`
+running attempt is not taken for a crash. On other platforms there is no
+lock: don't run two builds of one source at once there. A pre-build writes `<mbtiles_path>.prebuild`
 (a config file source) or `<cache_dir>/builds/<id>-<fingerprint>.prebuild`
 (an [admin](admin-api.md) source) and is copied into the render cache once
 complete (see [Pre-building](#pre-building-an-on-demand-source)). With the

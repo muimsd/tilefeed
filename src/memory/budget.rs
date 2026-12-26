@@ -72,11 +72,23 @@ impl Scheduler {
 
     /// Take `bytes` more of the shared limit, if it has them.
     fn try_reserve(&self, bytes: u64) -> bool {
-        self.reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| {
-                r.checked_add(bytes).filter(|n| *n <= self.limit)
-            })
-            .is_ok()
+        // A compare-exchange loop rather than `fetch_update`, which newer Rust
+        // deprecates for `try_update` (too new for the minimum toolchain)
+        let mut current = self.reserved.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes).filter(|n| *n <= self.limit) else {
+                return false;
+            };
+            match self.reserved.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn release(&self, bytes: u64) {
