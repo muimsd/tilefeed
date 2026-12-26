@@ -1237,8 +1237,19 @@ mod tests {
         // Still kept when a tile is over its limits and reduced.
         let tight = source("[memory]\nmax_tile_features = 0\n");
         let plan = ZoomPlan::new(&tight, &store, 0);
-        let cut = cut(&store, &plan, tile_at(0.0, 0.0, 0), Select::Index).unwrap();
-        assert_eq!(decode(&cut.data.unwrap()).layers[0].features.len(), 1);
+        let reduced = cut(&store, &plan, tile_at(0.0, 0.0, 0), Select::Index).unwrap();
+        assert_eq!(decode(&reduced.data.unwrap()).layers[0].features.len(), 1);
+        // Points at one spot: the first by position (f1 at 1/4, not f2).
+        let store = store_of(&[w::point(5.0, 5.0), w::point(5.0, 5.0)]);
+        let plan = ZoomPlan::new(&src, &store, 0);
+        let same = cut(&store, &plan, tile_at(0.0, 0.0, 0), Select::Index).unwrap();
+        let tile = decode(&same.data.unwrap());
+        let layer = &tile.layers[0];
+        assert_eq!(layer.features.len(), 1);
+        assert_eq!(
+            layer.values[layer.features[0].tags[1] as usize].string_value,
+            Some("f1".to_string())
+        );
     }
 
     #[test]
