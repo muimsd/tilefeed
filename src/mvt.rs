@@ -526,23 +526,34 @@ fn encode_multi_point(coords: &JsonValue, tile_coord: &TileCoord) -> Result<Vec<
 }
 
 fn encode_linestring(coords: &JsonValue, tile_coord: &TileCoord) -> Result<Vec<u32>> {
-    encode_ring(coords, tile_coord, false)
+    encode_ring(coords, tile_coord, false, &mut (0, 0))
 }
 
+/// Every part of a feature moves the same cursor: a part's MoveTo is
+/// relative to where the previous part ended, as the MVT spec has it.
 fn encode_multi_linestring(coords: &JsonValue, tile_coord: &TileCoord) -> Result<Vec<u32>> {
     let lines = coords.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let mut cmds = Vec::new();
+    let mut cursor = (0, 0);
     for line in lines {
-        cmds.extend(encode_ring(line, tile_coord, false)?);
+        cmds.extend(encode_ring(line, tile_coord, false, &mut cursor)?);
     }
     Ok(cmds)
 }
 
 fn encode_polygon(coords: &JsonValue, tile_coord: &TileCoord) -> Result<Vec<u32>> {
+    encode_polygon_rings(coords, tile_coord, &mut (0, 0))
+}
+
+fn encode_polygon_rings(
+    coords: &JsonValue,
+    tile_coord: &TileCoord,
+    cursor: &mut (i32, i32),
+) -> Result<Vec<u32>> {
     let rings = coords.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let mut cmds = Vec::new();
     for ring in rings {
-        cmds.extend(encode_ring(ring, tile_coord, true)?);
+        cmds.extend(encode_ring(ring, tile_coord, true, cursor)?);
     }
     Ok(cmds)
 }
@@ -550,16 +561,21 @@ fn encode_polygon(coords: &JsonValue, tile_coord: &TileCoord) -> Result<Vec<u32>
 fn encode_multi_polygon(coords: &JsonValue, tile_coord: &TileCoord) -> Result<Vec<u32>> {
     let polygons = coords.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let mut cmds = Vec::new();
+    let mut cursor = (0, 0);
     for polygon in polygons {
-        let rings = polygon.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
-        for ring in rings {
-            cmds.extend(encode_ring(ring, tile_coord, true)?);
-        }
+        cmds.extend(encode_polygon_rings(polygon, tile_coord, &mut cursor)?);
     }
     Ok(cmds)
 }
 
-fn encode_ring(coords: &JsonValue, tile_coord: &TileCoord, close: bool) -> Result<Vec<u32>> {
+/// One line or ring, its MoveTo relative to `cursor` (where the feature's
+/// previous part ended), which is left at its last point.
+fn encode_ring(
+    coords: &JsonValue,
+    tile_coord: &TileCoord,
+    close: bool,
+    cursor: &mut (i32, i32),
+) -> Result<Vec<u32>> {
     let points = coords.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     if points.len() < 2 {
         return Ok(Vec::new());
@@ -573,8 +589,8 @@ fn encode_ring(coords: &JsonValue, tile_coord: &TileCoord, close: bool) -> Resul
     let (x, y) = to_tile_xy(lon, lat, tile_coord);
 
     cmds.push(command(1, 1)); // MoveTo
-    cmds.push(zigzag(x));
-    cmds.push(zigzag(y));
+    cmds.push(zigzag(x - cursor.0));
+    cmds.push(zigzag(y - cursor.1));
 
     let mut prev_x = x;
     let mut prev_y = y;
@@ -605,6 +621,7 @@ fn encode_ring(coords: &JsonValue, tile_coord: &TileCoord, close: bool) -> Resul
         cmds.push(command(7, 1)); // ClosePath
     }
 
+    *cursor = (prev_x, prev_y);
     Ok(cmds)
 }
 
@@ -660,6 +677,35 @@ fn json_to_mvt_value(v: &JsonValue) -> Value {
             ..Default::default()
         },
     }
+}
+
+/// Decode an MVT geometry into its parts (a part per MoveTo), absolute tile
+/// coordinates, for tests.
+#[cfg(test)]
+pub(crate) fn decode_geometry(geometry: &[u32]) -> Vec<Vec<(i32, i32)>> {
+    let unzig = |v: u32| ((v >> 1) as i32) ^ -((v & 1) as i32);
+    let mut parts: Vec<Vec<(i32, i32)>> = Vec::new();
+    let (mut x, mut y) = (0i32, 0i32);
+    let mut i = 0;
+    while i < geometry.len() {
+        let (id, count) = (geometry[i] & 7, geometry[i] >> 3);
+        i += 1;
+        match id {
+            1 | 2 => {
+                for _ in 0..count {
+                    x += unzig(geometry[i]);
+                    y += unzig(geometry[i + 1]);
+                    i += 2;
+                    if id == 1 {
+                        parts.push(Vec::new());
+                    }
+                    parts.last_mut().expect("MoveTo first").push((x, y));
+                }
+            }
+            _ => {}
+        }
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -1269,6 +1315,40 @@ mod tests {
         });
         let result = encode_feature_tile(geom);
         assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn every_part_moves_from_where_the_last_one_ended() {
+        // A hole's MoveTo is relative to the end of the shell: decoded, both
+        // rings land where they were drawn.
+        let tile = TileCoord { z: 0, x: 0, y: 0 };
+        let geom = json!({"type": "Polygon", "coordinates": [
+            [[-90.0, -45.0], [90.0, -45.0], [90.0, 45.0], [-90.0, 45.0], [-90.0, -45.0]],
+            [[-45.0, -20.0], [-45.0, 20.0], [45.0, 20.0], [45.0, -20.0], [-45.0, -20.0]]
+        ]});
+        let cmds = encode_geometry(&geom, &tile).unwrap();
+        let parts = decode_geometry(&cmds);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1][0], to_tile_xy(-45.0, -20.0, &tile));
+        assert_eq!(parts[1][2], to_tile_xy(45.0, 20.0, &tile));
+        let multi = json!({"type": "MultiLineString", "coordinates": [
+            [[0.0, 0.0], [10.0, 10.0]], [[20.0, 20.0], [30.0, 30.0]]
+        ]});
+        let parts = decode_geometry(&encode_geometry(&multi, &tile).unwrap());
+        assert_eq!(parts[1][0], to_tile_xy(20.0, 20.0, &tile));
+        // Every polygon of a multipolygon, and every ring of each
+        let square = |x: f64, y: f64, d: f64| {
+            json!([[x, y], [x + d, y], [x + d, y + d], [x, y + d], [x, y]])
+        };
+        let multi = json!({"type": "MultiPolygon", "coordinates": [
+            [square(-100.0, -40.0, 60.0), square(-90.0, -30.0, 10.0)],
+            [square(20.0, 10.0, 50.0)]
+        ]});
+        let parts = decode_geometry(&encode_geometry(&multi, &tile).unwrap());
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1][0], to_tile_xy(-90.0, -30.0, &tile));
+        assert_eq!(parts[2][0], to_tile_xy(20.0, 10.0, &tile));
+        assert_eq!(parts[2][2], to_tile_xy(70.0, 60.0, &tile));
     }
 
     #[test]

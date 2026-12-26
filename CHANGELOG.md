@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Render limits.** On-demand renders are capped per source (`max_concurrent_renders`, default its pool size) and overall (`[serve] max_concurrent_renders`, default 64), so a slow database holds up only its own source's tiles.
 - **Metrics**: `tilefeed_sources{origin}`, `tilefeed_source_pools`, `tilefeed_listen_channels`, `tilefeed_renders_in_flight{source}`, `tilefeed_admin_requests_total{endpoint,status}`.
 
+### Fixed
+
+- **Polygon holes and multi-part features are placed correctly.** The native encoder (native and on-demand backends, and incremental updates of every backend) wrote the MoveTo starting a feature's second and later rings or parts as a position from the tile's origin instead of from where the previous ring or part ended, as the MVT specification requires, so holes and the later parts of multi-geometries were drawn in the wrong place. Regenerate native tiles to correct them; an on-demand source's tiles are rendered again after a restart (one without `--skip-generate`).
+
 ### Changed
 
 - **A notification updates every source that has its layer.** It used to go to the first source declaring the layer name; now every source on its channel with that layer is updated. Updates are applied per source, concurrently, each with its own debounce window, and a failed batch is retried (after 1, 2 and 4 s) before it is given up on.
