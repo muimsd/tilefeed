@@ -6701,10 +6701,11 @@ reduce_low_zooms = false
         .await;
     let now = next_update(&mut rx, "it_st_low").await;
     assert!(now.iter().all(|a| a.min_zoom >= 5), "{now:?}");
-    let held = status_of(&registry, "it_st_low");
+    // The event goes out as the deeper zooms are written, just before the
+    // update is recorded.
+    let held = status_until(&registry, "it_st_low", 5, |s| s.last_update_at.is_some()).await;
     assert_eq!(held.pending_updates, 1, "its low zooms wait: {held:?}");
     assert_eq!(held.state, crate::status::State::Updating);
-    assert!(held.last_update_at.is_some(), "the deeper zooms are drawn");
 
     let later = next_update(&mut rx, "it_st_low").await;
     assert!(later.iter().all(|a| a.max_zoom <= 4), "{later:?}");
