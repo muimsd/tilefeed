@@ -34,7 +34,7 @@ impl UpdateEvent {
         Self {
             layer_name: self.layer_name.clone(),
             feature_id: self.feature_id,
-            old_bounds: self.old_bounds.clone(),
+            old_bounds: self.old_bounds,
             pending,
         }
     }
@@ -2689,26 +2689,34 @@ mod tests {
 
     #[test]
     fn held_updates_are_kept_once_and_let_go_past_their_limit() {
+        let status = crate::status::SourceStatus::new();
         let mut held = Held::new(HELD_LIMIT);
         for _ in 0..3 {
-            held.add(event("parks", 1, None));
+            held.add(heard(&status, "parks", 1));
         }
         assert_eq!(
             held.events.len(),
             1,
             "an edit repeated in place is held once"
         );
-        held.add(event("parks", 1, Some(10.0)));
-        held.add(event("roads", 1, None));
+        assert_eq!(held.events[0].pending.count(), 3, "for each notification");
+        held.add(event("parks", 1, Some(10.0)).counted(status.heard()));
+        held.add(heard(&status, "roads", 1));
         assert_eq!(held.events.len(), 3, "a move and another layer are kept");
+        assert_eq!(status.pending(), 5);
         for id in 2..=HELD_LIMIT as i64 + 1 {
-            held.add(event("parks", id, None));
+            held.add(heard(&status, "parks", id));
         }
         assert!(held.overflowed);
         assert!(held.events.is_empty() && held.seen.is_empty(), "freed");
-        held.add(event("parks", -1, None));
+        held.add(heard(&status, "parks", -1));
         assert!(held.events.is_empty());
         assert_eq!(held.arrived, HELD_LIMIT + 6, "every notification counted");
+        // Let go for the next regeneration, still pending.
+        assert_eq!(held.let_go.count(), HELD_LIMIT as u64 + 6);
+        assert_eq!(status.pending(), HELD_LIMIT as u64 + 6);
+        drop(held);
+        assert_eq!(status.pending(), 0);
     }
 
     /// An on-demand source's drop after a reconnect queries nothing: with
@@ -3039,6 +3047,148 @@ mod tests {
             .await
             .expect("the worker stops")
             .unwrap();
+    }
+
+    /// `event`, counted in `status`.
+    fn heard(status: &crate::status::SourceStatus, layer: &str, id: i64) -> UpdateEvent {
+        event(layer, id, None).counted(status.heard())
+    }
+
+    /// Wait (on the paused clock) until `done`.
+    async fn until(mut done: impl FnMut() -> bool, what: &str) {
+        for _ in 0..6000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never {what}");
+    }
+
+    /// A batch that keeps failing is pending while it is retried, and stops
+    /// counting once it is given up on.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_batch_stops_counting_once_given_up() {
+        let source = Arc::new(crate::registry::tests::test_source(
+            "st_fail",
+            "c",
+            &["parks"],
+        ));
+        let registry = Arc::new(Registry::new());
+        registry.insert(source.clone());
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = offline_reader(&config);
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for id in 1..=2 {
+            tx.send(Job::Update(heard(&source.status, "parks", id)))
+                .unwrap();
+        }
+        assert_eq!(source.status.pending(), 2);
+        let worker = tokio::spawn(source_worker(shared, registry, "st_fail".to_string(), rx));
+        let failures = || {
+            source
+                .stats
+                .update_failures
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        until(|| failures() >= 1, "failed").await;
+        assert_eq!(source.status.pending(), 2, "pending while retried");
+        until(|| source.status.pending() == 0, "given up on").await;
+        assert_eq!(failures(), 1 + u64::from(UPDATE_RETRIES));
+        let view = source.status.view();
+        assert_eq!(view.last_update_at, None, "nothing was drawn");
+        assert!(view.last_change_at.is_some());
+        drop(tx);
+        worker.await.unwrap();
+    }
+
+    /// Updates held during a regeneration and given up on are read by the
+    /// catch-up that follows: they count until it is done, not before.
+    #[tokio::test(start_paused = true)]
+    async fn held_updates_given_up_count_until_the_catch_up_reads_them() {
+        let base = crate::registry::tests::test_source("st_owed", "c", &["parks"]);
+        let source = config_source(&base);
+        let registry = Arc::new(Registry::new());
+        registry.insert(source.clone());
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = offline_reader(&config);
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let catchup = Catchup {
+            backlog: (0..3)
+                .map(|id| heard(&source.status, "parks", id))
+                .collect(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(source_worker_with(
+            shared,
+            registry,
+            "st_owed".to_string(),
+            rx,
+            catchup,
+        ));
+        let m = metrics();
+        let regenerations = || m.generate_total.with(&["st_owed", "failure"]).get();
+        until(|| regenerations() > 0, "caught up again").await;
+        assert_eq!(source.status.pending(), 3, "still owed");
+        assert_eq!(source.status.state(), crate::status::State::CatchingUp);
+        // The worker stops (its source removed): nothing is pending any more.
+        drop(tx);
+        worker.await.unwrap();
+        assert_eq!(source.status.pending(), 0);
+    }
+
+    /// A catch-up lets go of what it owes only once it owes nothing more.
+    #[tokio::test]
+    async fn a_catch_up_releases_what_it_let_go_once_settled() {
+        let source = crate::registry::tests::test_source("st_settle", "c", &["parks"]);
+        let registry = Registry::new();
+        let source = Arc::new(source);
+        registry.insert(source.clone());
+        let shared = offline_shared(UpdateOutputs::default());
+        let mut catchup = Catchup {
+            redraw: Some(Redraw::new(source.version)),
+            ..Default::default()
+        };
+        catchup.owed.absorb(source.status.heard());
+        catchup.owed.absorb(source.status.heard());
+        settle(&shared, &registry, "st_settle", &mut catchup).await;
+        assert_eq!(source.status.pending(), 2, "a redraw is still owed");
+        catchup.redraw = None;
+        settle(&shared, &registry, "st_settle", &mut catchup).await;
+        assert_eq!(source.status.pending(), 0);
+    }
+
+    /// Low-zoom changes held back keep their notifications counted until
+    /// they are flushed or given up on.
+    #[test]
+    fn held_low_zooms_count_their_notifications() {
+        let status = crate::status::SourceStatus::new();
+        let batch = [heard(&status, "parks", 1), heard(&status, "parks", 2)];
+        let area = crate::events::ChangedArea {
+            bbox: [1.0, 2.0, 3.0, 4.0],
+            min_zoom: 0,
+            max_zoom: 4,
+        };
+        let mut low = LowZooms::default();
+        let [mut one, two] = batch;
+        let pending = std::mem::take(&mut one.pending);
+        low.add(
+            vec![area],
+            std::slice::from_ref(&one),
+            Duration::from_secs(1),
+            pending,
+        );
+        drop((one, two));
+        assert_eq!(status.pending(), 1, "the one with low zooms waits");
+        low = LowZooms::default();
+        assert_eq!(status.pending(), 0);
+        drop(low);
     }
 
     /// Shared state of a worker over the offline config, with `outputs`.

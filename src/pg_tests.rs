@@ -6447,3 +6447,395 @@ table = "parks"
     );
     assert_eq!(exports(), 0, "exports left behind");
 }
+
+// --- per-source status ---
+
+/// Source `name`'s status in `registry`.
+fn status_of(registry: &crate::registry::Registry, name: &str) -> crate::status::StatusView {
+    registry.get(name).expect("the source").status.view()
+}
+
+/// Wait (up to `secs`) until source `name`'s status is `done`; it then.
+async fn status_until(
+    registry: &crate::registry::Registry,
+    name: &str,
+    secs: u64,
+    done: impl Fn(&crate::status::StatusView) -> bool,
+) -> crate::status::StatusView {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let status = status_of(registry, name);
+        if done(&status) {
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "source {name}: status still {status:?} after {secs}s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Wait until the listener LISTENs on `channel`: a notification sent from
+/// then on is heard.
+async fn listening_on(registry: &crate::registry::Registry, channel: &str) {
+    for _ in 0..1000 {
+        if registry.listener.channels().contains(channel) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never listened on {channel}");
+}
+
+/// A native config source `name` over `schema.parks` (one park in Paris),
+/// whose trigger names layer `{name}_parks`.
+async fn status_db(name: &str, debounce_ms: u64) -> Option<TestDb> {
+    let mut db = TestDb::new(
+        name,
+        &format!(
+            "CREATE TABLE parks (id serial PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks (name, geom) VALUES ('Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('{name}_parks');",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        &format!(
+            r#"
+[[sources]]
+name = "{name}"
+mbtiles_path = "{{dir}}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "{name}_parks"
+schema = "{name}"
+table = "parks"
+"#
+        ),
+    )
+    .await?;
+    // Long enough to see the changes wait.
+    db.config.updates.debounce_ms = Some(debounce_ms);
+    db.generate().await;
+    Some(db)
+}
+
+/// `status_db`'s source, listened to: the registry, the events, the listener.
+async fn listen_to_status_db(
+    db: &TestDb,
+) -> (
+    Arc<crate::registry::Registry>,
+    EventRx,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let name = db.config.sources[0].name.clone();
+    let mut stores = HashMap::new();
+    stores.insert(name, Arc::new(Mutex::new(db.store(0))));
+    let (registry, rx, listener) = listen_to_config_sources(db, stores);
+    listening_on(&registry, db.config.updates.channel()).await;
+    (registry, rx, listener)
+}
+
+/// An insert is pending from when it is heard until it is drawn; then the
+/// status says when the data changed and when, and how many, tiles were
+/// drawn.
+#[tokio::test]
+async fn status_counts_an_insert_until_it_is_drawn() {
+    let Some(db) = status_db("it_st_ins", 1000).await else {
+        return;
+    };
+    let (registry, mut rx, listener) = listen_to_status_db(&db).await;
+    let before = status_of(&registry, "it_st_ins");
+    assert_eq!(before.state, crate::status::State::Idle);
+    assert_eq!(before.pending_updates, 0);
+    assert_eq!(before.last_change_at, None);
+    assert_eq!(before.last_update_at, None);
+
+    db.exec(&format!(
+        "INSERT INTO parks (name, geom) VALUES ('Tuileries', {})",
+        square(PARIS.0, PARIS.1, 0.001)
+    ))
+    .await;
+    let waiting = status_until(&registry, "it_st_ins", 5, |s| s.pending_updates > 0).await;
+    assert_eq!(waiting.pending_updates, 1);
+    assert_eq!(waiting.state, crate::status::State::Updating);
+    assert!(waiting.last_change_at.is_some());
+    assert_eq!(waiting.last_update_at, None, "not drawn yet");
+
+    next_update(&mut rx, "it_st_ins").await;
+    let done = status_until(&registry, "it_st_ins", 5, |s| s.pending_updates == 0).await;
+    assert_eq!(done.state, crate::status::State::Idle);
+    assert_eq!(done.last_change_at, waiting.last_change_at);
+    assert!(done.last_update_at.is_some(), "{done:?}");
+    assert!(done.last_update_tiles.unwrap() > 0, "{done:?}");
+    listener.abort();
+}
+
+/// Every notification of a burst inside one debounce window counts, each
+/// edit of the same row too, and all of them stop counting once their one
+/// batch is drawn.
+#[tokio::test]
+async fn status_counts_every_notification_of_a_burst() {
+    let Some(db) = status_db("it_st_burst", 2000).await else {
+        return;
+    };
+    let (registry, mut rx, listener) = listen_to_status_db(&db).await;
+    let sq = square(PARIS.0, PARIS.1, 0.001);
+    // Three rows in one statement, then the same row twice.
+    db.exec(&format!(
+        "INSERT INTO parks (name, geom) VALUES ('A', {sq}), ('B', {sq}), ('C', {sq})"
+    ))
+    .await;
+    db.exec("UPDATE parks SET name = 'A2' WHERE name = 'A'")
+        .await;
+    db.exec("UPDATE parks SET name = 'A3' WHERE name = 'A2'")
+        .await;
+    let all = status_until(&registry, "it_st_burst", 5, |s| s.pending_updates >= 5).await;
+    assert_eq!(all.pending_updates, 5, "{all:?}");
+
+    next_update(&mut rx, "it_st_burst").await;
+    let done = status_until(&registry, "it_st_burst", 5, |s| s.pending_updates == 0).await;
+    assert!(done.last_update_tiles.unwrap() > 0);
+    assert_eq!(
+        crate::metrics::metrics()
+            .update_batches
+            .with(&["it_st_burst"])
+            .get(),
+        1,
+        "one batch"
+    );
+    listener.abort();
+}
+
+/// A batch that fails (its table is gone) counts while it is retried and
+/// stops counting once it is given up on.
+#[tokio::test]
+async fn status_stops_counting_a_failed_update_once_given_up() {
+    let Some(db) = status_db("it_st_fail", 200).await else {
+        return;
+    };
+    let (registry, _rx, listener) = listen_to_status_db(&db).await;
+    // Announced as the transaction commits, by when the table is renamed.
+    db.exec(&format!(
+        "INSERT INTO parks (name, geom) VALUES ('Tuileries', {});
+         ALTER TABLE parks RENAME TO parks_gone",
+        square(PARIS.0, PARIS.1, 0.001)
+    ))
+    .await;
+    status_until(&registry, "it_st_fail", 5, |s| s.pending_updates > 0).await;
+    let source = registry.get("it_st_fail").unwrap();
+    let failures = || {
+        source
+            .stats
+            .update_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    for _ in 0..500 {
+        if failures() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(failures() > 0, "the update never failed");
+    assert_eq!(
+        status_of(&registry, "it_st_fail").pending_updates,
+        1,
+        "retried"
+    );
+
+    // Retried after 1, 2 and 4 seconds, then given up on.
+    let done = status_until(&registry, "it_st_fail", 30, |s| s.pending_updates == 0).await;
+    assert_eq!(failures(), 4);
+    assert_eq!(done.state, crate::status::State::Idle);
+    assert_eq!(done.last_update_at, None, "nothing was drawn");
+    assert!(done.last_change_at.is_some());
+    listener.abort();
+}
+
+/// A memory source's low zooms wait for their flush: the change counts
+/// after its deeper zooms are drawn, until the low ones are.
+#[tokio::test]
+async fn status_counts_held_low_zooms_until_flushed() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_st_low",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_st_low_parks');",
+            square(PARIS.0, PARIS.1, 0.02)
+        ),
+        r#"
+[[sources]]
+name = "it_st_low"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 3
+max_zoom = 6
+generation_backend = "memory"
+
+[[sources.layers]]
+name = "it_st_low_parks"
+schema = "it_st_low"
+table = "parks"
+reduce_low_zooms = false
+"#,
+        "low_zoom_max = 4\nlow_zoom_debounce_ms = 2000",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let (registry, mut rx, listener) = listen_to_status_db(&db).await;
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    let now = next_update(&mut rx, "it_st_low").await;
+    assert!(now.iter().all(|a| a.min_zoom >= 5), "{now:?}");
+    let held = status_of(&registry, "it_st_low");
+    assert_eq!(held.pending_updates, 1, "its low zooms wait: {held:?}");
+    assert_eq!(held.state, crate::status::State::Updating);
+    assert!(held.last_update_at.is_some(), "the deeper zooms are drawn");
+
+    let later = next_update(&mut rx, "it_st_low").await;
+    assert!(later.iter().all(|a| a.max_zoom <= 4), "{later:?}");
+    let done = status_until(&registry, "it_st_low", 5, |s| s.pending_updates == 0).await;
+    assert_eq!(done.state, crate::status::State::Idle);
+    assert!(
+        done.last_update_at > held.last_update_at,
+        "{held:?} then {done:?}"
+    );
+    listener.abort();
+}
+
+/// An on-demand source's change counts until its rendered tiles are
+/// dropped, and the admin API's source and list views show it.
+#[tokio::test]
+async fn status_of_on_demand_invalidations_in_the_admin_api() {
+    let Some(mut db) = TestDb::new(
+        "it_st_od",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_st_od_parks', '', 'it_st_od');",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    db.config.updates.debounce_ms = Some(1000);
+    let mut d = Dynamic::start(&db);
+    let (status, body) =
+        d.h.put(
+            "it-st-od",
+            on_demand_source(
+                "it_st_od",
+                &[("it_st_od_parks", "parks")],
+                serde_json::json!({ "channel": "it_st_od" }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    assert_eq!(body["source"]["status"]["state"], "idle");
+    assert_eq!(
+        d.name_at("it-st-od", "it_st_od_parks", PARIS).await,
+        "Luxembourg"
+    );
+    d.listening(&["it_st_od"]).await;
+
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    async fn one(d: &Dynamic) -> serde_json::Value {
+        d.h.get("/admin/sources/it-st-od").await.1["status"].clone()
+    }
+    let mut waiting = serde_json::Value::Null;
+    for _ in 0..500 {
+        waiting = one(&d).await;
+        if waiting["pending_updates"] != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(waiting["pending_updates"], 1, "{waiting}");
+    assert_eq!(waiting["state"], "updating");
+    assert!(waiting["last_change_at"].is_string());
+    assert!(waiting["last_update_at"].is_null());
+    let (_, all) = d.h.get("/admin/sources").await;
+    assert_eq!(all["sources"][0]["id"], "it-st-od");
+    assert_eq!(all["sources"][0]["status"]["pending_updates"], 1);
+
+    next_update(&mut d.rx, "it-st-od").await;
+    let done = status_until(&d.h.registry, "it-st-od", 5, |s| s.pending_updates == 0).await;
+    assert_eq!(done.state, crate::status::State::Idle);
+    let shown = one(&d).await;
+    assert_eq!(shown["pending_updates"], 0);
+    assert!(shown["last_update_at"].is_string(), "{shown}");
+    assert!(shown["last_update_tiles"].as_u64().unwrap() > 0, "{shown}");
+    let (_, all) = d.h.get("/admin/sources").await;
+    assert_eq!(all["sources"][0]["status"], shown);
+    assert_eq!(
+        d.name_at("it-st-od", "it_st_od_parks", PARIS).await,
+        "Jardin"
+    );
+}
+
+/// `GET /status` on the tile port shows a config source's status as its
+/// updates come and go.
+#[tokio::test]
+async fn status_endpoint_shows_config_sources() {
+    use tower::util::ServiceExt;
+    let Some(db) = status_db("it_st_http", 1000).await else {
+        return;
+    };
+    let (registry, mut rx, listener) = listen_to_status_db(&db).await;
+    let app = crate::server::build_server(
+        &Arc::new(db.config.clone()),
+        registry.clone(),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .into_router();
+    let get = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/status")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["sources"][0]["id"], "it_st_http", "{body}");
+        body["sources"][0]["status"].clone()
+    };
+    assert_eq!(get().await["pending_updates"], 0);
+
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    status_until(&registry, "it_st_http", 5, |s| s.pending_updates > 0).await;
+    let waiting = get().await;
+    assert_eq!(waiting["pending_updates"], 1);
+    assert_eq!(waiting["state"], "updating");
+    assert!(waiting["last_change_at"].is_string());
+
+    next_update(&mut rx, "it_st_http").await;
+    status_until(&registry, "it_st_http", 5, |s| s.pending_updates == 0).await;
+    let done = get().await;
+    assert_eq!(done["state"], "idle");
+    assert!(done["last_update_at"].is_string(), "{done}");
+    assert!(done["last_update_tiles"].as_u64().unwrap() > 0, "{done}");
+    listener.abort();
+}
