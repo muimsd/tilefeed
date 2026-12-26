@@ -67,6 +67,11 @@ BENCH_OUT=/tmp/bench-memory bench/memory.sh target/release/tilefeed native memor
 python3 bench/compare.py /tmp/bench-memory/native.mbtiles /tmp/bench-memory/memory.mbtiles --features
 ```
 
+A backend given as `auto:<n>` builds with `[sources.memory] memory_limit_mb =
+n`: `auto:24` is too small for the data's 45 MB and builds by chunks, `auto:1`
+fits no chunk and renders tile by tile (`BENCH_MAX_ZOOM=14 bench/memory.sh
+target/release/tilefeed native memory auto auto:24 auto:1`).
+
 Each row is `backend seconds tiles total_bytes queries peak_rss_mb`. The memory
 backend clips geometry to the tile and the native one doesn't, so compare
 their tiles with `--features` (which features each tile holds, with their

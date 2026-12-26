@@ -183,8 +183,8 @@ left is the least of:
 
 Jobs = that memory divided by one job's, at most the configured threads and
 at least one. A build's first tiles are cut one at a time, to be measured. The
-count is decided again every few tiles, at each zoom and each chunk, so it
-goes back up as memory frees. Tiles rendered from PostGIS are held to the
+count is decided again at each zoom, each chunk, and every 32 tiles a job
+cuts (8 a job renders from PostGIS), so it goes back up as memory frees. Tiles rendered from PostGIS are held to the
 connection pool too (`pool_size`). The native backend's renders run in
 PostGIS and hold little in tilefeed; they stay at `pool_size` at once.
 
@@ -376,19 +376,26 @@ As in the native backend, geometry collections aren't drawn.
 
 `bench/memory.sh` generates the same source with each backend and reports
 time, the queries PostgreSQL ran (`pg_stat_statements`) and the process's
-peak memory. With `bench/data.sql` loaded at `-v scale=0.5` (100,000 points,
-and 20,000 of its polygons read), on an Apple M4 Pro (12 cores) against
-PostGIS 3.5 in Docker on the same machine, one run each:
+peak memory; `auto:24` builds with `memory_limit_mb = 24`. With
+`bench/data.sql` loaded at `-v scale=0.5` (100,000 points, and 20,000 of its
+polygons read), zooms 0–14, on an Apple M4 Pro (12 cores) against PostGIS 3.5
+in Docker on the same machine (which was running other work: times varied
+between runs), three runs each:
 
-| Zooms | Backend | Time | Tiles | Queries | Peak memory |
+| Backend | Time | Tiles | Queries | Peak memory | How it built |
 |---|---|---|---|---|---|
-| 0–12 | native | 3.3–4.0 s | 6918 | 20469 | 33 MB |
-| 0–12 | memory | 0.4 s | 6918 | 5 | 81 MB |
-| 0–14 | native | 16.7 s | 51226 | 186823 | 33 MB |
-| 0–14 | memory | 0.8 s | 51226 | 5 | 80 MB |
+| native | 19.1–20.1 s | 51226 | 186823 | 32–33 MB | tile by tile |
+| memory | 0.8–1.3 s | 51226 | 11 | 79–81 MB | in memory |
+| auto | 0.8–2.8 s | 51226 | 11 | 78–81 MB | in memory |
+| auto, 24 MB budget | 1.7–3.1 s | 51226 | 92 | 48–52 MB | 8 chunks at zoom 5–6, 8 tiles above them tile by tile |
+| auto, 1 MB budget | 57.8–67.1 s | 51226 | 205489 | 28 MB | tile by tile, one at a time |
 
-Both backends wrote the same tiles, each with the same features
-(`python3 bench/compare.py native.mbtiles memory.mbtiles --features`); the
-memory backend's are slightly smaller because their geometry is clipped. The
-memory build held 44.8 MB of data. Your numbers will vary with the data, the
-database's distance and the machine.
+Every build wrote the same tiles, each with the same features
+(`python3 bench/compare.py native.mbtiles auto.mbtiles --features`); the
+memory encoder's are slightly smaller because their geometry is clipped. The
+full load held 44.8 MB of data, estimated beforehand at 58 MB. With 24 MB,
+chunks of at most 18 MB were loaded one at a time, and 7 to 12 tiles were cut
+at once as memory allowed. With 1 MB no chunk fits, and the budget has room
+for one tile's work at a time, so tiles are rendered one by one where the
+native backend runs `pool_size` (4) at once. Your
+numbers will vary with the data, the database's distance and the machine.
