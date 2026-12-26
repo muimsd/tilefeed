@@ -10087,3 +10087,137 @@ generation_backend = "native"
     // The cluster's tiles at every zoom, and the world's at z0 and z1.
     assert!(walked >= 15, "{walked} tiles walked as they come");
 }
+
+/// The walk finds the scan's first point on and past the edges of Web
+/// Mercator's square, whose cells reach past it (the north row to the pole,
+/// the last column past 180°): points at ±180°, on the latitude limit and
+/// beyond it, near the poles, and in 3857 past ±180° (drawn wrapped). Each
+/// layer leaves out the points before its own, so each is someone's first.
+#[tokio::test]
+async fn the_walk_finds_first_points_at_the_edges_of_the_map() {
+    let spots = [
+        (180.0, 0.0),
+        (-180.0, 10.0),
+        (179.9999999, -85.06),
+        (0.0, 85.0511287798066),
+        (0.0, 85.06),
+        (10.0, 89.0),
+        (20.0, -89.0),
+        (-179.9999999, 85.06),
+        (0.0, 0.0),
+        (90.0, -45.0),
+    ];
+    let rows: Vec<String> = spots
+        .iter()
+        .enumerate()
+        .map(|(i, (lon, lat))| {
+            format!(
+                "({}, ST_SetSRID(ST_MakePoint({lon:?}, {lat:?}), 4326))",
+                i + 1
+            )
+        })
+        .collect();
+    let n = spots.len();
+    let mut layers = String::new();
+    for table in ["pts", "pts_3857"] {
+        for k in 1..=n + 1 {
+            layers.push_str(&format!(
+                "\n[[sources.layers]]\nname = \"{table}_{k}\"\nschema = \"it_walk_edges\"\ntable = \"{table}\"\nproperties = []\nfilter = \"id >= {k}\"\n"
+            ));
+        }
+    }
+    let Some(db) = TestDb::new(
+        "it_walk_edges",
+        &format!(
+            "CREATE TABLE pts (id int PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO pts VALUES {};
+             CREATE INDEX ON pts USING gist (geom);
+             CREATE TABLE pts_3857 (id int PRIMARY KEY, geom geometry(Point, 3857));
+             INSERT INTO pts_3857 SELECT id, ST_Transform(geom, 3857) FROM pts WHERE abs(ST_Y(geom)) < 89;
+             -- Past 180°, as a 3857 row can be: drawn at -180°.
+             INSERT INTO pts_3857 VALUES ({}, ST_SetSRID(ST_MakePoint(20037508.342789244 + 1, 5), 3857));
+             CREATE INDEX ON pts_3857 USING gist (geom);
+             CREATE TABLE bare (id int PRIMARY KEY, geom geometry(Point, 4326));",
+            rows.join(", "),
+            n + 1,
+        ),
+        &format!(
+            r#"
+[[sources]]
+name = "it_walk_edges"
+mbtiles_path = "{{dir}}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+generation_backend = "native"
+{layers}
+[[sources.layers]]
+name = "bare"
+schema = "it_walk_edges"
+table = "bare"
+"#
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let mut walk = db.reader().await;
+    walk.walk_above = 0;
+    let mut scan = db.reader().await;
+    scan.walk_above = u32::MAX;
+    let client = walk.client().await.unwrap();
+    let layers = &db.config.sources[0].layers;
+    // Without an index of its own, a column never walks.
+    assert!(walk
+        .point_walk(&client, layers.last().unwrap(), "geom")
+        .await
+        .is_none());
+    // The whole world, past its edges, and the corner tiles of z1 and z4
+    // with a margin past the map's edge.
+    let mut areas = vec![Bounds {
+        min_lon: -180.0,
+        min_lat: -90.0,
+        max_lon: 180.0,
+        max_lat: 90.0,
+    }];
+    for z in [1u8, 4] {
+        let last = (1u32 << z) - 1;
+        for (x, y) in [(0, 0), (last, 0), (0, last), (last, last)] {
+            let b = TileCoord { z, x, y }.bounds();
+            areas.push(Bounds {
+                min_lon: (b.min_lon - 1.0).max(-180.0),
+                min_lat: if y == last { -90.0 } else { b.min_lat },
+                max_lon: (b.max_lon + 1.0).min(180.0),
+                max_lat: if y == 0 { 90.0 } else { b.max_lat },
+            });
+        }
+    }
+    let mut found = 0;
+    for layer in &layers[..layers.len() - 1] {
+        assert!(
+            walk.point_walk(&client, layer, "geom").await.is_some(),
+            "{}",
+            layer.name
+        );
+        for area in &areas {
+            let ids = |reader: &crate::postgis::PostgisReader| {
+                let (reader, area) = (reader.clone(), *area);
+                async move {
+                    let mut ids: Vec<i64> = reader
+                        .get_features_in_bounds(layer, &area, Some(1e-300))
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|f| f.id)
+                        .collect();
+                    ids.sort();
+                    ids
+                }
+            };
+            let scanned = ids(&scan).await;
+            assert_eq!(ids(&walk).await, scanned, "{} in {area:?}", layer.name);
+            found += scanned.len();
+        }
+    }
+    assert!(found > 50, "{found} first points");
+}
