@@ -417,6 +417,10 @@ pub struct Metrics {
     /// Sources brought up to date after the listener reconnected, by
     /// `action`: dropped (on-demand), regenerated, redrawn (stored tiles).
     pub reconnect_refreshes: Family<Counter>,
+    /// 1 while a source regenerates after a reconnect (its updates wait).
+    pub catchup_regenerating: Family<Gauge>,
+    /// Notifications a regenerating source holds until its new tiles are in.
+    pub catchup_held_updates: Family<Gauge>,
     /// NOTIFY channels the listener is LISTENing on.
     pub listen_channels: Family<Gauge>,
 
@@ -739,6 +743,18 @@ impl Metrics {
                 &["source", "action"],
                 Counter::default,
             ),
+            catchup_regenerating: Family::new(
+                "tilefeed_catchup_regenerating",
+                "1 while a source regenerates after the LISTEN connection was re-established; its updates wait until the new tiles are in.",
+                &["source"],
+                Gauge::default,
+            ),
+            catchup_held_updates: Family::new(
+                "tilefeed_catchup_held_updates",
+                "Notifications a source regenerating after a reconnect holds until its new tiles are in.",
+                &["source"],
+                Gauge::default,
+            ),
             listen_channels: Family::new(
                 "tilefeed_listen_channels",
                 "NOTIFY channels the listener is LISTENing on.",
@@ -874,6 +890,8 @@ impl Metrics {
         self.memory_tiles_limited.forget_source(source);
         self.low_zoom_flushes.forget_source(source);
         self.reconnect_refreshes.forget_source(source);
+        self.catchup_regenerating.forget_source(source);
+        self.catchup_held_updates.forget_source(source);
     }
 
     /// Seconds since the registry was created (process start, in practice).
@@ -944,6 +962,8 @@ impl Metrics {
         self.update_duration.encode(&mut out);
         self.listener_reconnects.encode(&mut out);
         self.reconnect_refreshes.encode(&mut out);
+        self.catchup_regenerating.encode(&mut out);
+        self.catchup_held_updates.encode(&mut out);
         self.listen_channels.encode(&mut out);
 
         self.sources.encode(&mut out);

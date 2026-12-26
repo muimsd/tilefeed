@@ -240,6 +240,7 @@ async fn main() -> Result<()> {
             if cli.command.generates() || cli.command.watches() {
                 for source in &app_config.sources {
                     memory::remove_stale_work(source, resume);
+                    filewatch::remove_stale_scratch(source);
                 }
             }
             let start = memory::Start {

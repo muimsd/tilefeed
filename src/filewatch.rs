@@ -310,21 +310,25 @@ async fn regenerate(
             .with_context(|| format!("Failed to swap in {}", scratch));
     };
 
-    remove_scratch(source, &scratch);
+    // The journal goes only with a finished build: one that crashed steps
+    // the next down.
+    remove_scratch(source, &scratch, result.is_ok());
     result
 }
 
 /// Generate `source` into `scratch` (a file beside its MBTiles, never the
 /// one served) with its own backend, for swapping in with
 /// [`MbtilesStore::replace_contents_from`]. Whatever an earlier generation
-/// left there is removed first, never resumed: the data changed since.
+/// left there is removed first, never resumed (the data changed since),
+/// except a memory build's crash journal, so a build that was killed steps
+/// the next one down.
 pub(crate) async fn generate_into(
     config: &AppConfig,
     reader: &PostgisReader,
     source: &SourceConfig,
     scratch: &str,
 ) -> Result<()> {
-    remove_scratch(source, scratch);
+    remove_scratch(source, scratch, false);
     let mut target = source.clone();
     target.mbtiles_path = scratch.to_string();
     crate::generator::generate_source(
@@ -336,12 +340,44 @@ pub(crate) async fn generate_into(
     .await
 }
 
-/// Remove `scratch` and what a build into it left (work file, journal).
-pub(crate) fn remove_scratch(source: &SourceConfig, scratch: &str) {
+/// Remove `scratch` and what a build into it left: its work file, and with
+/// `journal` its crash journal too.
+pub(crate) fn remove_scratch(source: &SourceConfig, scratch: &str, journal: bool) {
     let mut target = source.clone();
     target.mbtiles_path = scratch.to_string();
     crate::mbtiles::MbtilesStore::remove_files(scratch);
-    crate::memory::remove_build_work(&target);
+    if journal {
+        crate::memory::remove_build_work(&target);
+    } else {
+        crate::memory::remove_build_work_file(&target);
+    }
+}
+
+/// At startup: remove the scratch files a regeneration of `source` left
+/// when the process died (`.regen` for watched files, `.catchup` after a
+/// reconnect), keeping crash journals. One another process has open is left.
+pub(crate) fn remove_stale_scratch(source: &SourceConfig) {
+    for scratch in [
+        format!("{}.regen", source.mbtiles_path),
+        crate::updater::catchup_scratch(source),
+    ] {
+        if !std::path::Path::new(&scratch).exists() {
+            remove_scratch(source, &scratch, false);
+            continue;
+        }
+        if MbtilesStore::open_elsewhere(&scratch) {
+            info!(
+                "Source '{}': leaving {}, which another process has open",
+                source.name, scratch
+            );
+            continue;
+        }
+        info!(
+            "Source '{}': removing {}, left by a regeneration that didn't finish",
+            source.name, scratch
+        );
+        remove_scratch(source, &scratch, false);
+    }
 }
 
 /// Run blocking work in place, letting the runtime move other tasks off

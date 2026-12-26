@@ -123,6 +123,18 @@ pub struct MbtilesStore {
     replacements: std::cell::Cell<u64>,
 }
 
+/// SQL true for a `tiles` row that is a tile of `zooms`: integer
+/// coordinates, in range for its zoom.
+fn listed(zooms: (u8, u8)) -> String {
+    format!(
+        "(typeof(zoom_level) = 'integer' AND typeof(tile_column) = 'integer'
+          AND typeof(tile_row) = 'integer' AND zoom_level BETWEEN {} AND {}
+          AND tile_column BETWEEN 0 AND (1 << zoom_level) - 1
+          AND tile_row BETWEEN 0 AND (1 << zoom_level) - 1)",
+        zooms.0, zooms.1
+    )
+}
+
 impl MbtilesStore {
     /// Open an existing MBTiles file, materializing the tiles view if needed.
     ///
@@ -808,34 +820,49 @@ impl MbtilesStore {
         Ok(result)
     }
 
-    /// Up to `limit` stored tiles (XYZ) after `after` (XYZ, exclusive; `None`
-    /// for the first), in a stable order, for walking every tile in pages
-    /// while writes go on.
+    /// Up to `limit` stored tiles (XYZ) of zoom `zooms` after `after` (XYZ,
+    /// exclusive; `None` for the first), in a stable order, for walking every
+    /// tile in pages while writes go on. Rows that aren't a tile of those
+    /// zooms (out of range, or not integers: a file written elsewhere) are
+    /// passed over; [`Self::count_tiles_not_listed`] counts them.
     pub fn tile_coords_after(
         &self,
         after: Option<crate::tiles::TileCoord>,
+        zooms: (u8, u8),
         limit: usize,
     ) -> Result<Vec<crate::tiles::TileCoord>> {
         // TMS order: row values compare on the index `(z, column, row)`.
         let (z, x, tms_y) = match after {
-            Some(t) => (t.z as i64, t.x as i64, ((1u32 << t.z) - 1 - t.y) as i64),
+            Some(t) => (t.z as i64, t.x as i64, (1i64 << t.z) - 1 - t.y as i64),
             None => (-1, -1, -1),
         };
-        let mut stmt = self.conn.prepare_cached(
+        let sql = format!(
             "SELECT zoom_level, tile_column, tile_row FROM tiles
-             WHERE (zoom_level, tile_column, tile_row) > (?1, ?2, ?3)
+             WHERE (zoom_level, tile_column, tile_row) > (?1, ?2, ?3) AND {}
              ORDER BY zoom_level, tile_column, tile_row LIMIT ?4",
-        )?;
+            listed(zooms)
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![z, x, tms_y, limit as i64], |row| {
-            let z: u8 = row.get(0)?;
-            let tms_y: u32 = row.get(2)?;
+            let (z, x, tms_y): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            // In range, as the query checked.
             Ok(crate::tiles::TileCoord {
-                z,
-                x: row.get(1)?,
-                y: (1u32 << z) - 1 - tms_y,
+                z: z as u8,
+                x: x as u32,
+                y: ((1i64 << z) - 1 - tms_y) as u32,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stored rows [`Self::tile_coords_after`] passes over for `zooms`.
+    pub fn count_tiles_not_listed(&self, zooms: (u8, u8)) -> Result<u64> {
+        let sql = format!(
+            "SELECT count(*) FROM tiles WHERE NOT coalesce({}, 0)",
+            listed(zooms)
+        );
+        let n: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
+        Ok(n as u64)
     }
 
     /// Delete every stored tile, returning how many there were.
@@ -898,6 +925,43 @@ mod tests {
 
     fn cleanup(path: &str) {
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A file written elsewhere may hold rows that aren't tiles: the listing
+    /// passes over them (decoding one would fail every page after it) and
+    /// counts them, and keeps its order across pages.
+    #[test]
+    fn tile_listing_passes_over_rows_that_are_not_tiles() {
+        let path = temp_mbtiles_path();
+        let store = MbtilesStore::create(&path).unwrap();
+        for (z, x, y) in [(1, 0, 0), (1, 1, 1), (2, 3, 0), (3, 0, 0)] {
+            store.put_tile(z, x, y, b"t").unwrap();
+        }
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO tiles VALUES (300, 0, 0, x'00');
+                 INSERT INTO tiles VALUES (2, 9, 0, x'00');
+                 INSERT INTO tiles VALUES (2, 0, -1, x'00');
+                 INSERT INTO tiles VALUES (2, 0, 99999999999, x'00');
+                 INSERT INTO tiles VALUES ('two', 0, 0, x'00');",
+            )
+            .unwrap();
+        let coord = |z, x, y| crate::tiles::TileCoord { z, x, y };
+        let first = store.tile_coords_after(None, (0, 2), 2).unwrap();
+        assert_eq!(first, [coord(1, 0, 0), coord(1, 1, 1)]);
+        let next = store
+            .tile_coords_after(first.last().copied(), (0, 2), 2)
+            .unwrap();
+        assert_eq!(next, [coord(2, 3, 0)], "zoom 3 is outside the zooms");
+        assert!(store
+            .tile_coords_after(next.last().copied(), (0, 2), 2)
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.count_tiles_not_listed((0, 2)).unwrap(), 6);
+        assert_eq!(store.count_tiles_not_listed((0, 3)).unwrap(), 5);
+        drop(store);
+        MbtilesStore::remove_files(&path);
     }
 
     #[test]

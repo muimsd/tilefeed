@@ -1897,6 +1897,20 @@ pub(crate) fn remove_build_work(source: &SourceConfig) {
     }
 }
 
+/// [`remove_build_work`], keeping the journal: an attempt that crashed
+/// (an OOM kill, say) still steps the next build of the same output down.
+pub(crate) fn remove_build_work_file(source: &SourceConfig) {
+    let fingerprint = crash::fingerprint(source, "build", (source.min_zoom, source.max_zoom));
+    let work = crash::work_path(source, "build", &fingerprint);
+    if crash::remove_unless_in_use(&work, false) == crash::Removal::InUse {
+        info!(
+            "Source '{}': leaving {}, which another process is building into",
+            source.name,
+            work.display()
+        );
+    }
+}
+
 /// At startup: delete the work files an earlier run left for config source
 /// `source` (never resumed: the data may have changed since), keeping their
 /// journals, so a definition that kept crashing still steps down. With
