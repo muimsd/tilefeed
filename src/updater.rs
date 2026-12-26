@@ -233,8 +233,7 @@ async fn fill_batch<T>(
 /// LISTEN on every source's channel and dispatch notifications until the
 /// connection is lost. With `catch_up`, once LISTEN is in place every source
 /// is brought up to date, for the notifications missed while no connection
-/// listened; without it (the first connection), the on-demand sources that
-/// rendered tiles before it are. `connected_at` is set once LISTEN is in place.
+/// listened. `connected_at` is set once LISTEN is in place.
 async fn run_listener(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
@@ -286,6 +285,7 @@ async fn run_listener(
     sync_channels(&client, registry, &mut listening).await?;
     registry.listener.set_connected(true);
     *connected_at = Some(Instant::now());
+    workers.hear(registry, &listening).await;
     if catch_up {
         // In this order: with LISTEN in place first, a change committed from
         // here on is announced, and its notification reaches the source's
@@ -295,7 +295,7 @@ async fn run_listener(
         workers.prune(registry);
         workers.catch_up(registry, &listening);
     } else {
-        workers.catch_up_unfinished(registry, &listening).await;
+        workers.catch_up_unfinished(registry, &listening);
     }
 
     loop {
@@ -310,6 +310,7 @@ async fn run_listener(
                 }
                 sync_channels(&client, registry, &mut listening).await?;
                 workers.prune(registry);
+                workers.hear(registry, &listening).await;
             }
         }
     }
@@ -371,18 +372,14 @@ async fn sync_channels(
     Ok(())
 }
 
-/// Whether an on-demand source has tiles stored, or a pre-build: at the
-/// first connection, they were drawn before anything listened. One that
-/// can't be read is taken to have some.
-async fn rendered_unheard(source: &LiveSource) -> bool {
-    source.build_status().is_some() || source.store.lock().await.has_tiles().unwrap_or(true)
-}
-
 /// Applies each source's updates in a task of its own, debounced per source.
 struct Workers {
     shared: Arc<WorkerShared>,
     queues: std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>>,
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The on-demand sources (name, version) told their channel is LISTENed
+    /// on ([`Job::Heard`]).
+    heard: std::sync::Mutex<BTreeSet<(String, u64)>>,
 }
 
 struct WorkerShared {
@@ -406,6 +403,9 @@ enum Job {
     /// The listener reconnected: changes made while it was down were never
     /// announced, so bring the whole source up to date.
     CatchUp,
+    /// The listener LISTENs on the on-demand source's channel now, and
+    /// dropped the tiles rendered before ([`drop_unheard`], [`hear`]).
+    Heard(Heard),
 }
 
 impl Workers {
@@ -425,6 +425,7 @@ impl Workers {
                 widenings: tokio::sync::Semaphore::new(WIDENINGS),
             }),
             queues: Default::default(),
+            heard: Default::default(),
             tasks: Default::default(),
         }
     }
@@ -487,27 +488,16 @@ impl Workers {
 
     /// At the first connection: catch up the sources on a channel in
     /// `listening` that a stopped process left catching up
-    /// ([`pending_marker`]), and the on-demand sources that rendered tiles
-    /// (or started a pre-build) before it, while nothing listened: a change
-    /// committed meanwhile was announced to nobody.
-    async fn catch_up_unfinished(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
+    /// ([`pending_marker`]).
+    fn catch_up_unfinished(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
         for source in registry.list() {
-            if !listening.contains(&source.channel) {
-                continue;
-            }
             if source.origin == Origin::Config
+                && listening.contains(&source.channel)
                 && std::path::Path::new(&pending_marker(&source.config)).exists()
             {
                 info!(
                     "Source '{}': an earlier run stopped before catching it up after a lost \
                      connection; catching up now",
-                    source.name()
-                );
-                self.send(registry, source.name(), Job::CatchUp);
-            } else if source.config.renders_on_demand() && rendered_unheard(&source).await {
-                info!(
-                    "Source '{}': tiles were rendered before the listener first connected; \
-                     dropping them",
                     source.name()
                 );
                 self.send(registry, source.name(), Job::CatchUp);
@@ -545,6 +535,30 @@ impl Workers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|name, _| registry.get(name).is_some());
+        self.heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(name, version)| registry.get(name).is_some_and(|s| s.version == *version));
+    }
+
+    /// Drop the tiles each on-demand source on a channel in `listening`
+    /// rendered before it was LISTENed on ([`drop_unheard`]), once per
+    /// definition, and tell its worker ([`hear`]).
+    async fn hear(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
+        for source in registry.list() {
+            if !source.config.renders_on_demand() || !listening.contains(&source.channel) {
+                continue;
+            }
+            let new = self
+                .heard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((source.name().to_string(), source.version));
+            if new {
+                let heard = drop_unheard(&self.shared, &source).await;
+                self.send(registry, source.name(), Job::Heard(heard));
+            }
+        }
     }
 }
 
@@ -720,6 +734,16 @@ pub(crate) mod test {
     /// Holds a source's next catch-up regeneration once it has generated
     /// its scratch file, before the swap (the worker waits there, holding
     /// the source's updates).
+    /// Holds source `source`'s next on-demand render between its query and
+    /// storing its tile.
+    pub(crate) fn hold_next_render_store(source: &str) -> Arc<Gate> {
+        hold_next_flush(&format!("render-store:{source}"))
+    }
+
+    pub(crate) async fn at_render_store(source: &str) {
+        at_flush(&format!("render-store:{source}")).await
+    }
+
     pub(crate) fn hold_next_regeneration(source: &str) -> Arc<Gate> {
         hold_next_flush(&format!("regenerate:{source}"))
     }
@@ -850,11 +874,16 @@ async fn source_worker_with(
             held = true;
         }
         let mut catch_up = false;
+        let mut heard = None;
         for job in jobs {
             match job {
                 Job::Update(event) => events.push(event),
                 Job::CatchUp => catch_up = true,
+                Job::Heard(told) => heard = Some(told),
             }
+        }
+        if let Some(told) = heard {
+            hear(&shared, &registry, &name, told, &mut catchup).await;
         }
         if catch_up {
             start_catch_up(&shared, &registry, &name, &mut catchup, true).await;
@@ -1364,6 +1393,109 @@ async fn start_catch_up(
     }
 }
 
+/// What [`drop_unheard`] did when the listener LISTENed on an on-demand
+/// source's channel.
+enum Heard {
+    /// Told before (a definition sharing its store): nothing to drop.
+    Before,
+    /// Dropped `tiles` tiles rendered before; `rendered`: whether any render
+    /// read the database before.
+    Dropped { rendered: bool, tiles: usize },
+    /// Couldn't: the source catches up as after a reconnect.
+    Failed(anyhow::Error),
+}
+
+/// The listener LISTENs on on-demand `source`'s channel now. Tiles rendered
+/// before may have read rows changed meanwhile, announced to nobody: they
+/// are dropped, from the store and the tile cache, and a render that read
+/// before stores nothing ([`MbtilesStore::heard`]). Only those: the tiles an
+/// earlier run left (`serve --skip-generate`) stay. Done here, in the
+/// listener, before a notification is read: a request served meanwhile
+/// reads nothing stale.
+async fn drop_unheard(shared: &WorkerShared, source: &LiveSource) -> Heard {
+    let store = source.store.lock().await;
+    let Some(unheard) = store.heard() else {
+        return Heard::Before;
+    };
+    let deleted = if unheard.overflowed {
+        Err(anyhow::anyhow!(
+            "more than {} tiles were rendered",
+            crate::mbtiles::UNHEARD_MAX
+        ))
+    } else {
+        in_transaction(&store, || {
+            for &(z, x, y) in &unheard.tiles {
+                store.delete_tile(z, x, y)?;
+            }
+            Ok(())
+        })
+    };
+    drop(store);
+    // Either way: a render in flight caches nothing under the old generation.
+    let dropped = if deleted.is_ok() {
+        unheard.tiles.as_slice()
+    } else {
+        &[]
+    };
+    if let Some(cache) = &shared.outputs.cache {
+        cache.invalidate(source.name(), dropped.iter().copied());
+    }
+    match deleted {
+        Ok(()) => Heard::Dropped {
+            rendered: unheard.rendered,
+            tiles: unheard.tiles.len(),
+        },
+        Err(e) => Heard::Failed(e),
+    }
+}
+
+/// After [`drop_unheard`], in source `name`'s worker: tell the clients when
+/// it served tiles read before, and start `serve`'s startup pre-build
+/// ([`LiveSource::prebuild_when_heard`]). When the tiles couldn't be dropped
+/// (past [`crate::mbtiles::UNHEARD_MAX`], or an error), the source catches up
+/// as after a reconnect instead.
+async fn hear(
+    shared: &Arc<WorkerShared>,
+    registry: &Registry,
+    name: &str,
+    heard: Heard,
+    catchup: &mut Catchup,
+) {
+    let Some(source) = registry.get(name) else {
+        return;
+    };
+    let prebuild = source.take_prebuild_when_heard();
+    match heard {
+        Heard::Before => {}
+        // What they read was served too, stored or not.
+        Heard::Dropped {
+            rendered: false, ..
+        } => {}
+        Heard::Dropped { tiles, .. } => {
+            info!(
+                "Source '{}': dropped {} tile(s) rendered before the listener LISTENed on {}",
+                name, tiles, source.channel
+            );
+            if let Some(event_tx) = &shared.outputs.event_tx {
+                let _ = event_tx.send(whole_source_changed(&source, tiles));
+            }
+        }
+        // The catch-up's drop restarts the pre-build itself.
+        Heard::Failed(e) => {
+            warn!(
+                "Source '{}': tiles were rendered before the listener LISTENed on {} ({:#}); \
+                 catching up as after a reconnect",
+                name, source.channel, e
+            );
+            start_catch_up(shared, registry, name, catchup, true).await;
+            return;
+        }
+    }
+    if prebuild {
+        crate::memory::spawn_prebuild(&source);
+    }
+}
+
 /// Updates that arrived while a source regenerated, each row and old place
 /// once (each old place has to be redrawn): applying an update reads the
 /// row as it is then, so one application stands for every notification of
@@ -1500,6 +1632,9 @@ async fn regenerate(
                         catchup.reconnected(&source);
                         held.again = true;
                     }
+                    // For an on-demand definition this one replaced: a
+                    // regenerated source has no renders to drop.
+                    Some(Job::Heard(_)) => {}
                     // Removed: finish, and swap nothing in.
                     None => open = false,
                 },

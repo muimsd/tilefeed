@@ -282,10 +282,14 @@ what changed in the gap:
 The order makes it safe: LISTEN first, then the catch-up, so a change committed
 after the reconnect is either seen by the catch-up or announced and applied
 after it. Sources added through the admin API while nothing listened catch up
-too. So does the first connection, when an attempt before it failed; when none
-did, on-demand sources that rendered tiles (or started a pre-build) before it
-drop them all the same, since nothing listened while they were drawn. When a
-source is done, `tilefeed_reconnect_refreshes_total` counts it and
+too. So does the first connection, when an attempt before it failed. When none
+did, an on-demand source that rendered tiles before it drops those, from the
+render cache and the tile cache, since nothing listened while they were drawn,
+and a render still running then doesn't store its tile; it sends SSE clients and
+webhooks an `update_complete` without `areas` if it rendered anything. Only
+those: tiles it didn't render (an earlier run's, under `serve --skip-generate`)
+stay, and nothing else catches up. Past 10,000 such tiles, the source catches up
+as after a reconnect instead. When a source is done, `tilefeed_reconnect_refreshes_total` counts it and
 SSE clients and webhooks get an `update_complete` without `areas` (every
 viewport receives it), or a `generate_complete` for a regeneration.
 
@@ -689,8 +693,9 @@ generation_backend = "on_demand"
   tiles stay empty until the row changes again or the server restarts.
 - **A restart starts over.** Startup generation replaces the file, because the data
   may have changed while nothing was listening. `serve --skip-generate` keeps the
-  tiles already rendered and serves them until the listener first connects, then
-  drops them (rows may have changed in the meantime); it
+  tiles already rendered (they may be stale if rows changed in the meantime) and
+  pre-builds nothing; its first connection drops only the tiles it rendered
+  before it ([After a lost connection](#after-a-lost-connection)). It
   still starts without the database, serves what is stored, and renders once
   PostgreSQL is reachable.
 - **Only `serve` renders.** `watch` and `run` keep the MBTiles consistent by dropping
@@ -698,8 +703,9 @@ generation_backend = "on_demand"
 - With `[updates] listen = false` nothing drops tiles, so a rendered tile stays as it
   was rendered until the next restart.
 - **Low zooms can be pre-built.** `[sources.memory] prebuild_max_zoom` builds
-  zooms `min_zoom` through it as `auto` does (in the background under `serve`) and
-  leaves deeper ones on demand. See
+  zooms `min_zoom` through it as `auto` does (in the background under `serve`,
+  once the listener LISTENs on the source's channel) and leaves deeper ones on
+  demand. See
   [Pre-building an on-demand source](memory-backend.md#pre-building-an-on-demand-source).
 
 ## Watching source files

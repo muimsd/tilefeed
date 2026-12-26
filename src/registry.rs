@@ -69,6 +69,9 @@ pub struct LiveSource {
     /// The source's latest pre-build (`[sources.memory] prebuild_max_zoom`).
     build: StdMutex<Option<Arc<crate::memory::status::BuildStatus>>>,
     retired: AtomicBool,
+    /// Its startup pre-build waits for the listener to LISTEN on its
+    /// channel ([`Self::prebuild_when_heard`]).
+    prebuild_when_heard: AtomicBool,
     /// Declared last: fields drop in order, so the store's connection is
     /// closed before its files are removed.
     cleanup: FileCleanup,
@@ -160,6 +163,7 @@ impl LiveSource {
             stats: SourceStats::default(),
             build: StdMutex::new(None),
             retired: AtomicBool::new(false),
+            prebuild_when_heard: AtomicBool::new(false),
             cleanup: FileCleanup::default(),
         }
     }
@@ -202,6 +206,19 @@ impl LiveSource {
 
     pub fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
+    }
+
+    /// Start its pre-build once the listener LISTENs on its channel, not
+    /// now: a build reading the tables before would miss the changes made
+    /// until then, which nobody announces.
+    pub fn prebuild_when_heard(&self) {
+        self.prebuild_when_heard.store(true, Ordering::Release);
+    }
+
+    /// Whether its pre-build waited for the listener
+    /// ([`Self::prebuild_when_heard`]); only once.
+    pub fn take_prebuild_when_heard(&self) -> bool {
+        self.prebuild_when_heard.swap(false, Ordering::AcqRel)
     }
 
     /// Delete the source's MBTiles files once the last user of this

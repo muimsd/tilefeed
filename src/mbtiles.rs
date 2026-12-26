@@ -129,7 +129,26 @@ pub struct MbtilesStore {
     /// swap in over commits made meanwhile doesn't, when one of them was a
     /// catch-up's ([`Self::note_catch_up_write`]).
     catch_up_writes: std::cell::Cell<u64>,
+    /// Tiles on-demand renders stored before the listener LISTENed on the
+    /// source's channel ([`Self::note_unheard`]); `None` once it has
+    /// ([`Self::heard`]).
+    unheard: std::cell::RefCell<Option<Unheard>>,
 }
+
+/// What on-demand renders did before the listener LISTENed on their
+/// source's channel: they may have read rows changed meanwhile, which
+/// nobody announced.
+#[derive(Debug, Default)]
+pub struct Unheard {
+    /// Whether any started (and served what it read).
+    pub rendered: bool,
+    /// The tiles they stored, at most [`UNHEARD_MAX`]; past it, `overflowed`.
+    pub tiles: Vec<(u8, u32, u32)>,
+    pub overflowed: bool,
+}
+
+/// The most tiles an [`Unheard`] lists.
+pub const UNHEARD_MAX: usize = 10_000;
 
 /// SQL true for a `tiles` row that is a tile of `zooms`: integer
 /// coordinates, in range for its zoom.
@@ -227,6 +246,7 @@ impl MbtilesStore {
             replacements: Default::default(),
             replacement_read_since: Default::default(),
             catch_up_writes: Default::default(),
+            unheard: std::cell::RefCell::new(Some(Unheard::default())),
         })
     }
 
@@ -286,6 +306,7 @@ impl MbtilesStore {
             replacements: Default::default(),
             replacement_read_since: Default::default(),
             catch_up_writes: Default::default(),
+            unheard: std::cell::RefCell::new(Some(Unheard::default())),
         })
     }
 
@@ -360,6 +381,7 @@ impl MbtilesStore {
             replacements: Default::default(),
             replacement_read_since: Default::default(),
             catch_up_writes: Default::default(),
+            unheard: std::cell::RefCell::new(Some(Unheard::default())),
         })
     }
 
@@ -729,6 +751,36 @@ impl MbtilesStore {
         self.catch_up_writes.set(self.catch_up_writes.get() + 1);
     }
 
+    /// An on-demand render is about to read the database: noted until the
+    /// listener LISTENs on the source's channel ([`Self::heard`]).
+    pub fn note_render(&self) {
+        if let Some(unheard) = self.unheard.borrow_mut().as_mut() {
+            unheard.rendered = true;
+        }
+    }
+
+    /// An on-demand render stored tile `(z, x, y)`: listed until the
+    /// listener LISTENs on the source's channel ([`Self::heard`]).
+    pub fn note_unheard(&self, z: u8, x: u32, y: u32) {
+        if let Some(unheard) = self.unheard.borrow_mut().as_mut() {
+            if unheard.tiles.len() < UNHEARD_MAX {
+                unheard.tiles.push((z, x, y));
+            } else {
+                unheard.overflowed = true;
+            }
+        }
+    }
+
+    /// The listener LISTENs on the source's channel now: what on-demand
+    /// renders did before ([`Self::note_render`], [`Self::note_unheard`]),
+    /// once (`None` after). It counts as a commit, so a render that read the database
+    /// before it doesn't store its tile.
+    pub fn heard(&self) -> Option<Unheard> {
+        let unheard = self.unheard.borrow_mut().take()?;
+        self.commits.set(self.commits.get() + 1);
+        Some(unheard)
+    }
+
     /// How many catch-up writes were noted ([`Self::note_catch_up_write`]).
     pub fn catch_up_writes(&self) -> u64 {
         self.catch_up_writes.get()
@@ -793,13 +845,6 @@ impl MbtilesStore {
         Ok(self
             .conn
             .query_row("PRAGMA data_version", [], |row| row.get(0))?)
-    }
-
-    /// Whether it holds any tile.
-    pub fn has_tiles(&self) -> Result<bool> {
-        Ok(self
-            .conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM tiles)", [], |row| row.get(0))?)
     }
 
     /// Count total tiles
