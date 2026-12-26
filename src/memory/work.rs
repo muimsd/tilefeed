@@ -213,7 +213,9 @@ pub(crate) fn open(
 /// have open) gets them through one transaction on its own file, as a
 /// regeneration swaps them in, so open connections see the new tiles and
 /// keep writing to the file served; its WAL is never touched. One that
-/// doesn't is the work file, moved there.
+/// doesn't, or that isn't an MBTiles at all, is the work file, moved there.
+/// A target another connection holds (SQLITE_BUSY) is waited for, tried
+/// again, and then the finish fails: it is never renamed over.
 pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Result<()> {
     store.conn().execute_batch(
         "DROP TABLE IF EXISTS tilefeed_build_units; DROP TABLE IF EXISTS tilefeed_build;",
@@ -223,31 +225,38 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
     drop(store);
     let work_name = work.to_string_lossy().to_string();
     if Path::new(target).exists() {
-        let swapped = MbtilesStore::open(target).and_then(|live| {
-            live.replace_contents_from(&work_name)?;
-            live.checkpoint()
-        });
+        let mut tries = 0;
+        let swapped = loop {
+            let swapped = MbtilesStore::open(target).and_then(|live| {
+                live.conn().busy_timeout(SWAP_BUSY_TIMEOUT)?;
+                live.replace_contents_from(&work_name)?;
+                // Folding the WAL in is a nicety: a reader may hold it back.
+                let _ = live.checkpoint();
+                Ok(())
+            });
+            match swapped {
+                Err(e) if crate::mbtiles::is_busy(&e) && tries < SWAP_TRIES => {
+                    tries += 1;
+                    tracing::info!("{target} is busy ({e:#}); trying the swap again");
+                    std::thread::sleep(SWAP_BUSY_TIMEOUT);
+                }
+                other => break other,
+            }
+        };
         match swapped {
             Ok(()) => {
                 MbtilesStore::remove_files(&work_name);
                 return Ok(());
             }
-            // A file of another layout (Tippecanoe's deduplicated tiles,
-            // a view): replaced whole, with its WAL folded in and empty
-            // rather than removed under another process.
+            // Not an MBTiles, so nothing serves it: replaced whole.
+            Err(e) if crate::mbtiles::is_not_mbtiles(&e) => {
+                tracing::warn!("{target} is not an MBTiles ({e:#}); replacing it");
+                MbtilesStore::remove_files(target);
+            }
             Err(e) => {
-                tracing::warn!(
-                    "Can't swap the new tiles into {target} ({e:#}); replacing the file \
-                     (a process that has it open keeps the old one until it reopens it)"
-                );
-                match MbtilesStore::open(target) {
-                    Ok(live) => {
-                        let _ = live.checkpoint();
-                    }
-                    // Not a database SQLite can open, so not one anything
-                    // has open either.
-                    Err(_) => MbtilesStore::remove_files(target),
-                }
+                return Err(e.context(format!(
+                    "Failed to put the new tiles into {target}; they stay in {work_name}"
+                )))
             }
         }
     } else {
@@ -266,6 +275,15 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
     }
     Ok(())
 }
+
+/// How long a swap into a busy target waits, each of [`SWAP_TRIES`] + 1
+/// times.
+const SWAP_BUSY_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    crate::mbtiles::BUSY_TIMEOUT
+};
+const SWAP_TRIES: u32 = 2;
 
 /// Tiles copied into the live store per transaction.
 const SWAP_BATCH: usize = 2000;
@@ -359,8 +377,9 @@ pub(crate) async fn clean_dir(
         }
         let lock = super::crash::work_lock(&path);
         let _held = lock.lock().await;
-        super::crash::remove_work(&path);
-        removed += 1;
+        if super::crash::remove_unless_in_use(&path, true) == super::crash::Removal::Removed {
+            removed += 1;
+        }
     }
     // Journals whose work file is gone (a disabled pre-build) go too.
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -502,6 +521,33 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_generation_never_replaces_a_file_another_connection_holds() {
+        let d = dir("finish-busy");
+        let work = d.join("out.mbtiles.build");
+        let target = d.join("out.mbtiles");
+        let path = target.to_string_lossy().to_string();
+        MbtilesStore::create(&path)
+            .unwrap()
+            .put_tile(0, 0, 0, b"old")
+            .unwrap();
+        // Another process, mid-write.
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE tiles SET tile_data = CAST('theirs' AS BLOB);")
+            .unwrap();
+        let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+        store.put_tile(0, 0, 0, b"new").unwrap();
+        let e = finish_into(store, &work, &path).unwrap_err();
+        assert!(crate::mbtiles::is_busy(&e), "{e:#}");
+        // The tiles wait in the work file; the file served is the same.
+        assert!(work.exists());
+        writer.execute_batch("COMMIT").unwrap();
+        let same = MbtilesStore::open(&path).unwrap();
+        assert_eq!(same.get_tile(0, 0, 0).unwrap().unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_finished_generation_goes_into_a_file_a_server_has_open() {
         let d = dir("finish-live");
         let work = d.join("out.mbtiles.build");
@@ -560,6 +606,34 @@ mod tests {
         assert_eq!(live.get_tile(1, 0, 0).unwrap().unwrap(), b"rendered");
         assert!(live.get_tile(1, 1, 0).unwrap().is_none(), "dirty");
         assert_eq!(live.get_tile(1, 0, 1).unwrap().unwrap(), b"built");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_swap_commit_leaves_the_live_store_writable() {
+        let d = dir("swap-fail");
+        let (work, _) = open(&d.join("w.prebuild"), "fp", "s", "d", false).unwrap();
+        work.put_tile(1, 0, 0, b"built").unwrap();
+        let live = MbtilesStore::create(&d.join("live.mbtiles").to_string_lossy()).unwrap();
+        // Make the commit fail: each tile inserted adds a row whose deferred
+        // foreign key is checked only at COMMIT, and fails.
+        live.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child (id INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER failing AFTER INSERT ON tiles BEGIN INSERT INTO child VALUES (42); END;",
+            )
+            .unwrap();
+        let live = tokio::sync::Mutex::new(live);
+        let status = BuildStatus::new(0, 1);
+        let e = swap_into(&work, &live, &status).unwrap_err();
+        assert!(format!("{e:#}").contains("FOREIGN KEY"), "{e:#}");
+        let live = live.into_inner();
+        assert!(live.conn().is_autocommit(), "left inside the transaction");
+        live.conn().execute_batch("DROP TRIGGER failing").unwrap();
+        live.put_tile(2, 0, 0, b"update").unwrap();
+        assert!(live.get_tile(1, 0, 0).unwrap().is_none(), "rolled back");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

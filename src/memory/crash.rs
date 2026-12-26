@@ -221,6 +221,111 @@ pub(crate) fn work_lock(work: &Path) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(work.to_path_buf()).or_default().clone()
 }
 
+/// A work file held by this process, across processes: an exclusive
+/// `flock` on `<work>.lock`, held for the life of a build, so another
+/// tilefeed process neither builds into the same work file nor deletes it
+/// (or reads its running attempt as a crash). The lock file goes when the
+/// lock does. Unix only; elsewhere it always succeeds.
+pub(crate) struct OsLock {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+pub(crate) fn lock_path(work: &Path) -> PathBuf {
+    let mut p = work.as_os_str().to_owned();
+    p.push(".lock");
+    PathBuf::from(p)
+}
+
+impl OsLock {
+    /// The lock of `work`, or `None` while another process holds it.
+    #[cfg(unix)]
+    pub fn try_acquire(work: &Path) -> std::io::Result<Option<OsLock>> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        let path = lock_path(work);
+        loop {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            // SAFETY: flock on a file descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+            // The holder before us may have removed the file as it let go,
+            // and another process made a new one: a lock on the old one
+            // holds nothing.
+            let ours = file.metadata()?;
+            match std::fs::metadata(&path) {
+                Ok(now) if now.ino() == ours.ino() && now.dev() == ours.dev() => {
+                    return Ok(Some(OsLock { path, _file: file }));
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn try_acquire(_: &Path) -> std::io::Result<Option<OsLock>> {
+        Ok(Some(OsLock {}))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OsLock {
+    fn drop(&mut self) {
+        // Still holding it: nobody can be relying on this file.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What [`remove_unless_in_use`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Removed,
+    Absent,
+    /// Another process holds it.
+    InUse,
+}
+
+/// Delete `work` and its SQLite companions (and its journal too, with
+/// `journal`), unless another process holds it.
+pub(crate) fn remove_unless_in_use(work: &Path, journal: bool) -> Removal {
+    let lock = match OsLock::try_acquire(work) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Removal::InUse,
+        // No lock file can be made there: neither can a work file, so
+        // nothing builds there.
+        Err(_) => {
+            if !work.exists() {
+                return Removal::Absent;
+            }
+            return Removal::InUse;
+        }
+    };
+    let existed = work.exists();
+    if journal {
+        remove_work(work);
+    } else {
+        remove_work_file(work);
+    }
+    drop(lock);
+    if existed {
+        Removal::Removed
+    } else {
+        Removal::Absent
+    }
+}
+
 /// Exponential backoff before an attempt that follows `crashes` crashes:
 /// `base`, doubling with each crash after the first, at most ten minutes.
 pub(crate) fn backoff_for(base: Duration, crashes: u32) -> Duration {
@@ -291,6 +396,7 @@ impl Journal {
                 ..Default::default()
             },
         };
+        let crashed = record.state == State::Running && record.attempt > 0;
         match record.state {
             State::Running if record.attempt > 0 => {
                 record.crashes += 1;
@@ -314,6 +420,12 @@ impl Journal {
             prebuild,
             running: false,
         };
+        // Counted once: an attempt cancelled before it begins (at shutdown,
+        // in its backoff or waiting for a build slot) writes nothing, and
+        // the next start would count the same crash again.
+        if crashed {
+            journal.write();
+        }
         journal.publish();
         journal
     }
@@ -538,6 +650,27 @@ mod tests {
         assert_eq!(Journal::open("s", "def", &work, true).step(), Step::Full);
         reset(&work);
         assert_eq!(Journal::open("s", "abc", &work, true).step(), Step::Full);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_crash_is_counted_once_when_the_next_attempt_never_begins() {
+        let d = dir("once");
+        let work = d.join("w.build");
+        let status = BuildStatus::new(0, 4);
+        let mut j = Journal::open("s", "f", &work, false);
+        j.begin(4, 0, &status);
+        std::mem::forget(j); // killed
+                             // Restarted, and stopped (or cancelled) before beginning: twice.
+        for _ in 0..2 {
+            let j = Journal::open("s", "f", &work, false);
+            assert_eq!((j.crashes(), j.step()), (1, Step::FewerJobs));
+            // The crash is in the journal, so no later start finds the
+            // attempt still running and counts (and logs) it again.
+            let stored: Record =
+                serde_json::from_slice(&std::fs::read(journal_path(&work)).unwrap()).unwrap();
+            assert_eq!((stored.state, stored.crashes), (State::Crashed, 1));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

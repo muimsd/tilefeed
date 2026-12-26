@@ -153,6 +153,9 @@ pub(crate) mod test {
         /// kind only, if given).
         pub fail_after_units: Option<usize>,
         pub fail_after_kind: Option<&'static str>,
+        /// Panic in the build's walk (outside any tile's job), this many
+        /// times.
+        pub panic_walk_times: u32,
     }
 
     static OVERRIDES: Mutex<Option<HashMap<String, Override>>> = Mutex::new(None);
@@ -194,6 +197,19 @@ pub(crate) mod test {
         };
         if o.panic_tile == Some(tile) && o.panic_times > 0 {
             o.panic_times -= 1;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the walk panics now (counting it).
+    pub(crate) fn walk_panics(source: &SourceConfig) -> bool {
+        let mut map = OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(o) = map.as_mut().and_then(|m| m.get_mut(&source.name)) else {
+            return false;
+        };
+        if o.panic_walk_times > 0 {
+            o.panic_walk_times -= 1;
             return true;
         }
         false
@@ -248,6 +264,10 @@ pub(crate) mod test {
     }
 
     pub(crate) fn should_panic(_: &SourceConfig, _: crate::tiles::TileCoord) -> bool {
+        false
+    }
+
+    pub(crate) fn walk_panics(_: &SourceConfig) -> bool {
         false
     }
 

@@ -32,7 +32,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
-use updater::start_listener;
+use updater::start_listener_until;
 
 #[derive(Parser)]
 #[command(
@@ -378,11 +378,25 @@ async fn check_left_open(
         if !mbtiles::MbtilesStore::left_open(path) {
             continue;
         }
+        // Its WAL is there because it's in use (a cron `generate`, another
+        // `serve`), not left behind.
+        if mbtiles::MbtilesStore::open_elsewhere(path) {
+            info!(
+                "Source '{}': {} is open in another process; not checking it",
+                source.name, path
+            );
+            continue;
+        }
         let checked = mbtiles::MbtilesStore::open(path).and_then(|s| s.check_integrity());
         match checked {
             Ok(()) => info!(
                 "Source '{}': {} was not closed cleanly; checked, it is sound",
                 source.name, path
+            ),
+            // Busy or unreadable is no sign of damage: never deleted for it.
+            Err(e) if !mbtiles::is_damaged(&e) => warn!(
+                "Source '{}': can't check {}, which was not closed cleanly ({:#}); leaving it as it is",
+                source.name, path, e
             ),
             Err(e) => {
                 warn!(
@@ -634,7 +648,12 @@ async fn watch_updates(
     };
     let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
     let mut listener_task = if config.updates.listen_enabled() {
-        tokio::spawn(start_listener(config.clone(), registry, outputs))
+        tokio::spawn(start_listener_until(
+            config.clone(),
+            registry,
+            outputs,
+            Some(shutdown::subscribe()),
+        ))
     } else {
         tokio::spawn(std::future::pending::<Result<()>>())
     };
@@ -648,8 +667,7 @@ async fn watch_updates(
         }
         _ = shutdown::requested() => {
             memory::crash::stop_all();
-            listener_task.abort();
-            let _ = listener_task.await;
+            finish_updates(&mut listener_task).await;
             info!("Incremental watcher shut down");
         }
     }
@@ -728,7 +746,12 @@ async fn serve_and_watch(
     };
     let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
     let mut listener_task = if config.updates.listen_enabled() {
-        tokio::spawn(start_listener(config.clone(), registry.clone(), outputs))
+        tokio::spawn(start_listener_until(
+            config.clone(),
+            registry.clone(),
+            outputs,
+            Some(shutdown::subscribe()),
+        ))
     } else {
         if config.watches_files() {
             info!("[updates] listen = false: watching only the sources' watch_files");
@@ -778,10 +801,9 @@ async fn serve_and_watch(
         _ = shutdown::requested() => {
             // Pre-builds stop and keep their work files for the next start.
             memory::crash::stop_all();
-            listener_task.abort();
+            finish_updates(&mut listener_task).await;
             server_task.abort();
             admin_task.abort();
-            let _ = listener_task.await;
             let _ = server_task.await;
             let _ = admin_task.await;
             info!("Server and watcher shut down");
@@ -795,6 +817,28 @@ async fn serve_and_watch(
     }
 
     Ok(())
+}
+
+/// How long shutdown waits for the updater to apply the low-zoom changes it
+/// holds back: less than the 10 seconds `docker stop` (and most process
+/// managers) give before SIGKILL.
+const UPDATES_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// At shutdown: let the listener (which sees the flag too) apply what it
+/// holds back, for at most [`UPDATES_GRACE`], then stop it.
+async fn finish_updates(listener: &mut tokio::task::JoinHandle<Result<()>>) {
+    if tokio::time::timeout(UPDATES_GRACE, &mut *listener)
+        .await
+        .is_err()
+    {
+        warn!(
+            "Held-back low-zoom updates were not applied within {}s; stopping without them \
+             (those tiles are redrawn at the next change there, or the next generation)",
+            UPDATES_GRACE.as_secs()
+        );
+        listener.abort();
+        let _ = (&mut *listener).await;
+    }
 }
 
 /// The task polling `watch_files`; one that never ends when no source has
@@ -931,6 +975,47 @@ mod tests {
         // `watch` never generated in the first place, so the flag would be a lie
         assert!(Cli::try_parse_from(["tilefeed", "watch", "--skip-generate"]).is_err());
         assert!(Cli::try_parse_from(["tilefeed", "generate", "--skip-generate"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_a_busy_file_left_open_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("tilefeed-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.mbtiles");
+        // Another process mid-write, in rollback-journal mode: its journal
+        // is beside the file, and it holds the file exclusively.
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE metadata (name TEXT, value TEXT);
+                 INSERT INTO metadata VALUES ('name', 'theirs');
+                 CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+                 INSERT INTO tiles VALUES (0, 0, 0, x'01');
+                 BEGIN EXCLUSIVE;
+                 INSERT INTO tiles VALUES (1, 0, 0, x'02');",
+            )
+            .unwrap();
+        assert!(mbtiles::MbtilesStore::left_open(&path.to_string_lossy()));
+        let toml = format!(
+            "[database]\nhost = \"127.0.0.1\"\nport = 1\nuser = \"u\"\npassword = \"\"\ndbname = \"d\"\n\
+             [[sources]]\nname = \"busy\"\nmbtiles_path = {:?}\nmin_zoom = 0\nmax_zoom = 2\n\
+             [[sources.layers]]\nname = \"l\"\ntable = \"l\"\n",
+            path.to_string_lossy()
+        );
+        std::fs::write(dir.join("config.toml"), toml).unwrap();
+        let config = config::load_config(&dir.join("config.toml").to_string_lossy()).unwrap();
+        let reader = postgis::PostgisReader::lazy(&config.database).unwrap();
+        // Busy is not damage: not deleted, not regenerated.
+        check_left_open(&config, &reader).await.unwrap();
+        writer.execute_batch("COMMIT").unwrap();
+        let tiles: i64 = writer
+            .query_row("SELECT COUNT(*) FROM tiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tiles, 2);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

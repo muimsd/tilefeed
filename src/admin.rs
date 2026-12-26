@@ -304,11 +304,30 @@ fn build_admin_with_token(
     let builds = cache_dir.join(BUILDS_DIR);
     std::fs::create_dir_all(&builds)
         .with_context(|| format!("Can't create {}", builds.display()))?;
+    // Work files (with their SQLite companions); not the journals, nor one
+    // another tilefeed process sharing this cache_dir is building into.
     let mut stale = 0;
     for entry in std::fs::read_dir(&builds)?.flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|e| e != "json") && std::fs::remove_file(&path).is_ok() {
-            stale += 1;
+        let name = path.to_string_lossy().to_string();
+        if name.ends_with(".prebuild") {
+            match crate::memory::crash::remove_unless_in_use(&path, false) {
+                crate::memory::crash::Removal::Removed => stale += 1,
+                crate::memory::crash::Removal::InUse => info!(
+                    "Leaving {}, which another tilefeed process is building into",
+                    path.display()
+                ),
+                crate::memory::crash::Removal::Absent => {}
+            }
+        } else if let Some(work) = ["-wal", "-shm", "-journal"]
+            .iter()
+            .find_map(|s| name.strip_suffix(s))
+            .filter(|w| w.ends_with(".prebuild"))
+        {
+            // Companions of a work file that's gone.
+            if !Path::new(work).exists() && std::fs::remove_file(&path).is_ok() {
+                stale += 1;
+            }
         }
     }
     if stale > 0 {

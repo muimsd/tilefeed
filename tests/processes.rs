@@ -1,7 +1,8 @@
-//! The `tilefeed` binary stops cleanly and promptly on SIGINT and SIGTERM
-//! at every step of startup, and `generate` stopped that way doesn't exit
-//! as if it had finished. Needs PostGIS, as the PostGIS unit tests do:
-//! `TILEFEED_TEST_PG="host=… port=… user=… dbname=…"`.
+//! The `tilefeed` binary as a process among others: it stops cleanly and
+//! promptly on SIGINT and SIGTERM at every step of startup (and `generate`
+//! stopped that way doesn't exit as if it had finished), and it leaves alone
+//! the files another process has open. Needs PostGIS, as the PostGIS unit
+//! tests do: `TILEFEED_TEST_PG="host=… port=… user=… dbname=…"`.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -195,4 +196,42 @@ async fn a_signal_during_the_startup_checks_stops_the_process_cleanly() {
         "{}",
         log(&dir)
     );
+}
+
+#[tokio::test]
+async fn a_file_another_process_has_open_is_neither_checked_nor_regenerated() {
+    let Some((dir, database)) = setup("it_pr_open").await else {
+        return;
+    };
+    let config = database + &source("it_pr_open", &dir, false);
+    // Another process's `generate`, mid-way: tiles, no metadata yet, and
+    // its WAL beside the file, as if a crash had left it.
+    let path = dir.join("out.mbtiles");
+    let theirs = rusqlite::Connection::open(&path).unwrap();
+    theirs
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE metadata (name TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (name));
+             CREATE TABLE tiles (zoom_level INTEGER NOT NULL, tile_column INTEGER NOT NULL,
+                 tile_row INTEGER NOT NULL, tile_data BLOB, UNIQUE (zoom_level, tile_column, tile_row));
+             INSERT INTO tiles VALUES (0, 0, 0, x'01');",
+        )
+        .unwrap();
+    assert!(dir.join("out.mbtiles-wal").exists());
+    let mut child = start(&dir, &config, &["watch"]);
+    wait_for(&mut child, &dir, "Watching PostgreSQL notifications");
+    assert_eq!(stop(child, &dir, "TERM"), Some(0), "{}", log(&dir));
+    // The file at that path is still theirs.
+    let now = rusqlite::Connection::open(&path).unwrap();
+    let count = |table: &str| -> i64 {
+        now.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!((count("metadata"), count("tiles")), (0, 1));
+    assert!(
+        log(&dir).contains("is open in another process"),
+        "{}",
+        log(&dir)
+    );
+    drop(theirs);
 }

@@ -339,6 +339,10 @@ starts the wait, and every change arriving meanwhile is applied with it. The
 deeper zooms update with each batch as usual. A failed low-zoom re-render is
 retried (after 1, 2 and 4 s), so a low-zoom tile is at most one debounce
 behind. `low_zoom_debounce_ms = 0` re-renders them with every batch.
+Shutting down applies the changes held back at once rather than dropping
+them (waiting at most 8 seconds; past that they are logged as not applied,
+and those tiles are redrawn by the next change there or the next
+generation). A source replaced meanwhile gets them too.
 
 ## Crashes and recovery
 
@@ -354,9 +358,20 @@ a [watched file's](configuration.md#watching-source-files) regeneration does, so
 `watch` that has the file open sees the new tiles at once (and clears its
 cache, as for any write by another process) and keeps writing its updates
 to the file it serves; the work file is then deleted. When there is no
-output yet, the work file is renamed to it. The swap writes the tiles once
-more, through the output's WAL, so it needs that much free disk for a
-moment. A pre-build writes `<mbtiles_path>.prebuild`
+output yet, or the output isn't an MBTiles at all, the work file is renamed
+to it. The swap writes the tiles once more, through the output's WAL, so it
+needs that much free disk for a moment. An output another connection is
+writing to (SQLITE_BUSY) is waited for (5 seconds, three times); then the
+generation fails, its tiles left in the work file, rather than replace a
+file that is in use.
+
+**Another process.** A build holds an advisory lock (`flock`, on
+`<work file>.lock`, removed with the lock) for as long as it runs. Another
+tilefeed process neither deletes that work file (at startup, or cleaning
+up) nor builds into it: a second build into the same work file (the same
+config file source, or admin source and definition) fails with `another tilefeed process is building '…' into …`, and its
+running attempt is not taken for a crash. Unix only; elsewhere, don't run
+two builds of one source at once. A pre-build writes `<mbtiles_path>.prebuild`
 (a config file source) or `<cache_dir>/builds/<id>-<fingerprint>.prebuild`
 (an [admin](admin-api.md) source) and is copied into the render cache once
 complete (see [Pre-building](#pre-building-an-on-demand-source)). With the
@@ -394,13 +409,16 @@ build starts over. Pre-builds never resume another run's work file.
 **Crash journal.** Each attempt is recorded in `<work file>.json` before it
 starts (source, fingerprint, work file, jobs, budget, attempt number,
 crashes so far) and marked when it ends. If the next attempt finds the
-journal still saying `running`, the process died mid-build; it logs
+journal still saying `running` (and holds the work file's lock, so no other
+process is running it), the process died mid-build; it logs
 
 ```
 Previous build of 'parcels' did not finish (attempt 1, 1 crash(es) in a row); stepping down to half the jobs
 ```
 
-and steps down, one step per crash in a row:
+and records the crash at once, so it's counted once even if this attempt
+never begins (stopped while it waits), and steps down, one step per crash
+in a row:
 
 | Crashes in a row | Next attempt |
 |---|---|
@@ -444,15 +462,22 @@ rendered again, and if it panics again, left out (an on-demand request
 renders it later); the tiles below it are cut all the same. Each is logged and counted
 (`tilefeed_memory_tile_panics_total{outcome}`); the build and the process go
 on. A panic elsewhere in an attempt is recorded as a crash and the next
-attempt runs a step down (at most six times in one process). A panic while
+attempt runs a step down (at most six times in one process): in walking the
+tiles, in the thread writing them, or rendering a tile on its own outside
+its retries. A panic while
 answering a tile request answers that request `500` and is counted in
 `tilefeed_tile_request_panics_total`.
 
 **Files a crash left.** At startup, `serve`, `watch` and `run` check every
 MBTiles whose WAL or rollback journal is still beside it (so it wasn't
 closed cleanly): opening it replays the WAL, then `PRAGMA quick_check` and
-its metadata are checked. One that fails is removed and generated again (an
-on-demand source's prepared afresh). A PMTiles export writes
+its metadata are checked. One that fails those checks (or isn't a database,
+or has no `tiles` table) is removed and generated again (an on-demand
+source's prepared afresh). One that can't be checked (another connection
+holds it: SQLITE_BUSY; unreadable) is left as it is, with a warning. One
+another process has open (a WAL connection's lock on its `-shm`, or a lock
+on the database; Unix only) has its WAL there because it's in use, and
+isn't checked. A PMTiles export writes
 `<output>.partial` and renames it over the output once verified; a
 leftover `.partial` or `.tiles-staging` file is removed by the next export
 to that output.

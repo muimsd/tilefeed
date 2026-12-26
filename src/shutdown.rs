@@ -98,6 +98,11 @@ pub fn is_requested() -> bool {
     *flag().borrow()
 }
 
+/// The flag, for a task that winds down by itself when it turns true.
+pub fn subscribe() -> watch::Receiver<bool> {
+    flag().subscribe()
+}
+
 /// Resolves once stopping was asked for (at once if it already was).
 pub async fn requested() {
     let mut rx = flag().subscribe();

@@ -2689,6 +2689,9 @@ table = "long_lines"
         FROM generate_series(2000, 41999) i;
         CREATE TABLE long_lines (id int PRIMARY KEY, geom geometry(LineString, 4326));
         INSERT INTO long_lines VALUES (1, ST_MakeLine(ST_Point({}, {}, 4326), ST_Point({}, {}, 4326)));
+        -- A place without a polygon, labelled outside all the other data:
+        -- its label point is drawn, so the extent has it on every path.
+        INSERT INTO places VALUES (100, 'label only', NULL, ST_Point(5.6, 52.1, 4326));
         -- Tile by tile, each tile is a query.
         CREATE INDEX ON pois USING gist (geom); CREATE INDEX ON roads USING gist (geom);
         CREATE INDEX ON parks USING gist (geom); CREATE INDEX ON places USING gist (geom);
@@ -2752,6 +2755,15 @@ table = "long_lines"
     let native_all = renamed(all_features(&db.store(0)), "it_au_native");
     let native = without(&native_all, "it_meq_long", 1);
     assert!(native.len() > 50, "{} tiles", native.len());
+    // (Thinned out above its layer's max zoom.)
+    assert_eq!(
+        tiles_with(&native, "it_meq_places_labels", 100)
+            .into_iter()
+            .map(|t| t.0)
+            .collect::<Vec<_>>(),
+        [12],
+        "the label-only place"
+    );
     let memory_all = renamed(all_features(&db.store(1)), "it_au_memory");
     // The segment: in the tiles it crosses as drawn, which aren't all those
     // its line in degrees crosses (the native backend's, which PostGIS tests).
@@ -3461,6 +3473,80 @@ reduce_low_zooms = false
     listener.abort();
 }
 
+/// Shutting down applies the low-zoom changes held back, rather than
+/// losing them.
+#[tokio::test]
+async fn shutdown_applies_the_held_back_low_zooms() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_mem_stop",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_mst_parks');",
+            square(PARIS.0, PARIS.1, 0.02)
+        ),
+        r#"
+[[sources]]
+name = "it_mem_stop"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 3
+max_zoom = 6
+generation_backend = "memory"
+
+[[sources.layers]]
+name = "it_mst_parks"
+schema = "it_mem_stop"
+table = "parks"
+reduce_low_zooms = false
+"#,
+        // Held back far longer than the test runs.
+        "low_zoom_max = 4\nlow_zoom_debounce_ms = 600000",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let name = |z: u8| {
+        let store = store.clone();
+        async move {
+            layers_at(&*store.lock().await, PARIS.0, PARIS.1, z)["it_mst_parks"][0]["name"].clone()
+        }
+    };
+    let mut stores = HashMap::new();
+    stores.insert("it_mem_stop".to_string(), store.clone());
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let listener = tokio::spawn(crate::updater::start_listener_until(
+        Arc::new(db.config.clone()),
+        crate::registry::tests::registry_for(&db.config, stores),
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+        Some(stopped),
+    ));
+    first_update(
+        &db,
+        &mut rx,
+        "UPDATE parks SET name = 'Jardin' WHERE id = 1",
+    )
+    .await;
+    assert_eq!(name(5).await, "Jardin");
+    assert_eq!(name(4).await, "Luxembourg", "held back");
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(20), listener)
+        .await
+        .expect("the listener stops")
+        .unwrap()
+        .unwrap();
+    assert_eq!(name(3).await, "Jardin");
+    assert_eq!(name(4).await, "Jardin");
+}
+
 /// A source replaced (a PUT) while its held-back low zooms are applied:
 /// they are applied to the new definition too.
 #[tokio::test]
@@ -4160,6 +4246,63 @@ table = "parks"
 /// rendered on its own; tile by tile, tried again, then left out. The
 /// build and the process go on. A panic answering a tile request answers
 /// that request 500.
+#[tokio::test]
+async fn a_panicking_walk_is_a_crash_the_build_recovers_from() {
+    use crate::memory::plan::{test::set, test::Override};
+    use crate::memory::status::{BuildStatus, Phase};
+    let Some(db) = TestDb::new(
+        "it_walk_panic",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_walk_panic"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "memory"
+
+[[sources.layers]]
+name = "it_wp_parks"
+schema = "it_walk_panic"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    // Outside any tile's job: on the cutting task's own thread.
+    set(
+        "it_walk_panic",
+        Override {
+            panic_walk_times: 1,
+            ..Override::default()
+        },
+    );
+    let source = &db.config.sources[0];
+    let reader = db.reader().await;
+    let status = Arc::new(BuildStatus::new(10, 12));
+    crate::memory::build::generate_auto_into(
+        source,
+        &reader,
+        status.clone(),
+        crate::memory::Start::default(),
+    )
+    .await
+    .expect("a crash the build retries, not a failure");
+    let view = status.view();
+    assert_eq!(view.state, Phase::Done);
+    assert_eq!(view.recovery.panics, 1);
+    assert_eq!(
+        layers_at(&db.store(0), PARIS.0, PARIS.1, 12)["it_wp_parks"][0]["name"],
+        "Luxembourg"
+    );
+}
+
 #[tokio::test]
 async fn a_panicking_tile_job_leaves_the_build_alive() {
     use crate::memory::plan::{test::set, test::Override};

@@ -93,6 +93,10 @@ assets = [
     { source = "README.md", dest = "/usr/share/doc/tilefeed/README.md", mode = "0644" },
 ]
 
+[target.'cfg(unix)'.dependencies]
+# flock and fcntl: whether another process holds a work file or an MBTiles.
+libc = "0.2"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 cargo-husky = { version = "1", default-features = false, features = ["precommit-hook", "run-cargo-fmt"] }

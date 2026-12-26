@@ -283,6 +283,9 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
                     status.start_zoom(z);
                 }
                 let plan = ZoomPlan::new(w.source, w.store, z);
+                if plan::test::walk_panics(w.source) {
+                    panic!("test panic in the walk at zoom {z}");
+                }
                 if w.whole && w.done.contains(&z) {
                     // Cut before a crash: only where to go next is needed.
                     status.check_cancelled()?;
@@ -446,7 +449,7 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
             Ok(stats)
         })();
         drop(tx);
-        let written = writer.join().expect("the tile writer does not panic");
+        let written = writer_result(writer.join());
         // The writer's error says why it stopped; the walk's only that it did.
         written.and(walked)
     })
@@ -495,7 +498,13 @@ async fn cut_blocking(
         stats.map(|s| (s, budget, jobs))
     })
     .await
-    .context("the build's cutting task failed")?
+    .map_err(|e| {
+        if e.is_panic() {
+            Panicked::from_join("the build's cutting", e)
+        } else {
+            anyhow::Error::new(e).context("the build's cutting task failed")
+        }
+    })?
 }
 
 fn is_over_budget(e: &anyhow::Error) -> bool {
@@ -622,8 +631,29 @@ pub(crate) struct Panicked(String);
 
 impl std::fmt::Display for Panicked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cutting the tile panicked: {}", self.0)
+        f.write_str(&self.0)
     }
+}
+
+impl Panicked {
+    fn from_join(what: &str, e: tokio::task::JoinError) -> anyhow::Error {
+        Panicked(format!(
+            "{what} panicked: {}",
+            panic_message(&e.into_panic())
+        ))
+        .into()
+    }
+}
+
+/// The result of the tile writer's thread: its panic is the build's.
+fn writer_result(joined: std::thread::Result<Result<()>>) -> Result<()> {
+    joined.unwrap_or_else(|panic| {
+        Err(Panicked(format!(
+            "the tile writer panicked: {}",
+            panic_message(&panic)
+        ))
+        .into())
+    })
 }
 
 impl std::error::Error for Panicked {}
@@ -671,6 +701,21 @@ async fn drive(
     let _held = tokio::select! {
         held = lock.lock_owned() => held,
         _ = wait_cancelled(status) => return Err(Cancelled.into()),
+    };
+    // And so does another process's: its journal says running because it
+    // is, and its work file is its own.
+    let _os_lock = match crash::OsLock::try_acquire(&work) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => anyhow::bail!(
+            "another tilefeed process is building '{name}' into {}; not starting a second build of it",
+            work.display()
+        ),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!(
+                "Can't lock {}",
+                crash::lock_path(&work).display()
+            )))
+        }
     };
     if start.reset {
         // Holding the lock: no attempt of this file records itself after.
@@ -1775,10 +1820,7 @@ async fn render(
     .await;
     let cut = match cutting {
         Ok(cut) => cut?,
-        Err(e) if e.is_panic() => {
-            let message = panic_message(&e.into_panic());
-            return Err(Panicked(message).into());
-        }
+        Err(e) if e.is_panic() => return Err(Panicked::from_join("cutting the tile", e)),
         Err(e) => return Err(e).context("the tile's cutting task failed"),
     };
     if cut.dropped > 0 {
@@ -1845,7 +1887,14 @@ pub(crate) fn prebuild_work(source: &SourceConfig) -> Option<std::path::PathBuf>
 /// its work file and journal.
 pub(crate) fn remove_build_work(source: &SourceConfig) {
     let fingerprint = crash::fingerprint(source, "build", (source.min_zoom, source.max_zoom));
-    crash::remove_work(&crash::work_path(source, "build", &fingerprint));
+    let work = crash::work_path(source, "build", &fingerprint);
+    if crash::remove_unless_in_use(&work, true) == crash::Removal::InUse {
+        info!(
+            "Source '{}': leaving {}, which another process is building into",
+            source.name,
+            work.display()
+        );
+    }
 }
 
 /// At startup: delete the work files an earlier run left for config source
@@ -1869,7 +1918,15 @@ pub(crate) fn remove_stale_work(source: &SourceConfig, keep_builds: bool) {
         works.push(crash::work_path(source, "build", &fingerprint));
     }
     for work in works {
-        if crash::remove_work_file(&work) {
+        let removal = crash::remove_unless_in_use(&work, false);
+        if removal == crash::Removal::InUse {
+            info!(
+                "Source '{}': leaving the work file {}, which another tilefeed process is building into",
+                source.name,
+                work.display()
+            );
+        }
+        if removal == crash::Removal::Removed {
             info!(
                 "Source '{}': removed the work file {} an earlier run left; building afresh \
                  (`generate --resume` resumes a generation's, if the data hasn't changed since)",
@@ -1884,7 +1941,12 @@ pub(crate) fn remove_stale_work(source: &SourceConfig, keep_builds: bool) {
 pub(crate) async fn discard_work(work: std::path::PathBuf) {
     let lock = crash::work_lock(&work);
     let _held = lock.lock().await;
-    crash::remove_work(&work);
+    if crash::remove_unless_in_use(&work, true) == crash::Removal::InUse {
+        info!(
+            "Leaving {}, which another tilefeed process is building into",
+            work.display()
+        );
+    }
 }
 
 /// Start an on-demand source's pre-build over after an admin reset: its
@@ -1902,6 +1964,89 @@ pub(crate) fn reset_prebuild(live: &Arc<crate::registry::LiveSource>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `memory` source generating into `dir`, on a database that refuses
+    /// connections.
+    fn generated(dir: &std::path::Path) -> (SourceConfig, PostgisReader) {
+        let toml = format!(
+            "name = \"t\"\nmbtiles_path = {:?}\nmin_zoom = 0\nmax_zoom = 4\n\
+             generation_backend = \"memory\"\n[[layers]]\nname = \"l\"\ntable = \"l\"\n",
+            dir.join("out.mbtiles").to_string_lossy()
+        );
+        let source: SourceConfig = config::Config::builder()
+            .add_source(config::File::from_str(&toml, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        let db = crate::config::DatabaseConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "u".into(),
+            password: String::new(),
+            dbname: "d".into(),
+            pool_size: Some(1),
+            sslmode: crate::config::SslMode::Disable,
+            sslrootcert: None,
+        };
+        (source, PostgisReader::lazy(&db).unwrap())
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("tilefeed-build-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn a_work_file_another_process_holds_is_left_alone() {
+        let d = temp_dir("held");
+        let (source, reader) = generated(&d);
+        let fingerprint = crash::fingerprint(&source, "build", (0, 4));
+        let work = crash::work_path(&source, "build", &fingerprint);
+        // Another process's build, running: its work file and its journal.
+        std::fs::write(&work, b"theirs").unwrap();
+        let mut theirs = Journal::open("t", &fingerprint, &work, false);
+        theirs.begin(4, 0, &BuildStatus::new(0, 4));
+        std::mem::forget(theirs);
+        // (An flock is held per open file: one taken here holds off this
+        // process too, as it would another.)
+        let held = crash::OsLock::try_acquire(&work)
+            .unwrap()
+            .expect("the lock");
+
+        // A start doesn't delete it...
+        remove_stale_work(&source, false);
+        remove_build_work(&source);
+        discard_work(work.clone()).await;
+        assert_eq!(std::fs::read(&work).unwrap(), b"theirs");
+        // ...nor does a build start into it and count its attempt a crash.
+        let e = generate(&source, &reader, None, Start::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("another tilefeed process"),
+            "{e:#}"
+        );
+        let stored: crash::Record =
+            serde_json::from_slice(&std::fs::read(crash::journal_path(&work)).unwrap()).unwrap();
+        assert_eq!((stored.state, stored.crashes), (crash::State::Running, 0));
+
+        drop(held);
+        assert!(!crash::lock_path(&work).exists());
+        remove_stale_work(&source, false);
+        assert!(!work.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_writer_panic_is_a_panic_of_the_build() {
+        let joined = std::thread::spawn(|| -> Result<()> { panic!("disk on fire") }).join();
+        let e = writer_result(joined).unwrap_err();
+        assert!(is_panicked(&e), "{e:#}");
+        assert!(format!("{e:#}").contains("disk on fire"), "{e:#}");
+    }
 
     #[test]
     fn chunks_load_their_tile_and_its_buffer() {

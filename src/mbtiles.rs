@@ -28,6 +28,88 @@ fn immutable_uri(path: &str) -> String {
     format!("file:{}?immutable=1", escaped)
 }
 
+/// How long a statement waits on another connection's lock (another
+/// process with the file open, most likely) before failing with
+/// SQLITE_BUSY. (rusqlite's default, made explicit.)
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// An MBTiles path holds something else: not a database, or one without a
+/// `tiles` table.
+#[derive(Debug)]
+pub struct NotMbtiles(pub String);
+
+impl std::fmt::Display for NotMbtiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotMbtiles {}
+
+fn sqlite_code(e: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    e.chain()
+        .find_map(|c| match c.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::SqliteFailure(f, _)) => Some(f.code),
+            _ => None,
+        })
+}
+
+/// Whether `e` says the file isn't an MBTiles at all (not a database, no
+/// `tiles` table), as opposed to one that can't be read right now.
+pub fn is_not_mbtiles(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<NotMbtiles>())
+        || sqlite_code(e) == Some(rusqlite::ErrorCode::NotADatabase)
+}
+
+/// What [`MbtilesStore::check_integrity`] found wrong with a file.
+#[derive(Debug)]
+pub struct Damaged(pub String);
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+/// Whether `e` says the file is damaged (a failed integrity check, not a
+/// database, no `tiles` table, SQLITE_CORRUPT), as opposed to one that
+/// couldn't be checked (busy, unreadable).
+pub fn is_damaged(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Damaged>())
+        || is_not_mbtiles(e)
+        || sqlite_code(e) == Some(rusqlite::ErrorCode::DatabaseCorrupt)
+}
+
+/// Whether `e` is another connection holding the file (SQLITE_BUSY or
+/// SQLITE_LOCKED): never a sign of damage.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    matches!(
+        sqlite_code(e),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Whether another process holds a POSIX lock on bytes `start..start+len`
+/// of `path`.
+#[cfg(unix)]
+fn locked(path: &str, start: i64, len: i64) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    // SAFETY: a zeroed `flock` is a valid value, filled in below; F_GETLK
+    // only reads and writes it.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = start as _;
+    lock.l_len = len as _;
+    let r = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
+    r == 0 && i64::from(lock.l_type) != i64::from(libc::F_UNLCK)
+}
+
 pub struct MbtilesStore {
     conn: Connection,
     /// Transactions committed through this connection. An on-demand render
@@ -78,13 +160,15 @@ impl MbtilesStore {
             .with_context(|| format!("Failed to read the MBTiles schema of {}", path))?;
 
         if !has_tiles {
-            bail!(
+            return Err(NotMbtiles(format!(
                 "{} is not a valid MBTiles file (no `tiles` table). \
                  Run `tilefeed generate` to rebuild it.",
                 path
-            );
+            ))
+            .into());
         }
 
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
 
         // Tippecanoe creates a `tiles` view over `map` + `images` tables.
@@ -222,6 +306,7 @@ impl MbtilesStore {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to create MBTiles at {}", path))?;
 
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
 
         conn.execute_batch(
@@ -425,10 +510,11 @@ impl MbtilesStore {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?;
         if problems != ["ok"] {
-            bail!(
+            return Err(Damaged(format!(
                 "quick_check: {}",
                 problems.into_iter().take(3).collect::<Vec<_>>().join("; ")
-            );
+            ))
+            .into());
         }
         let metadata: i64 = self
             .conn
@@ -439,15 +525,39 @@ impl MbtilesStore {
             )
             .context("reading the schema")?;
         if metadata == 0 {
-            bail!("no metadata table");
+            return Err(Damaged("no metadata table".into()).into());
         }
         let rows: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM metadata", [], |row| row.get(0))?;
         if rows == 0 {
-            bail!("no metadata");
+            return Err(Damaged("no metadata".into()).into());
         }
         Ok(())
+    }
+
+    /// Whether another process has `path` open through SQLite: holds the
+    /// lock every WAL connection keeps on its `-shm` file, or a lock on the
+    /// database's lock bytes (a transaction in rollback-journal mode).
+    /// Unix only (elsewhere `false`).
+    ///
+    /// Call it only for a file this process has no connection to: closing
+    /// the descriptors it opens would release this process's own POSIX
+    /// locks on the file.
+    pub fn open_elsewhere(path: &str) -> bool {
+        #[cfg(unix)]
+        {
+            // os_unix.c: the dead-man switch byte of the -shm file, and the
+            // PENDING, RESERVED and SHARED bytes of the database.
+            const SHM_DMS: i64 = (22 + 8) * 4 + 8;
+            const PENDING_BYTE: i64 = 0x4000_0000;
+            locked(&format!("{path}-shm"), SHM_DMS, 1) || locked(path, PENDING_BYTE, 2 + 510)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
     }
 
     /// Whether a process that had `path` open left without closing it: its
@@ -460,6 +570,8 @@ impl MbtilesStore {
     }
 
     /// Delete an MBTiles file and its WAL, shared memory and journal.
+    /// Never for a file another process may have open (see
+    /// [`Self::open_elsewhere`]).
     pub fn remove_files(path: &str) {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{path}{suffix}"));
@@ -523,8 +635,17 @@ impl MbtilesStore {
     /// it doesn't count in `commit_count`: a pre-build is not an update, and
     /// an on-demand render running meanwhile read data at least as new as
     /// the build's, so it may still store its tile.
+    ///
+    /// A commit that fails (SQLITE_BUSY, a full disk) is rolled back, so the
+    /// connection, which a live store shares with requests and updates, is
+    /// not left inside the transaction for every later write to fail on.
     pub fn commit_build_transaction(&self) -> Result<()> {
-        self.conn.execute("COMMIT", [])?;
+        if let Err(e) = self.conn.execute("COMMIT", []) {
+            if !self.conn.is_autocommit() {
+                let _ = self.conn.execute("ROLLBACK", []);
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 

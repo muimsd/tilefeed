@@ -518,19 +518,27 @@ impl PostgisReader {
         let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
 
         // A label_point_column may place points outside the polygons'
-        // extent, so it widens the extent too.
-        let extent_geom = match layer.active_label_column() {
-            Some(label_col) => format!(
-                "ST_Collect({}, {})",
-                layer.col_4326(geom_col),
-                layer.to_4326(&format!(r#"COALESCE("{label_col}", "{geom_col}")"#))
+        // extent, so it widens the extent too, also for a row whose geometry
+        // is NULL: its label point is drawn (and a build in memory counts it
+        // in the extent too).
+        let (extent_geom, has) = match layer.active_label_column() {
+            Some(label_col) => (
+                format!(
+                    "ST_Collect({}, {})",
+                    layer.col_4326(geom_col),
+                    layer.to_4326(&format!(r#"COALESCE("{label_col}", "{geom_col}")"#))
+                ),
+                format!(r#"("{geom_col}" IS NOT NULL OR "{label_col}" IS NOT NULL)"#),
             ),
-            None => layer.col_4326(geom_col),
+            None => (
+                layer.col_4326(geom_col),
+                format!(r#""{geom_col}" IS NOT NULL"#),
+            ),
         };
         let mut inner = format!(
             r#"SELECT ST_Extent({extent_geom}) AS e
             FROM "{schema}"."{table}"
-            WHERE "{geom_col}" IS NOT NULL"#,
+            WHERE {has}"#,
             table = layer.table,
         );
         if let Some(ref filter) = layer.filter {

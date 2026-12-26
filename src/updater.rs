@@ -39,10 +39,24 @@ pub struct UpdateOutputs {
 /// sources come and go. Each notification goes to the sources on its channel
 /// that have its layer, and each source applies its updates in a task of its
 /// own, so a source whose database is slow delays only its own updates.
+#[cfg(test)]
 pub async fn start_listener(
     config: Arc<AppConfig>,
     registry: Arc<Registry>,
     outputs: UpdateOutputs,
+) -> Result<()> {
+    start_listener_until(config, registry, outputs, None).await
+}
+
+/// [`start_listener`], until `stop` turns true: then each source applies
+/// the low-zoom changes it holds back (`[updates] low_zoom_debounce_ms`)
+/// at once, and this returns when they are written. (Notifications not
+/// yet applied are not waited for.)
+pub async fn start_listener_until(
+    config: Arc<AppConfig>,
+    registry: Arc<Registry>,
+    outputs: UpdateOutputs,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     let listen_db = match &config.updates.listen_database {
         Some(db) => db
@@ -56,7 +70,37 @@ pub async fn start_listener(
         config.clone(),
         PostgisReader::lazy(&config.database)?,
         outputs,
+        stop.clone(),
     );
+    let mut stop = stop;
+    tokio::select! {
+        result = listen(&listen_db, &registry, &workers) => result,
+        _ = stopped(&mut stop) => {
+            workers.finish().await;
+            Ok(())
+        }
+    }
+}
+
+/// Resolves once `stop` is true; never without one.
+async fn stopped(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(rx) = stop {
+        if rx.wait_for(|stop| *stop).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+fn is_stopped(stop: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    stop.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn listen(
+    listen_db: &crate::config::DatabaseConfig,
+    registry: &Arc<Registry>,
+    workers: &Workers,
+) -> Result<()> {
     let mut retry_count: u32 = 0;
     let max_retry_delay_secs: u64 = 60;
 
@@ -64,7 +108,7 @@ pub async fn start_listener(
         // The listener only stops when the connection is gone. A real shutdown
         // aborts this task instead, so neither outcome here means "we are done":
         // returning would end the process, taking the HTTP tile server with it.
-        let reason = match run_listener(&listen_db, &registry, &workers).await {
+        let reason = match run_listener(listen_db, registry, workers).await {
             Ok(()) => "listener stopped without an error".to_string(),
             Err(e) => format!("{:#}", e),
         };
@@ -226,6 +270,7 @@ async fn sync_channels(
 struct Workers {
     shared: Arc<WorkerShared>,
     queues: std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<UpdateEvent>>>,
+    tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 struct WorkerShared {
@@ -233,17 +278,35 @@ struct WorkerShared {
     /// For config sources on `[database]`.
     default_reader: PostgisReader,
     outputs: UpdateOutputs,
+    /// Shutting down: apply what is held back, and stop.
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Workers {
-    fn new(config: Arc<AppConfig>, default_reader: PostgisReader, outputs: UpdateOutputs) -> Self {
+    fn new(
+        config: Arc<AppConfig>,
+        default_reader: PostgisReader,
+        outputs: UpdateOutputs,
+        stop: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Self {
         Self {
             shared: Arc::new(WorkerShared {
                 config,
                 default_reader,
                 outputs,
+                stop,
             }),
             queues: Default::default(),
+            tasks: Default::default(),
+        }
+    }
+
+    /// Wait for every worker to apply what it holds back and stop (they
+    /// do once `stop` is true).
+    async fn finish(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for task in tasks {
+            let _ = task.await;
         }
     }
 
@@ -283,12 +346,15 @@ impl Workers {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let _ = tx.send(event);
             queues.insert(name.clone(), tx);
-            tokio::spawn(source_worker(
+            let task = tokio::spawn(source_worker(
                 self.shared.clone(),
                 registry.clone(),
                 name,
                 rx,
             ));
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(task);
         }
     }
 
@@ -483,7 +549,16 @@ async fn source_worker(
     let mut retry: Vec<UpdateEvent> = Vec::new();
     let mut failures = 0;
     let mut low = LowZooms::default();
+    let mut stop = shared.stop.clone();
     loop {
+        // Shutting down: what is held back is applied now, not lost.
+        if is_stopped(&stop) {
+            if low.due.is_some() {
+                info!("Source '{name}': applying held-back low-zoom changes before shutting down");
+                flush_low_zooms(&shared, &registry, &name, &mut low).await;
+            }
+            return;
+        }
         let events = if retry.is_empty() {
             // Wait for a notification, or for the low zooms to come due.
             let first = match low.due {
@@ -493,8 +568,12 @@ async fn source_worker(
                         flush_low_zooms(&shared, &registry, &name, &mut low).await;
                         continue;
                     }
+                    _ = stopped(&mut stop) => continue,
                 },
-                None => rx.recv().await,
+                None => tokio::select! {
+                    event = rx.recv() => event,
+                    _ = stopped(&mut stop) => continue,
+                },
             };
             let Some(first) = first else {
                 return;
