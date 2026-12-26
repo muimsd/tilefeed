@@ -43,7 +43,9 @@ const BATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Batches the writer may hold: the one it writes, two queued, one filling.
 const BATCHES_HELD: u64 = 4;
 /// Tiles each job cuts between two decisions on the job count.
-const TILES_PER_JOB: usize = 2;
+const TILES_PER_JOB: usize = 32;
+/// Tiles each job renders from PostGIS between two decisions.
+const RENDERS_PER_JOB: usize = 8;
 /// Chunks are tiles at least this many zooms above the max zoom: a deeper
 /// one holds so few tiles that rendering them one by one costs the same.
 const CHUNK_DEPTH: u8 = 2;
@@ -221,8 +223,13 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
                     let n = jobs.reserve(budget, held, Some(status));
                     let tiles = &level[at..(at + n * TILES_PER_JOB).min(level.len())];
                     at += tiles.len();
-                    // At most n pieces, so at most n tiles at once.
-                    let piece = (tiles.len() + n - 1) / n;
+                    // The pool runs at most `threads` at once; fewer jobs, at
+                    // most n pieces.
+                    let piece = if n >= sched.threads() {
+                        1
+                    } else {
+                        (tiles.len() + n - 1) / n
+                    };
                     let cuts = sched.pool().install(|| {
                         tiles
                             .par_iter()
@@ -1017,7 +1024,7 @@ async fn render_tiles(
             .iter()
             .position(|t| t.z != z)
             .map_or(tiles.len(), |p| at + p)
-            .min(at + n * TILES_PER_JOB);
+            .min(at + n * RENDERS_PER_JOB);
         let slice = &tiles[at..end];
         at = end;
         let active = source.tile_layers_at_zoom(z);

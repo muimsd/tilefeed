@@ -195,6 +195,17 @@ impl Budget {
         Ok(())
     }
 
+    /// Like [`Self::charge`], but a failure leaves the peak alone: for
+    /// asking whether something would fit.
+    pub fn try_charge(&mut self, bytes: u64) -> Result<(), OverBudget> {
+        let peak = self.peak;
+        let charged = self.charge(bytes);
+        if charged.is_err() {
+            self.peak = peak;
+        }
+        charged
+    }
+
     /// The most the build held at once.
     pub fn peak(&self) -> u64 {
         self.peak
@@ -279,6 +290,9 @@ mod tests {
         let err = b.charge(101 * 1024 * 1024).unwrap_err();
         assert!(!err.shared);
         assert!(err.to_string().contains("100 MB budget"), "{err}");
+        assert_eq!(b.peak(), 101 * 1024 * 1024);
+        // Asking leaves the peak alone
+        assert!(b.try_charge(200 * 1024 * 1024).is_err());
         assert_eq!(b.peak(), 101 * 1024 * 1024);
         // Reserved in steps, never past its own limit
         assert_eq!(s.reserved(), 100 * 1024 * 1024);

@@ -184,7 +184,7 @@ impl Jobs {
     ) -> usize {
         let per_job = self.per_job();
         let mut jobs = self.plan(room(budget, held), status);
-        while jobs > 1 && budget.charge(held + jobs as u64 * per_job).is_err() {
+        while jobs > 1 && budget.try_charge(held + jobs as u64 * per_job).is_err() {
             jobs -= 1;
         }
         if jobs == 1 {
