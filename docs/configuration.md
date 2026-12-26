@@ -563,14 +563,26 @@ tilefeed's, and the hash doesn't change with them:
 | `timestamptz` | `to_jsonb(id AT TIME ZONE 'UTC') #>> '{}'`: at UTC, without an offset, whatever the `TimeZone` | `2024-02-03T04:05:06.5` |
 | any other | `id::text` | `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`, `1.50`, `04:05:06.5` |
 
-The text of most types is the same in every session already (uuid, text,
-numeric, `time`, `timetz`). That of `real`, `double precision`
-(`extra_float_digits`), `interval` (`IntervalStyle`), `money`
-(`lc_monetary`) and `bytea` (`bytea_output`) is not, and they have no key
-of their own: an update written by a session with another setting than
-tilefeed's misses its row, and their MVT ids change with tilefeed's
-settings. `tilefeed validate` reports such an id column; use an integer,
-uuid or text id instead.
+Only these types have a key the same in every session: `smallint`,
+`integer`, `bigint`, `uuid`, `text`, `varchar`, `char`, `numeric`, `date`,
+`timestamp`, `timestamptz`, `time` and `timetz`, and domains over them. Any
+other id type still works, hashed from its text, but that text may change
+with the session's settings: an update written by a session with other
+settings than tilefeed's may miss its row, and the MVT ids may change with
+tilefeed's settings. `tilefeed validate` reports such an id column and why:
+
+- `real`, `double precision` (`extra_float_digits`), `interval`
+  (`IntervalStyle`), `money` (`lc_monetary`), `bytea` (`bytea_output`);
+- arrays, ranges, multiranges and composite types, whose text follows their
+  elements' (a `date[]` follows `DateStyle`, a `tstzrange` the `TimeZone`, a
+  composite with a `float8` field `extra_float_digits`);
+- `regclass`, `regtype` and the other `reg*` types (`search_path`);
+- types without `=` (`point`, `polygon`), whose rows an update finds by
+  comparing every row's text, which no index answers;
+- any other type (`geometry`, `inet`, an enum, `citext`, …), which tilefeed
+  doesn't know to keep its text.
+
+Use an integer, uuid or text id instead.
 
 A row whose id is NULL is drawn with id 0, as before. It can't be looked up
 by id, so its insert or update is drawn when its tiles are redrawn for

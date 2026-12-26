@@ -11088,3 +11088,93 @@ generate_label_points = true
     }
     listener.abort();
 }
+
+/// `validate` reports every id type without a key the same in every
+/// session ([`crate::postgis::STABLE_KEY_ID_TYPES`]), and why: arrays,
+/// ranges, multiranges and composites (of dates and floats, whose text
+/// follows DateStyle and extra_float_digits), `reg*` types (search_path),
+/// types without `=` (point, polygon), and any other type it doesn't know
+/// (geometry, an enum). The listed types, under domains too, pass.
+#[tokio::test]
+async fn validate_reports_id_types_without_a_stable_key() {
+    let reported = [
+        ("dates", "date[]", "an array"),
+        ("floats", "float_list", "an array"),
+        ("spans", "tstzrange", "a range"),
+        ("multi", "tstzmultirange", "a multirange"),
+        ("pairs", "pair", "a composite type"),
+        ("classes", "regclass", "search_path"),
+        ("types", "regtype", "search_path"),
+        ("points", "point", "no = operator"),
+        ("polygons", "polygon", "no = operator"),
+        ("shapes", "geometry", "doesn't know"),
+        ("moods", "mood", "doesn't know"),
+        ("reals", "real", "extra_float_digits"),
+    ];
+    let stable = [
+        ("times", "time"),
+        ("zoned", "timetz"),
+        ("chars", "char(3)"),
+        ("names", "varchar(10)"),
+        ("amounts", "numeric"),
+        ("days", "date"),
+        ("moments", "timestamp"),
+        ("instants", "timestamptz"),
+        ("labels", "label"),
+        ("smalls", "smallint"),
+    ];
+    let mut sql = String::from(
+        "CREATE TYPE pair AS (d date, f float8);
+         CREATE TYPE mood AS ENUM ('calm', 'busy');
+         CREATE DOMAIN float_list AS float8[];
+         CREATE DOMAIN label AS text;",
+    );
+    let mut layers = String::new();
+    for (table, id_type) in reported
+        .iter()
+        .map(|(t, ty, _)| (*t, *ty))
+        .chain(stable.iter().copied())
+    {
+        sql.push_str(&format!(
+            "\nCREATE TABLE {table} (id {id_type}, geom geometry(Point, 4326));"
+        ));
+        layers.push_str(&format!(
+            "\n[[sources.layers]]\nname = \"it_vs_{table}\"\nschema = \"it_validate_stable\"\ntable = \"{table}\"\n"
+        ));
+    }
+    let Some(db) = TestDb::new(
+        "it_validate_stable",
+        &sql,
+        &format!(
+            r#"
+[[sources]]
+name = "it_validate_stable"
+mbtiles_path = "{{dir}}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+{layers}"#
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let layers = &db.config.sources[0].layers;
+    for (i, layer) in layers.iter().enumerate() {
+        let id_issues: Vec<String> = reader
+            .validate_layer(layer)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.starts_with("The id column"))
+            .collect();
+        match reported.get(i) {
+            Some((table, _, why)) => {
+                assert_eq!(id_issues.len(), 1, "{table}: {id_issues:?}");
+                assert!(id_issues[0].contains(why), "{table}: {id_issues:?}");
+            }
+            None => assert_eq!(id_issues, Vec::<String>::new(), "{}", layer.table),
+        }
+    }
+}

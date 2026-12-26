@@ -128,7 +128,40 @@ pub(crate) const SESSION_DEPENDENT_ID_TYPES: &[(&str, &str)] = &[
     ("bytea", "bytea_output"),
 ];
 
+/// Base types (`typname`) whose ids have a key ([`IdKind::key_sql`]) the
+/// same in every session: their text, or for dates and timestamps the form
+/// tilefeed writes. Any other id type works, hashed from its text, but
+/// `tilefeed validate` reports it: its text may depend on the session (an
+/// array or range of dates or floats, a `reg*` type's on `search_path`),
+/// or tilefeed doesn't know that it doesn't.
+pub(crate) const STABLE_KEY_ID_TYPES: &[&str] = &[
+    "int2",
+    "int4",
+    "int8",
+    "uuid",
+    "text",
+    "varchar",
+    "bpchar",
+    "numeric",
+    "date",
+    "timestamp",
+    "timestamptz",
+    "time",
+    "timetz",
+];
+
 impl IdKind {
+    /// Whether the id's key is the same in every session (integers, and
+    /// [`STABLE_KEY_ID_TYPES`] under any domains): a notification written
+    /// under other settings finds its row, and the MVT ids never change
+    /// with them.
+    pub(crate) fn has_stable_key(&self) -> bool {
+        match self {
+            IdKind::Integer | IdKind::IntegerDomain => true,
+            IdKind::Hashed { base, .. } => STABLE_KEY_ID_TYPES.contains(&base.as_str()),
+        }
+    }
+
     /// What a work file of a build records, so a resumed build never mixes
     /// ids drawn under another scheme: every integer column draws the same
     /// ids, a hashed one depends on its type's text form.
@@ -939,6 +972,74 @@ impl PostgisReader {
             .unwrap()
             .insert(key, (kind.clone(), Instant::now()));
         Ok(kind)
+    }
+
+    /// Why an id type without a stable key ([`IdKind::has_stable_key`]) may
+    /// not keep its text from one session to another, for `validate`, from
+    /// the catalog: the type under the column's domains, `base`.
+    async fn unstable_id_reason(
+        &self,
+        client: &deadpool_postgres::Object,
+        column: &(String, String, String),
+        type_name: &str,
+        base: &str,
+    ) -> Result<String> {
+        if let Some((_, setting)) = SESSION_DEPENDENT_ID_TYPES.iter().find(|(t, _)| *t == base) {
+            return Ok(format!("whose text depends on the session's {setting}"));
+        }
+        // The base type's kind and category, through the column's domains.
+        let row = client
+            .query_one(
+                "WITH RECURSIVE base(oid, typtype, typbasetype, typcategory, nspname) AS (
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typcategory, tn.nspname
+                     FROM pg_attribute a
+                     JOIN pg_class c ON c.oid = a.attrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_type t ON t.oid = a.atttypid
+                     JOIN pg_namespace tn ON tn.oid = t.typnamespace
+                     WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
+                       AND a.attnum > 0 AND NOT a.attisdropped
+                     UNION ALL
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typcategory, tn.nspname
+                     FROM pg_type t JOIN base b ON t.oid = b.typbasetype
+                     JOIN pg_namespace tn ON tn.oid = t.typnamespace
+                     WHERE b.typtype = 'd'
+                 )
+                 SELECT typtype::text, typcategory::text, nspname::text FROM base WHERE typtype <> 'd'",
+                &[&column.0, &column.1, &column.2],
+            )
+            .await?;
+        let (typtype, category, namespace): (String, String, String) =
+            (row.get(0), row.get(1), row.get(2));
+        let compound = match (typtype.as_str(), category.as_str()) {
+            (_, "A") => Some("an array"),
+            ("r", _) => Some("a range"),
+            ("m", _) => Some("a multirange"),
+            ("c", _) => Some("a composite type"),
+            _ => None,
+        };
+        if let Some(what) = compound {
+            return Ok(format!(
+                "{what}, whose text depends on the session's settings when its elements' does (DateStyle for dates, TimeZone for timestamptz, extra_float_digits for floats)"
+            ));
+        }
+        if namespace == "pg_catalog" && base.starts_with("reg") {
+            return Ok("whose text depends on the session's search_path".to_string());
+        }
+        // A type without `=`: the lookup compares every row's text.
+        if let Err(e) = client
+            .prepare(&format!("SELECT NULL::{type_name} = NULL::{type_name}"))
+            .await
+        {
+            if e.code() == Some(&SqlState::UNDEFINED_FUNCTION) {
+                return Ok("which has no = operator, so an update finds its rows by comparing every row's text (no index helps), and that text may depend on the session".to_string());
+            }
+            return Err(e.into());
+        }
+        Ok(format!(
+            "whose text tilefeed doesn't know to be the same in every session (only {}, under any domains, are)",
+            "integer, uuid, text, varchar, char, numeric, date, time and timestamp ids"
+        ))
     }
 
     /// The SELECT expression of the layer's MVT ids ([`IdKind::select_sql`]).
@@ -1835,14 +1936,21 @@ impl PostgisReader {
         // whose id isn't an integer.
         if id_exists {
             if let IdKind::Hashed { type_name, base } = self.id_kind(&client, layer).await? {
-                // Ids whose text depends on the session: the trigger's
-                // differs from the lookup's under other settings.
-                if let Some((_, setting)) =
-                    SESSION_DEPENDENT_ID_TYPES.iter().find(|(t, _)| *t == base)
-                {
+                // Ids without a key the same in every session: the
+                // trigger's may differ from the lookup's under other
+                // settings.
+                let kind = IdKind::Hashed {
+                    type_name: type_name.clone(),
+                    base: base.clone(),
+                };
+                if !kind.has_stable_key() {
+                    let column = (schema.to_string(), layer.table.clone(), id_col.to_string());
+                    let why = self
+                        .unstable_id_reason(&client, &column, &type_name, &base)
+                        .await?;
                     issues.push(format!(
-                        "The id column \"{}\" of \"{}\".\"{}\" is {}, whose text depends on the session's {}: an update written by a session with another setting is missed, and the MVT ids change with it; use an integer, uuid or text id",
-                        id_col, schema, layer.table, type_name, setting
+                        "The id column \"{}\" of \"{}\".\"{}\" is {}, {why}: an update written by a session with other settings may be missed, and the MVT ids may change with them; use an integer, uuid or text id",
+                        id_col, schema, layer.table, type_name
                     ));
                 }
                 let old_function: bool = client
