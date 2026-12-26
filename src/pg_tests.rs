@@ -5493,3 +5493,421 @@ async fn database_password_env_connects() {
     );
     assert_eq!(generate_job(&db, schema, &database, "").await, 1);
 }
+
+// --- Catching up after the listener reconnects ---
+
+/// End the listener's connection from the server's side, as a database
+/// restart or a dropped network would, and wait until its backend is gone
+/// and the listener knows it. `channel` is a prefix of the channels it
+/// LISTENs on (its last query is one of those LISTENs).
+async fn kill_listener(db: &TestDb, registry: &crate::registry::Registry, channel: &str) {
+    for _ in 0..500 {
+        if registry.listener.is_connected() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        registry.listener.is_connected(),
+        "the listener never connected"
+    );
+    let pattern = format!("LISTEN \"{channel}%");
+    let rows = db
+        .client
+        .query(
+            "SELECT pid, pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE query LIKE $1 AND pid <> pg_backend_pid()",
+            &[&pattern],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "one listener on {channel}*");
+    let pid: i32 = rows[0].get(0);
+    for _ in 0..500 {
+        let gone = db
+            .client
+            .query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                &[&pid],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0);
+        if gone && !registry.listener.is_connected() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the listener's backend {pid} is still there");
+}
+
+/// Wait (up to 30s) until each of `sources` has caught up after a
+/// reconnect: an update without `areas` (on-demand drop, redraw) or a
+/// generation (regeneration). The tiles the test reads next tell whether
+/// they did.
+async fn caught_up(rx: &mut EventRx, sources: &[&str]) {
+    let mut waiting: BTreeSet<&str> = sources.iter().copied().collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !waiting.is_empty() {
+        let Ok(event) = tokio::time::timeout_at(deadline, rx.recv()).await else {
+            eprintln!("{waiting:?} didn't catch up within 30s");
+            return;
+        };
+        let event = event.expect("event bus closed").event;
+        let done = match &event {
+            TileEvent::UpdateComplete { source, areas, .. } if areas.is_empty() => source,
+            TileEvent::GenerateComplete { source, .. } => source,
+            _ => continue,
+        };
+        waiting.remove(done.as_str());
+    }
+}
+
+/// The production listener over `db`'s config sources, each writing through
+/// the store it is given.
+fn listen_to_config_sources(
+    db: &TestDb,
+    stores: HashMap<String, Arc<Mutex<MbtilesStore>>>,
+) -> (
+    Arc<crate::registry::Registry>,
+    EventRx,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let registry = crate::registry::tests::registry_for(&db.config, stores);
+    let bus = create_event_bus();
+    let rx = bus.subscribe();
+    let listener = tokio::spawn(start_listener(
+        Arc::new(db.config.clone()),
+        registry.clone(),
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+    ));
+    (registry, rx, listener)
+}
+
+fn names_at(store: &MbtilesStore, layer: &str, (lon, lat): (f64, f64), z: u8) -> BTreeSet<String> {
+    layers_at(store, lon, lat, z)
+        .get(layer)
+        .map(|f| f.iter().map(|p| p["name"].clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Notifications sent while the listener is disconnected are lost. Once it
+/// is back, on-demand sources drop what they rendered (store and tile cache)
+/// and widen `bounds` to the data, so the next request draws rows written
+/// meanwhile, outside the old bounds too; a source added through the admin
+/// API while nothing listened catches up as well; and notifications work
+/// again after.
+#[tokio::test]
+async fn on_demand_sources_catch_up_after_the_listener_reconnects() {
+    let Some(db) = TestDb::new(
+        "it_rc_od",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_rc_od_a');
+             CREATE TABLE lakes (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO lakes VALUES (1, 'Before', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON lakes
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('lakes', '', 'it_rc_od_b');",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::start(&db);
+    let (status, body) =
+        d.h.put(
+            "rc-parks",
+            on_demand_source(
+                "it_rc_od",
+                &[("parks", "parks")],
+                serde_json::json!({ "channel": "it_rc_od_a" }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    d.listening(&["it_rc_od_a"]).await;
+    // Rendered, stored and cached
+    assert_eq!(d.name_at("rc-parks", "parks", PARIS).await, "Luxembourg");
+    assert_eq!(d.tile("rc-parks", TOKYO, 12).await, None, "outside bounds");
+
+    kill_listener(&db, &d.h.registry, "it_rc_od_").await;
+    // While nothing listens: a rename, a row far outside the bounds, and a
+    // new source whose tile is rendered and then changes.
+    db.exec(&format!(
+        "UPDATE parks SET name = 'Jardin' WHERE id = 1;
+         INSERT INTO parks VALUES (2, 'Yoyogi', {});",
+        square(TOKYO.0, TOKYO.1, 0.002)
+    ))
+    .await;
+    let (status, body) =
+        d.h.put(
+            "rc-lakes",
+            on_demand_source(
+                "it_rc_od",
+                &[("lakes", "lakes")],
+                serde_json::json!({ "channel": "it_rc_od_b" }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    assert_eq!(d.name_at("rc-lakes", "lakes", PARIS).await, "Before");
+    db.exec("UPDATE lakes SET name = 'After' WHERE id = 1")
+        .await;
+    assert!(
+        !d.h.registry.listener.is_connected(),
+        "the listener came back too soon for this test"
+    );
+    // Still the old tiles until it is back
+    assert_eq!(d.name_at("rc-parks", "parks", PARIS).await, "Luxembourg");
+
+    caught_up(&mut d.rx, &["rc-parks", "rc-lakes"]).await;
+    d.listening(&["it_rc_od_a", "it_rc_od_b"]).await;
+    assert_eq!(d.name_at("rc-parks", "parks", PARIS).await, "Jardin");
+    assert_eq!(
+        d.tile("rc-parks", TOKYO, 12).await.expect("a tile")["parks"][0]["name"],
+        "Yoyogi"
+    );
+    assert_eq!(d.name_at("rc-lakes", "lakes", PARIS).await, "After");
+    let refreshed = crate::metrics::metrics()
+        .reconnect_refreshes
+        .with(&["rc-parks", "dropped"])
+        .get();
+    assert!(refreshed >= 1);
+
+    // Notifications are applied again
+    db.exec("UPDATE parks SET name = 'Jardin 2' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "rc-parks").await;
+    assert_eq!(d.name_at("rc-parks", "parks", PARIS).await, "Jardin 2");
+
+    drop(d);
+    db.exec("DROP SCHEMA it_rc_od CASCADE").await;
+}
+
+/// A generated source is regenerated after the listener reconnects, served
+/// from its current file meanwhile, and the result swapped in through the
+/// open store: a row moved while nothing listened is drawn where it is now.
+#[tokio::test]
+async fn generated_sources_regenerate_after_the_listener_reconnects() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_rc_gen",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_rcg_parks', '', 'it_rc_gen');",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_rc_gen"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_rcg_parks"
+schema = "it_rc_gen"
+table = "parks"
+"#,
+        "channel = \"it_rc_gen\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let (registry, mut rx, listener) = listen_to_config_sources(
+        &db,
+        HashMap::from([("it_rc_gen".to_string(), store.clone())]),
+    );
+    let names = |store: &MbtilesStore, at| names_at(store, "it_rcg_parks", at, 12);
+    assert_eq!(
+        names(&*store.lock().await, PARIS),
+        BTreeSet::from(["Luxembourg".into()])
+    );
+
+    kill_listener(&db, &registry, "it_rc_gen").await;
+    db.exec(&format!(
+        "UPDATE parks SET name = 'Yoyogi', geom = {} WHERE id = 1",
+        square(TOKYO.0, TOKYO.1, 0.002)
+    ))
+    .await;
+    assert!(!registry.listener.is_connected(), "reconnected too soon");
+
+    caught_up(&mut rx, &["it_rc_gen"]).await;
+    {
+        let store = store.lock().await;
+        assert!(names(&store, PARIS).is_empty(), "old tile left in Paris");
+        assert_eq!(names(&store, TOKYO), BTreeSet::from(["Yoyogi".into()]));
+        assert!(
+            store.replacement_count() >= 1,
+            "swapped in through the open store"
+        );
+    }
+    assert!(
+        !db.dir.join("out.mbtiles.catchup").exists(),
+        "scratch file left"
+    );
+    assert!(
+        crate::metrics::metrics()
+            .reconnect_refreshes
+            .with(&["it_rc_gen", "regenerated"])
+            .get()
+            >= 1
+    );
+    listener.abort();
+}
+
+/// A notification that arrives while a catch-up regeneration runs is applied
+/// to the served file at once, and again over the regenerated tiles once
+/// they are swapped in: the regeneration read the database before it, and
+/// must not take it away.
+#[tokio::test]
+async fn a_notification_during_a_catch_up_regeneration_is_kept() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_rc_during",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_rcd_parks', '', 'it_rc_during');",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_rc_during"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_rcd_parks"
+schema = "it_rc_during"
+table = "parks"
+"#,
+        "channel = \"it_rc_during\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let (registry, mut rx, listener) = listen_to_config_sources(
+        &db,
+        HashMap::from([("it_rc_during".to_string(), store.clone())]),
+    );
+    let names = |store: &MbtilesStore| names_at(store, "it_rcd_parks", PARIS, 12);
+    let gate = crate::updater::test::hold_next_regeneration("it_rc_during");
+
+    kill_listener(&db, &registry, "it_rc_during").await;
+    db.exec("UPDATE parks SET name = 'Gap' WHERE id = 1").await;
+    assert!(!registry.listener.is_connected(), "reconnected too soon");
+
+    // The regeneration has read the database (with 'Gap') and waits to swap.
+    tokio::time::timeout(Duration::from_secs(30), gate.started.notified())
+        .await
+        .expect("no catch-up regeneration");
+    db.exec(&format!(
+        "INSERT INTO parks VALUES (2, 'During', {})",
+        square(PARIS.0 + 0.001, PARIS.1, 0.0005)
+    ))
+    .await;
+    next_update(&mut rx, "it_rc_during").await;
+    assert!(
+        names(&*store.lock().await).contains("During"),
+        "applied at once"
+    );
+
+    gate.go.notify_one();
+    caught_up(&mut rx, &["it_rc_during"]).await;
+    // The swap put the regenerated tiles in; the update is applied again over them.
+    let want = BTreeSet::from(["Gap".to_string(), "During".to_string()]);
+    let mut seen = BTreeSet::new();
+    for _ in 0..100 {
+        seen = names(&*store.lock().await);
+        if seen == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        seen, want,
+        "the update made during the regeneration was lost"
+    );
+    listener.abort();
+}
+
+/// An admin source serving a file tilefeed doesn't generate has its stored
+/// tiles redrawn after the listener reconnects.
+#[tokio::test]
+async fn admin_file_sources_redraw_after_the_listener_reconnects() {
+    let Some(db) = TestDb::new(
+        "it_rc_file",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {}), (2, 'Gone', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_rc_file');",
+            square(PARIS.0, PARIS.1, 0.002),
+            square(TOKYO.0, TOKYO.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::start(&db);
+    // The file, built beforehand as `tilefeed generate` would
+    let definition = serde_json::json!({
+        "name": "rc-file",
+        "generation_backend": "native",
+        "mbtiles_path": "rc-file.mbtiles",
+        "channel": "it_rc_file",
+        "min_zoom": 10,
+        "max_zoom": 12,
+        "layers": [{ "name": "parks", "schema": "it_rc_file", "table": "parks" }],
+    });
+    let mut built: crate::config::SourceConfig =
+        serde_json::from_value(definition.clone()).unwrap();
+    built.mbtiles_path = d.h.dir.join("rc-file.mbtiles").to_string_lossy().into();
+    generate_source(&built, &db.reader().await, None, None)
+        .await
+        .unwrap();
+    let (status, body) = d.h.put("rc-file", definition).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    d.listening(&["it_rc_file"]).await;
+    assert_eq!(d.name_at("rc-file", "parks", PARIS).await, "Luxembourg");
+    assert_eq!(d.name_at("rc-file", "parks", TOKYO).await, "Gone");
+
+    kill_listener(&db, &d.h.registry, "it_rc_file").await;
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1; DELETE FROM parks WHERE id = 2")
+        .await;
+    assert!(
+        !d.h.registry.listener.is_connected(),
+        "reconnected too soon"
+    );
+
+    caught_up(&mut d.rx, &["rc-file"]).await;
+    assert_eq!(d.name_at("rc-file", "parks", PARIS).await, "Jardin");
+    assert_eq!(
+        d.tile("rc-file", TOKYO, 12).await,
+        None,
+        "deleted row still drawn"
+    );
+    drop(d);
+    db.exec("DROP SCHEMA it_rc_file CASCADE").await;
+}

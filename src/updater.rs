@@ -13,7 +13,7 @@ use crate::events::EventSender;
 use crate::mbtiles::MbtilesStore;
 use crate::metrics::metrics;
 use crate::postgis::{Bounds, PostgisReader};
-use crate::registry::{LiveSource, Registry};
+use crate::registry::{LiveSource, Origin, Registry};
 use crate::storage::StoragePublisher;
 use crate::tiles::{tile_ranges_for_bounds, tiles_for_bounds, TileCoord, TileRange};
 
@@ -105,10 +105,14 @@ async fn listen(
     let max_retry_delay_secs: u64 = 60;
 
     loop {
+        // After a lost connection (or a first attempt that failed), whatever
+        // was written meanwhile was announced to nobody: PostgreSQL doesn't
+        // keep notifications for a listener that isn't connected.
+        let catch_up = retry_count > 0;
         // The listener only stops when the connection is gone. A real shutdown
         // aborts this task instead, so neither outcome here means "we are done":
         // returning would end the process, taking the HTTP tile server with it.
-        let reason = match run_listener(listen_db, registry, workers).await {
+        let reason = match run_listener(listen_db, registry, workers, catch_up).await {
             Ok(()) => "listener stopped without an error".to_string(),
             Err(e) => format!("{:#}", e),
         };
@@ -164,10 +168,15 @@ async fn fill_batch<T>(
     batch
 }
 
+/// LISTEN on every source's channel and dispatch notifications until the
+/// connection is lost. With `catch_up`, once LISTEN is in place every source
+/// is brought up to date, for the notifications missed while no connection
+/// listened.
 async fn run_listener(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
     workers: &Workers,
+    catch_up: bool,
 ) -> Result<()> {
     let tls = crate::pgtls::make_tls_connector(listen_db)?;
     let (client, mut connection) = listen_db.pg_config().connect(tls).await.with_context(|| {
@@ -208,6 +217,15 @@ async fn run_listener(
     let mut listening = BTreeSet::new();
     sync_channels(&client, registry, &mut listening).await?;
     registry.listener.set_connected(true);
+    if catch_up {
+        // In this order: with LISTEN in place first, a change committed from
+        // here on is announced, and its notification reaches the source's
+        // worker after the catch-up request, so it is applied on top of the
+        // catch-up, never under it. Sources added or removed while nothing
+        // listened are in the registry as it is now.
+        workers.prune(registry);
+        workers.catch_up(registry, &listening);
+    }
 
     loop {
         tokio::select! {
@@ -269,7 +287,7 @@ async fn sync_channels(
 /// Applies each source's updates in a task of its own, debounced per source.
 struct Workers {
     shared: Arc<WorkerShared>,
-    queues: std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<UpdateEvent>>>,
+    queues: std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>>,
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -280,6 +298,18 @@ struct WorkerShared {
     outputs: UpdateOutputs,
     /// Shutting down: apply what is held back, and stop.
     stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Regenerations after a reconnect run one at a time, like startup
+    /// generation: each reads its whole source (a `memory` or `auto` one
+    /// also waits for `[memory]`'s build slots and budget).
+    regenerations: Arc<tokio::sync::Semaphore>,
+}
+
+/// What a source's worker is asked to do.
+enum Job {
+    Update(UpdateEvent),
+    /// The listener reconnected: changes made while it was down were never
+    /// announced, so bring the whole source up to date.
+    CatchUp,
 }
 
 impl Workers {
@@ -295,6 +325,7 @@ impl Workers {
                 default_reader,
                 outputs,
                 stop,
+                regenerations: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
             queues: Default::default(),
             tasks: Default::default(),
@@ -332,30 +363,53 @@ impl Workers {
             return;
         }
         metrics().notifications.with(&["routed"]).inc();
-        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
         for source in sources {
-            let name = source.name().to_string();
-            let event = event.clone();
-            let event = match queues.get(&name) {
-                Some(tx) => match tx.send(event) {
-                    Ok(()) => continue,
-                    Err(e) => e.0,
-                },
-                None => event,
-            };
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let _ = tx.send(event);
-            queues.insert(name.clone(), tx);
-            let task = tokio::spawn(source_worker(
-                self.shared.clone(),
-                registry.clone(),
-                name,
-                rx,
-            ));
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            tasks.retain(|t| !t.is_finished());
-            tasks.push(task);
+            self.send(registry, source.name(), Job::Update(event.clone()));
         }
+    }
+
+    /// Ask every source on a channel in `listening` to catch up on what
+    /// changed while nothing listened (see [`Catchup`]).
+    fn catch_up(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
+        let sources: Vec<_> = registry
+            .list()
+            .into_iter()
+            .filter(|s| listening.contains(&s.channel))
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        info!(
+            "Listener reconnected: bringing {} source(s) up to date, since notifications sent while it was down are lost",
+            sources.len()
+        );
+        for source in sources {
+            self.send(registry, source.name(), Job::CatchUp);
+        }
+    }
+
+    /// Queue `job` for source `name`'s worker, starting it if needed.
+    fn send(&self, registry: &Arc<Registry>, name: &str, job: Job) {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let job = match queues.get(name) {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return,
+                Err(e) => e.0,
+            },
+            None => job,
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(job);
+        queues.insert(name.to_string(), tx);
+        let task = tokio::spawn(source_worker(
+            self.shared.clone(),
+            registry.clone(),
+            name.to_string(),
+            rx,
+        ));
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
     }
 
     /// Stop the workers of removed sources.
@@ -535,6 +589,16 @@ pub(crate) mod test {
             gate.go.notified().await;
         }
     }
+
+    /// Holds a source's next catch-up regeneration once it has generated
+    /// its scratch file, before the swap.
+    pub(crate) fn hold_next_regeneration(source: &str) -> Arc<Gate> {
+        hold_next_flush(&format!("regenerate:{source}"))
+    }
+
+    pub(crate) async fn at_regeneration(source: &str) {
+        at_flush(&format!("regenerate:{source}")).await
+    }
 }
 
 /// Apply one source's notifications, batch by batch, until it is removed.
@@ -542,13 +606,14 @@ async fn source_worker(
     shared: Arc<WorkerShared>,
     registry: Arc<Registry>,
     name: String,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<UpdateEvent>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Job>,
 ) {
     let debounce_ms = shared.config.updates.debounce_ms.unwrap_or(200);
     let low_wait = shared.config.updates.low_zoom_debounce();
     let mut retry: Vec<UpdateEvent> = Vec::new();
     let mut failures = 0;
     let mut low = LowZooms::default();
+    let mut catchup = Catchup::default();
     let mut stop = shared.stop.clone();
     loop {
         // Shutting down: what is held back is applied now, not lost.
@@ -559,33 +624,48 @@ async fn source_worker(
             }
             return;
         }
-        let events = if retry.is_empty() {
-            // Wait for a notification, or for the low zooms to come due.
-            let first = match low.due {
-                Some(due) => tokio::select! {
-                    event = rx.recv() => event,
-                    _ = tokio::time::sleep_until(due) => {
-                        flush_low_zooms(&shared, &registry, &name, &mut low).await;
-                        continue;
-                    }
-                    _ = stopped(&mut stop) => continue,
-                },
-                None => tokio::select! {
-                    event = rx.recv() => event,
-                    _ = stopped(&mut stop) => continue,
-                },
+        let jobs = if retry.is_empty() {
+            // Wait for a notification, for the low zooms to come due, or for
+            // the next step of a catch-up.
+            let first = tokio::select! {
+                job = rx.recv() => job,
+                _ = sleep_until(low.due) => {
+                    flush_low_zooms(&shared, &registry, &name, &mut low).await;
+                    continue;
+                }
+                step = catchup.next() => {
+                    catch_up_step(&shared, &registry, &name, &mut catchup, &mut retry, step).await;
+                    continue;
+                }
+                _ = stopped(&mut stop) => continue,
             };
             let Some(first) = first else {
                 return;
             };
             fill_batch(&mut rx, first, debounce_ms).await
         } else {
-            let mut events = std::mem::take(&mut retry);
-            while let Ok(event) = rx.try_recv() {
-                events.push(event);
+            let mut jobs = Vec::new();
+            while let Ok(job) = rx.try_recv() {
+                jobs.push(job);
             }
-            events
+            jobs
         };
+        let mut events = std::mem::take(&mut retry);
+        let mut catch_up = false;
+        for job in jobs {
+            match job {
+                Job::Update(event) => events.push(event),
+                Job::CatchUp => catch_up = true,
+            }
+        }
+        // Before this batch's updates, so a regeneration starting now counts
+        // them among those to apply again over its tiles.
+        if catch_up {
+            start_catch_up(&shared, &registry, &name, &mut catchup).await;
+        }
+        if events.is_empty() {
+            continue;
+        }
         // The source as it is now: a replaced source's updates go to its
         // successor.
         let Some(mut source) = registry.get(&name) else {
@@ -615,6 +695,7 @@ async fn source_worker(
             Ok(deferred) => {
                 failures = 0;
                 low.add(deferred, &events, low_wait);
+                catchup.applied(&events);
             }
             Err(e) => {
                 metrics().update_errors.with(&[&name]).inc();
@@ -642,10 +723,598 @@ async fn source_worker(
                         events.len(),
                         e
                     );
+                    // A regeneration under way may still draw them.
+                    catchup.applied(&events);
                 }
             }
         }
     }
+}
+
+/// Resolves at `due`; never without one.
+async fn sleep_until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// How a source catches up after the listener reconnected, when nothing
+/// says what changed while it was down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchupKind {
+    /// An on-demand source: drop every rendered tile (the store and the
+    /// tile cache), so each is rendered afresh when next requested.
+    Drop,
+    /// A source tilefeed generates (the config file's): generate it again
+    /// into a scratch file in the background, serving the current file
+    /// meanwhile, and swap the result in through the open store.
+    Regenerate,
+    /// A file tilefeed doesn't generate (an admin source serving one), or a
+    /// source whose regeneration keeps failing: render every stored tile
+    /// again through the update path, a page at a time.
+    Redraw,
+}
+
+impl CatchupKind {
+    fn of(source: &LiveSource) -> Self {
+        if source.config.renders_on_demand() {
+            CatchupKind::Drop
+        } else if source.origin == Origin::Config {
+            CatchupKind::Regenerate
+        } else {
+            CatchupKind::Redraw
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            CatchupKind::Drop => "dropped",
+            CatchupKind::Regenerate => "regenerated",
+            CatchupKind::Redraw => "redrawn",
+        }
+    }
+}
+
+/// Failed regenerations after which a catch-up redraws the stored tiles
+/// instead (a backend that can't run here, say Tippecanoe missing under
+/// `serve --skip-generate`).
+const REGENERATE_ATTEMPTS: u32 = 3;
+
+/// Stored tiles a redraw renders per step; updates are applied between steps.
+const REDRAW_PAGE: usize = 64;
+
+/// A source's catch-up after the listener reconnected. It runs in the
+/// source's worker, which is the only writer of incremental updates to the
+/// source, so an update is never overwritten by a catch-up that read the
+/// database before it:
+/// - a drop deletes tiles, which nothing stale can fill again (renders that
+///   started before it aren't stored: it counts in `commit_count`);
+/// - a redraw renders and writes each page between update batches, and an
+///   update that commits while a page renders is applied after it;
+/// - a regeneration runs beside the updates, which keep going to the served
+///   file; once it is swapped in, every update applied since it started is
+///   applied again over its tiles.
+#[derive(Default)]
+struct Catchup {
+    regen: Option<Regen>,
+    /// Another reconnect came while `regen` ran: it may have read the
+    /// database before changes made during that outage, so it runs again
+    /// once it is in.
+    again: bool,
+    redraw: Option<Redraw>,
+    /// A failed catch-up is started again then.
+    retry_at: Option<Instant>,
+    failures: u32,
+}
+
+/// A regeneration into a scratch file, running in a task of its own.
+struct Regen {
+    task: tokio::task::JoinHandle<Result<()>>,
+    scratch: String,
+    /// The definition it generates.
+    source: crate::config::SourceConfig,
+    version: u64,
+    started: std::time::Instant,
+    /// Updates applied to the served file since it started.
+    replay: Vec<UpdateEvent>,
+}
+
+impl Drop for Regen {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A redraw of the stored tiles, in order, a page at a time.
+struct Redraw {
+    version: u64,
+    /// The last tile done.
+    after: Option<TileCoord>,
+    tiles: usize,
+    started: std::time::Instant,
+    /// Failed attempts at the current page, and when to try it again.
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl Redraw {
+    fn new(version: u64) -> Self {
+        Self {
+            version,
+            after: None,
+            tiles: 0,
+            started: std::time::Instant::now(),
+            failures: 0,
+            not_before: None,
+        }
+    }
+}
+
+/// What a catch-up does next.
+enum Step {
+    Regenerated(Result<()>),
+    Redraw,
+    Retry,
+}
+
+impl Catchup {
+    /// The next step; pending while there is none.
+    async fn next(&mut self) -> Step {
+        if let Some(regen) = &mut self.regen {
+            return Step::Regenerated(match (&mut regen.task).await {
+                Ok(result) => result,
+                Err(e) => Err(anyhow::anyhow!("the regeneration task failed: {e}")),
+            });
+        }
+        if let Some(redraw) = &self.redraw {
+            if let Some(at) = redraw.not_before {
+                tokio::time::sleep_until(at).await;
+            }
+            return Step::Redraw;
+        }
+        if let Some(at) = self.retry_at {
+            tokio::time::sleep_until(at).await;
+            return Step::Retry;
+        }
+        std::future::pending().await
+    }
+
+    /// `events` were applied to the served file.
+    fn applied(&mut self, events: &[UpdateEvent]) {
+        if let Some(regen) = &mut self.regen {
+            regen.replay.extend_from_slice(events);
+        }
+    }
+
+    /// A catch-up of `source` failed: start it again after a backoff.
+    fn failed(&mut self, source: &LiveSource, kind: CatchupKind, e: &anyhow::Error) {
+        let name = source.name();
+        metrics().update_errors.with(&[name]).inc();
+        source
+            .stats
+            .update_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        source.stats.record_error(e);
+        self.failures += 1;
+        let wait = Duration::from_secs(5 << (self.failures - 1).min(6));
+        error!(
+            "Source '{}': catching up after the reconnect ({}) failed, trying again in {}s: {:#}",
+            name,
+            kind.action(),
+            wait.as_secs(),
+            e
+        );
+        self.retry_at = Some(Instant::now() + wait);
+    }
+}
+
+/// Start catching up source `name` (see [`Catchup`]).
+async fn start_catch_up(
+    shared: &Arc<WorkerShared>,
+    registry: &Registry,
+    name: &str,
+    catchup: &mut Catchup,
+) {
+    let Some(source) = registry.get(name) else {
+        return;
+    };
+    catchup.retry_at = None;
+    let mut kind = CatchupKind::of(&source);
+    if kind == CatchupKind::Regenerate && catchup.failures >= REGENERATE_ATTEMPTS {
+        warn!(
+            "Source '{}': regenerating failed {} times; redrawing its stored tiles instead \
+             (rows added where it has no tile yet appear with their next update)",
+            name, catchup.failures
+        );
+        kind = CatchupKind::Redraw;
+    }
+    match kind {
+        CatchupKind::Drop => {
+            if let Err(e) = drop_rendered(shared, &source).await {
+                catchup.failed(&source, kind, &e);
+            } else {
+                catchup.failures = 0;
+            }
+        }
+        CatchupKind::Regenerate if catchup.regen.is_some() => {
+            info!(
+                "Source '{}': reconnected again while regenerating; regenerating once more after this one",
+                name
+            );
+            catchup.again = true;
+        }
+        CatchupKind::Regenerate => start_regeneration(shared, &source, catchup),
+        CatchupKind::Redraw => {
+            // From the start again: the new outage may have changed tiles
+            // already redrawn.
+            info!(
+                "Source '{}': redrawing its stored tiles, {} at a time, after the reconnect",
+                name, REDRAW_PAGE
+            );
+            catchup.redraw = Some(Redraw::new(source.version));
+        }
+    }
+}
+
+/// Run the next step of a catch-up.
+async fn catch_up_step(
+    shared: &Arc<WorkerShared>,
+    registry: &Registry,
+    name: &str,
+    catchup: &mut Catchup,
+    retry: &mut Vec<UpdateEvent>,
+    step: Step,
+) {
+    match step {
+        Step::Retry => start_catch_up(shared, registry, name, catchup).await,
+        Step::Redraw => redraw_page(shared, registry, name, catchup).await,
+        Step::Regenerated(result) => {
+            finish_regeneration(shared, registry, name, catchup, retry, result).await
+        }
+    }
+}
+
+/// Drop every tile an on-demand source rendered, in its store and in the
+/// tile cache; they are rendered afresh when next requested. `bounds`
+/// widens to the data's extent, since nothing outside it is rendered and
+/// rows may have been added beyond it. A running pre-build read an older
+/// snapshot: it is stopped (writing nothing more) and started again.
+async fn drop_rendered(shared: &WorkerShared, source: &Arc<LiveSource>) -> Result<()> {
+    let started = std::time::Instant::now();
+    let name = source.name();
+    let config = &source.config;
+    let reader = source.update_reader().unwrap_or(&shared.default_reader);
+    let extent = crate::generator::data_extent(config, reader).await;
+    if let Some(build) = source.build_status() {
+        // Copies into the store skip dirty tiles, checked under its lock.
+        build.mark_dirty(&[Bounds {
+            min_lon: -180.0,
+            min_lat: -90.0,
+            max_lon: 180.0,
+            max_lat: 90.0,
+        }]);
+        build.cancel();
+    }
+    let store = source.store.lock().await;
+    let mut deleted = 0;
+    in_transaction(&store, || {
+        deleted = store.delete_all_tiles()?;
+        if let Ok(Some(e)) = &extent {
+            store.widen_bounds([[e.min_lon, e.min_lat, e.max_lon, e.max_lat]], true)?;
+        }
+        Ok(())
+    })?;
+    drop(store);
+    if let Some(cache) = &shared.outputs.cache {
+        cache.clear_source(name);
+    }
+    metrics().tiles_deleted.with(&[name]).add(deleted as u64);
+    if config.prebuild_max_zoom().is_some() {
+        crate::memory::spawn_prebuild(source);
+    }
+    info!(
+        "Source '{}': dropped {} rendered tile(s) after the reconnect; they render afresh on request",
+        name, deleted
+    );
+    caught_up(shared, source, CatchupKind::Drop, deleted, started).await;
+    // The tiles are gone either way; a failed extent is read again.
+    extent.map(|_| ()).context("reading the data's extent")
+}
+
+/// Start regenerating `source` into a scratch file in the background.
+fn start_regeneration(shared: &Arc<WorkerShared>, source: &LiveSource, catchup: &mut Catchup) {
+    let scratch = format!("{}.catchup", source.config.mbtiles_path);
+    let definition = source.config.clone();
+    let task = {
+        let shared = shared.clone();
+        let definition = definition.clone();
+        let scratch = scratch.clone();
+        tokio::spawn(async move {
+            let _turn = shared
+                .regenerations
+                .acquire()
+                .await
+                .context("regenerations closed")?;
+            // A source with its own database generates through a pool of its
+            // own settings, as at startup.
+            let own = crate::generation_reader(&shared.config, &definition)?;
+            let reader = own.as_ref().unwrap_or(&shared.default_reader);
+            crate::filewatch::generate_into(&shared.config, reader, &definition, &scratch).await?;
+            #[cfg(test)]
+            test::at_regeneration(&definition.name).await;
+            Ok(())
+        })
+    };
+    info!(
+        "Source '{}': regenerating after the reconnect; its current tiles are served meanwhile",
+        source.name()
+    );
+    catchup.redraw = None;
+    catchup.regen = Some(Regen {
+        task,
+        scratch,
+        source: definition,
+        version: source.version,
+        started: std::time::Instant::now(),
+        replay: Vec::new(),
+    });
+}
+
+/// A regeneration ended: swap it in and apply again the updates made
+/// meanwhile (they may postdate what it read), or try again later.
+async fn finish_regeneration(
+    shared: &Arc<WorkerShared>,
+    registry: &Registry,
+    name: &str,
+    catchup: &mut Catchup,
+    retry: &mut Vec<UpdateEvent>,
+    result: Result<()>,
+) {
+    let Some(mut regen) = catchup.regen.take() else {
+        return;
+    };
+    let again = std::mem::take(&mut catchup.again);
+    let source = registry.get(name);
+    let current = source.as_ref().filter(|s| s.version == regen.version);
+    let result = match (result, current) {
+        (Ok(()), Some(source)) => {
+            let store = source.store.lock().await;
+            crate::filewatch::blocking(|| store.replace_contents_from(&regen.scratch))
+                .with_context(|| format!("Failed to swap in {}", regen.scratch))
+        }
+        (result, _) => result,
+    };
+    crate::filewatch::remove_scratch(&regen.source, &regen.scratch);
+    let Some(source) = current else {
+        // Removed, or replaced by a definition that catches up on its own.
+        if source.is_some() {
+            start_catch_up(shared, registry, name, catchup).await;
+        }
+        return;
+    };
+    crate::generator::record_generation(name, regen.started, &result);
+    match result {
+        Ok(()) => {
+            catchup.failures = 0;
+            if let Some(cache) = &shared.outputs.cache {
+                cache.clear_source(name);
+            }
+            info!(
+                "Source '{}': regenerated after the reconnect in {:.1}s; applying {} update(s) made meanwhile again",
+                name,
+                regen.started.elapsed().as_secs_f64(),
+                regen.replay.len()
+            );
+            retry.append(&mut regen.replay);
+            caught_up(shared, source, CatchupKind::Regenerate, 0, regen.started).await;
+            if again {
+                start_regeneration(shared, source, catchup);
+            }
+        }
+        // The current tiles stay, with the updates applied to them.
+        Err(e) => catchup.failed(source, CatchupKind::Regenerate, &e),
+    }
+}
+
+/// Render the next page of stored tiles again, or finish the redraw.
+async fn redraw_page(
+    shared: &WorkerShared,
+    registry: &Registry,
+    name: &str,
+    catchup: &mut Catchup,
+) {
+    let Some(source) = registry.get(name) else {
+        catchup.redraw = None;
+        return;
+    };
+    let Some(redraw) = catchup.redraw.as_mut() else {
+        return;
+    };
+    if redraw.version != source.version {
+        // Replaced: the new definition's tiles, from the start.
+        *redraw = Redraw::new(source.version);
+    }
+    let config = &source.config;
+    let page = source
+        .store
+        .lock()
+        .await
+        .tile_coords_after(redraw.after, REDRAW_PAGE);
+    let page = match page {
+        Ok(page) => page,
+        Err(e) => {
+            redraw_failed(redraw, &source, None, &e);
+            return;
+        }
+    };
+    let Some(last) = page.last().copied() else {
+        let redraw = catchup.redraw.take().expect("a redraw");
+        catchup.failures = 0;
+        info!(
+            "Source '{}': redrew {} stored tile(s) after the reconnect in {:.1}s",
+            name,
+            redraw.tiles,
+            redraw.started.elapsed().as_secs_f64()
+        );
+        caught_up(
+            shared,
+            &source,
+            CatchupKind::Redraw,
+            redraw.tiles,
+            redraw.started,
+        )
+        .await;
+        return;
+    };
+    let tiles: Vec<TileCoord> = page
+        .into_iter()
+        .filter(|t| (config.min_zoom..=config.max_zoom).contains(&t.z))
+        .collect();
+    if !tiles.is_empty() {
+        let reader = source.update_reader().unwrap_or(&shared.default_reader);
+        let replacements = source.store.lock().await.replacement_count();
+        let encoded = regenerate_tiles(&shared.config, reader, config, &tiles).await;
+        let cache = shared.outputs.cache.as_ref();
+        match write_tiles(
+            config,
+            &source.store,
+            cache,
+            &encoded,
+            &[],
+            Some(replacements),
+        )
+        .await
+        {
+            // Swapped meanwhile: this page again.
+            Ok(false) => return,
+            Ok(true) if encoded.len() == tiles.len() => {}
+            Ok(true) => {
+                let e = anyhow::anyhow!(
+                    "{} of {} tile(s) failed to render",
+                    tiles.len() - encoded.len(),
+                    tiles.len()
+                );
+                if redraw_failed(redraw, &source, Some(last), &e) {
+                    return;
+                }
+            }
+            Err(e) => {
+                if redraw_failed(redraw, &source, Some(last), &e) {
+                    return;
+                }
+            }
+        }
+    }
+    redraw.after = Some(last);
+    redraw.tiles += tiles.len();
+    redraw.failures = 0;
+    redraw.not_before = None;
+}
+
+/// A page of a redraw failed. Returns true to try it again after a backoff,
+/// false (after [`UPDATE_RETRIES`]) to move past it.
+fn redraw_failed(
+    redraw: &mut Redraw,
+    source: &LiveSource,
+    last: Option<TileCoord>,
+    e: &anyhow::Error,
+) -> bool {
+    let name = source.name();
+    metrics().update_errors.with(&[name]).inc();
+    source.stats.record_error(e);
+    redraw.failures += 1;
+    if redraw.failures <= UPDATE_RETRIES || last.is_none() {
+        let wait = Duration::from_secs(1 << (redraw.failures - 1).min(6));
+        error!(
+            "Source '{}': redrawing stored tiles after the reconnect failed, retrying in {}s: {:#}",
+            name,
+            wait.as_secs(),
+            e
+        );
+        redraw.not_before = Some(Instant::now() + wait);
+        return true;
+    }
+    error!(
+        "Source '{}': redrawing stored tiles after the reconnect failed, moving past them: {:#}",
+        name, e
+    );
+    false
+}
+
+/// A catch-up of `source` is done: count it, publish, and tell webhooks and
+/// SSE clients the whole source may have changed (a regeneration as a
+/// generation, the others as an update without `areas`, which every
+/// viewport receives).
+async fn caught_up(
+    shared: &WorkerShared,
+    source: &LiveSource,
+    kind: CatchupKind,
+    tiles: usize,
+    started: std::time::Instant,
+) {
+    let name = source.name();
+    let config = &shared.config;
+    metrics()
+        .reconnect_refreshes
+        .with(&[name, kind.action()])
+        .inc();
+    let regenerated = kind == CatchupKind::Regenerate;
+    if let Some(publisher) = &shared.outputs.publisher {
+        let (enabled, reason) = if regenerated {
+            (
+                config.publish.publish_on_generate_enabled(),
+                "full-generate",
+            )
+        } else {
+            (
+                config.publish.publish_on_update_enabled(),
+                "incremental-update",
+            )
+        };
+        if enabled {
+            // Fold the WAL into the file first, or a copy misses the commits.
+            let published = match source.store.lock().await.checkpoint() {
+                Ok(()) => {
+                    publisher
+                        .publish_mbtiles(&source.config.mbtiles_path, reason)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = published {
+                error!("Source '{}': publishing failed: {:#}", name, e);
+            }
+        }
+    }
+    let Some(event_tx) = &shared.outputs.event_tx else {
+        return;
+    };
+    let event = if regenerated {
+        crate::events::TileEvent::GenerateComplete {
+            source: name.to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+        }
+    } else {
+        let zooms = (source.config.min_zoom..=source.config.max_zoom).collect();
+        let layers = source
+            .config
+            .layers
+            .iter()
+            .flat_map(|l| {
+                std::iter::once(l.name.clone())
+                    .chain(l.derived_layers().into_iter().map(|(n, _)| n))
+            })
+            .collect();
+        crate::events::TileEvent::update_complete(
+            name.to_string(),
+            tiles,
+            &zooms,
+            source.config.max_zoom,
+            layers,
+        )
+    };
+    let _ = event_tx.send(event);
 }
 
 /// Apply `events` to `source` once, with its metrics. Returns the changes

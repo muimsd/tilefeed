@@ -808,6 +808,41 @@ impl MbtilesStore {
         Ok(result)
     }
 
+    /// Up to `limit` stored tiles (XYZ) after `after` (XYZ, exclusive; `None`
+    /// for the first), in a stable order, for walking every tile in pages
+    /// while writes go on.
+    pub fn tile_coords_after(
+        &self,
+        after: Option<crate::tiles::TileCoord>,
+        limit: usize,
+    ) -> Result<Vec<crate::tiles::TileCoord>> {
+        // TMS order: row values compare on the index `(z, column, row)`.
+        let (z, x, tms_y) = match after {
+            Some(t) => (t.z as i64, t.x as i64, ((1u32 << t.z) - 1 - t.y) as i64),
+            None => (-1, -1, -1),
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT zoom_level, tile_column, tile_row FROM tiles
+             WHERE (zoom_level, tile_column, tile_row) > (?1, ?2, ?3)
+             ORDER BY zoom_level, tile_column, tile_row LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![z, x, tms_y, limit as i64], |row| {
+            let z: u8 = row.get(0)?;
+            let tms_y: u32 = row.get(2)?;
+            Ok(crate::tiles::TileCoord {
+                z,
+                x: row.get(1)?,
+                y: (1u32 << z) - 1 - tms_y,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Delete every stored tile, returning how many there were.
+    pub fn delete_all_tiles(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM tiles", [])?)
+    }
+
     /// Get raw tile data by TMS coordinates (no y-flip)
     pub fn get_tile_raw_tms(&self, z: u8, x: u32, tms_y: u32) -> Result<Option<Vec<u8>>> {
         // Cached: an export calls this once per tile, and recompiling the SQL

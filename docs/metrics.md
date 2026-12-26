@@ -138,12 +138,16 @@ pre-builds of on-demand sources.
 | `tilefeed_update_errors_total` | counter | `source` | Update batches that failed |
 | `tilefeed_update_duration_seconds` | histogram | `source` | Duration of an update batch |
 | `tilefeed_listener_reconnects_total` | counter | — | PostgreSQL LISTEN/NOTIFY reconnection attempts |
+| `tilefeed_reconnect_refreshes_total` | counter | `source`, `action` | Sources brought up to date after the listener reconnected ([After a lost connection](configuration.md#after-a-lost-connection)). `action`: `dropped` (on-demand), `regenerated`, `redrawn` (stored tiles rendered again) |
 | `tilefeed_listen_channels` | gauge | — | Channels the listener LISTENs on (the distinct `channel`s of all sources) |
 
 A rising `unknown_layer` count means a database trigger is passing a layer name that
 no `[[sources.layers]]` declares — the notification is dropped and those tiles go
 stale. `tilefeed_listener_reconnects_total` climbing means the database connection
-keeps dropping, during which updates are missed entirely.
+keeps dropping. Notifications sent while it is down are lost, but each reconnect
+brings every source up to date (`tilefeed_reconnect_refreshes_total`), so tiles
+don't stay stale and no restart is needed; frequent reconnects cost a catch-up
+each.
 
 ### Sources and the admin API
 

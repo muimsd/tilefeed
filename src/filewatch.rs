@@ -281,27 +281,11 @@ async fn regenerate(
     store: &Mutex<MbtilesStore>,
 ) -> Result<()> {
     let scratch = format!("{}.regen", source.mbtiles_path);
-    let mut target = source.clone();
-    target.mbtiles_path = scratch.clone();
-    // What an earlier regeneration's build left (never resumed: the files
-    // changed since) goes before and after.
-    let clean = || {
-        crate::mbtiles::MbtilesStore::remove_files(&scratch);
-        crate::memory::remove_build_work(&target);
-    };
-    clean();
 
     let mut attempt = 1;
     let result = loop {
         let before = store.lock().await.commit_count();
-        if let Err(e) = crate::generator::generate_source(
-            &target,
-            reader,
-            config.tippecanoe_bin.as_deref(),
-            config.ogr2ogr_bin.as_deref(),
-        )
-        .await
-        {
+        if let Err(e) = generate_into(config, reader, source, &scratch).await {
             break Err(e);
         }
         let store = store.lock().await;
@@ -326,13 +310,43 @@ async fn regenerate(
             .with_context(|| format!("Failed to swap in {}", scratch));
     };
 
-    clean();
+    remove_scratch(source, &scratch);
     result
+}
+
+/// Generate `source` into `scratch` (a file beside its MBTiles, never the
+/// one served) with its own backend, for swapping in with
+/// [`MbtilesStore::replace_contents_from`]. Whatever an earlier generation
+/// left there is removed first, never resumed: the data changed since.
+pub(crate) async fn generate_into(
+    config: &AppConfig,
+    reader: &PostgisReader,
+    source: &SourceConfig,
+    scratch: &str,
+) -> Result<()> {
+    remove_scratch(source, scratch);
+    let mut target = source.clone();
+    target.mbtiles_path = scratch.to_string();
+    crate::generator::generate_source(
+        &target,
+        reader,
+        config.tippecanoe_bin.as_deref(),
+        config.ogr2ogr_bin.as_deref(),
+    )
+    .await
+}
+
+/// Remove `scratch` and what a build into it left (work file, journal).
+pub(crate) fn remove_scratch(source: &SourceConfig, scratch: &str) {
+    let mut target = source.clone();
+    target.mbtiles_path = scratch.to_string();
+    crate::mbtiles::MbtilesStore::remove_files(scratch);
+    crate::memory::remove_build_work(&target);
 }
 
 /// Run blocking work in place, letting the runtime move other tasks off
 /// this worker when it can (a multi-threaded runtime, as the binary uses).
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),

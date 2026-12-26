@@ -414,6 +414,9 @@ pub struct Metrics {
     pub update_errors: Family<Counter>,
     pub update_duration: Family<Histogram>,
     pub listener_reconnects: Family<Counter>,
+    /// Sources brought up to date after the listener reconnected, by
+    /// `action`: dropped (on-demand), regenerated, redrawn (stored tiles).
+    pub reconnect_refreshes: Family<Counter>,
     /// NOTIFY channels the listener is LISTENing on.
     pub listen_channels: Family<Gauge>,
 
@@ -730,6 +733,12 @@ impl Metrics {
                 &[],
                 Counter::default,
             ),
+            reconnect_refreshes: Family::new(
+                "tilefeed_reconnect_refreshes_total",
+                "Sources brought up to date after the LISTEN connection was re-established, by action.",
+                &["source", "action"],
+                Counter::default,
+            ),
             listen_channels: Family::new(
                 "tilefeed_listen_channels",
                 "NOTIFY channels the listener is LISTENing on.",
@@ -864,6 +873,7 @@ impl Metrics {
         self.memory_features_dropped.forget_source(source);
         self.memory_tiles_limited.forget_source(source);
         self.low_zoom_flushes.forget_source(source);
+        self.reconnect_refreshes.forget_source(source);
     }
 
     /// Seconds since the registry was created (process start, in practice).
@@ -933,6 +943,7 @@ impl Metrics {
         self.update_errors.encode(&mut out);
         self.update_duration.encode(&mut out);
         self.listener_reconnects.encode(&mut out);
+        self.reconnect_refreshes.encode(&mut out);
         self.listen_channels.encode(&mut out);
 
         self.sources.encode(&mut out);

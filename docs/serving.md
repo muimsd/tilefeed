@@ -146,7 +146,9 @@ The `GET /events` endpoint provides a live stream of tile update events using [S
 
 `areas` lists where the change happened: the bounding box (`[west, south, east, north]`, EPSG:4326) of each changed feature's new and old geometry, with the zoom range its layer is encoded at. An event carries at most 64 areas; beyond that they are merged into larger boxes, which can only widen the region, never narrow it. An empty `areas` means the extent is unknown and should be treated as "anywhere".
 
-**`generate_complete`** — Sent after a full tile generation:
+After the LISTEN connection to PostgreSQL is re-established, each on-demand source, and each admin source serving a file, sends an `update_complete` with empty `areas` once it has [caught up](configuration.md#after-a-lost-connection) on the changes no notification announced, so every map refetches its tiles.
+
+**`generate_complete`** — Sent after a full tile generation, including the regeneration that brings a generated source up to date after a lost LISTEN connection:
 
 ```json
 {
