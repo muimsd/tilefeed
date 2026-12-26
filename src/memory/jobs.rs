@@ -189,7 +189,7 @@ impl Jobs {
         }
         if jobs == 1 {
             // One job always runs: a build holds at least that.
-            let _ = budget.charge(held + per_job);
+            let _ = budget.try_charge(held + per_job);
         }
         if jobs != self.current {
             self.current = jobs;

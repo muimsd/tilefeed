@@ -9,7 +9,7 @@ layer); with many tiles that is most of its time.
 data's size first and builds in memory when it fits the budget, by chunks
 (one area's rows at a time) when it doesn't, and tile by tile from PostGIS
 when not even a small chunk does. Whichever way, it writes the same tiles,
-and it never fails for lack of memory.
+and a load that outgrows the budget doesn't stop the build.
 
 ```toml
 [[sources]]
@@ -113,6 +113,18 @@ A layer whose geometry column has an SRID other than 4326 or 3857 (or none
 declared) has no bounding-box test the planner can estimate; its rows are
 taken as spread evenly over the data's extent.
 
+Tiles rendered one by one hold their tile's rows while they are cut, as the
+native backend does. The budget decides how many run at once, but a single
+low-zoom tile over dense data holds most of it, budget or not: give `auto` a
+budget its low zooms fit in, or start the source at a deeper `min_zoom`.
+
+A chunk loads its rows by a test in degrees, while tiles are cut by a test in
+Web Mercator (see [the differences](#differences-from-the-native-backend)). A
+long, sparse segment near a chunk's edge can therefore count as touching a
+tile there and not be in the chunk, and then that tile lacks it. Segments
+whose two lines (in degrees and in Mercator) stay within the chunk's clip
+buffer of each other, as short ones do, are always in it.
+
 Which way a build went, and why, is logged (`Source 'parcels': building by
 chunks (zoom 0-14): estimated 58 MB, over the 18 MB data may take of its
 24 MB budget`, then `Build of source 'parcels' complete (by chunks: 8 chunks
@@ -150,7 +162,8 @@ has no `fallback`: it builds by chunks or tile by tile instead):
 
 `[sources.memory] bounds = [west, south, east, north]` loads (and cuts) only
 the features intersecting that box, for a source whose table covers more
-than you tile.
+than you tile. Tiles of the source rendered one by one from PostGIS (by
+`auto`, pre-builds, on-demand renders and updates) are held to it too.
 
 The budget covers the loaded data and the cutting: the tiles being cut and
 the writer's batches (up to four, of at most 32 MB, a sixteenth of what the

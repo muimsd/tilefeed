@@ -639,8 +639,8 @@ fn describe(mode: Mode, plan: &super::status::PlanView) -> String {
 }
 
 /// Build zooms `min_z..=max_z` of `source` into `sink` in whichever way
-/// fits: everything in memory, by chunks, or tile by tile. Never fails for
-/// lack of memory: a load that outgrows the budget is freed and re-planned.
+/// fits: everything in memory, by chunks, or tile by tile. A load that
+/// outgrows the budget is freed and re-planned, not an error.
 async fn auto_build(
     source: &SourceConfig,
     reader: &PostgisReader,
@@ -851,6 +851,12 @@ async fn auto_build(
         };
         let overhead = est.map_or(0, |e| e.overhead);
         let estimated = overhead + (data as f64 * scale) as u64;
+        if estimated > data_limit {
+            // Planned before a load raised the scale: plan it again.
+            status.drop_chunk();
+            frontier.push(chunk);
+            continue;
+        }
         // One chunk at a time: what the last one held is given back first.
         budget.release_all();
         publish_reserved();

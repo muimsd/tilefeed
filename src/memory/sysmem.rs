@@ -80,8 +80,9 @@ fn mem_available(meminfo: &str) -> Option<u64> {
 }
 
 /// The process's cgroup directories to look in: its own (from
-/// `/proc/self/cgroup`), then the mount's root (inside a container the
-/// cgroup namespace usually makes them the same).
+/// `/proc/self/cgroup`) and its parents, whose limits hold it too, up to the
+/// mount's root (inside a container the cgroup namespace usually makes them
+/// the same).
 fn cgroup_dirs(root: &Path, v1: bool) -> Vec<PathBuf> {
     let base = if v1 {
         root.join("sys/fs/cgroup/memory")
@@ -103,9 +104,10 @@ fn cgroup_dirs(root: &Path, v1: bool) -> Vec<PathBuf> {
                 controllers.is_empty()
             };
             if ours {
-                let rel = path.trim_start_matches('/');
-                if !rel.is_empty() {
+                let mut rel = Path::new(path.trim_start_matches('/'));
+                while !rel.as_os_str().is_empty() {
                     dirs.push(base.join(rel));
+                    rel = rel.parent().unwrap_or(Path::new(""));
                 }
             }
         }
@@ -118,21 +120,28 @@ fn read_u64(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// Limit minus usage of the process's cgroup, `None` without a limit.
+/// Limit minus usage of the process's cgroup (the least of it and its
+/// parents'), `None` without a limit.
 fn cgroup_room(root: &Path) -> Option<u64> {
+    let mut v2 = false;
+    let mut room: Option<u64> = None;
     for dir in cgroup_dirs(root, false) {
         let Ok(max) = std::fs::read_to_string(dir.join("memory.max")) else {
             continue;
         };
-        let max = max.trim();
-        if max == "max" {
-            return None;
-        }
-        let (Ok(max), Some(current)) = (max.parse::<u64>(), read_u64(&dir.join("memory.current")))
-        else {
+        v2 = true;
+        let (Ok(max), Some(current)) = (
+            max.trim().parse::<u64>(),
+            read_u64(&dir.join("memory.current")),
+        ) else {
+            // "max": no limit here
             continue;
         };
-        return Some(max.saturating_sub(current));
+        let here = max.saturating_sub(current);
+        room = Some(room.map_or(here, |r| r.min(here)));
+    }
+    if v2 {
+        return room;
     }
     for dir in cgroup_dirs(root, true) {
         let (Some(limit), Some(usage)) = (
@@ -143,11 +152,12 @@ fn cgroup_room(root: &Path) -> Option<u64> {
         };
         // v1 reports "no limit" as a huge number (a page-rounded i64::MAX).
         if limit >= 1 << 62 {
-            return None;
+            continue;
         }
-        return Some(limit.saturating_sub(usage));
+        let here = limit.saturating_sub(usage);
+        room = Some(room.map_or(here, |r| r.min(here)));
     }
-    None
+    room
 }
 
 #[cfg(test)]
@@ -215,6 +225,16 @@ mod tests {
                 source: RoomSource::Cgroup
             })
         );
+        // No limit on the cgroup, one on its parent
+        let root = fake_root(&[
+            ("proc/meminfo", MEMINFO),
+            ("proc/self/cgroup", "0::/app.slice/tilefeed\n"),
+            ("sys/fs/cgroup/app.slice/tilefeed/memory.max", "max\n"),
+            ("sys/fs/cgroup/app.slice/tilefeed/memory.current", "1\n"),
+            ("sys/fs/cgroup/app.slice/memory.max", "1073741824\n"),
+            ("sys/fs/cgroup/app.slice/memory.current", "536870912\n"),
+        ]);
+        assert_eq!(read(root.path()).unwrap().bytes, 512 << 20);
         // No limit on the cgroup: MemAvailable
         let root = fake_root(&[
             ("proc/meminfo", MEMINFO),

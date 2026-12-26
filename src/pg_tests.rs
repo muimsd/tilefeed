@@ -2755,6 +2755,59 @@ table = "anysrid"
     assert!((0.35..0.65).contains(&ratio), "{half} of {all}");
 }
 
+/// Tiles rendered one by one keep to `[sources.memory] bounds`, as a load
+/// of the bounds does.
+#[tokio::test]
+async fn auto_tile_by_tile_keeps_to_bounds() {
+    use crate::memory::plan::{test::set, test::Override};
+    let sql = "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
+        INSERT INTO pts SELECT i, 'p' || i, ST_Point(2.0 + (i % 60) * 0.01, 48.6 + (i / 60) * 0.01, 4326)
+        FROM generate_series(0, 2399) i;";
+    let source = |name: &str, backend: &str| {
+        format!(
+            r#"
+[[sources]]
+name = "{name}"
+mbtiles_path = "{{dir}}/{name}.mbtiles"
+min_zoom = 6
+max_zoom = 11
+generation_backend = "{backend}"
+[sources.memory]
+bounds = [2.0, 48.6, 2.3, 49.0]
+[[sources.layers]]
+name = "{name}_pts"
+schema = "it_auto_bounds"
+table = "pts"
+"#
+        )
+    };
+    let sources = format!(
+        "{}{}",
+        source("it_ab_memory", "memory"),
+        source("it_ab_tiles", "auto")
+    );
+    set(
+        "it_ab_tiles",
+        Override {
+            limit_bytes: Some(1),
+            ..Override::default()
+        },
+    );
+    let Some(db) = TestDb::new("it_auto_bounds", sql, &sources).await else {
+        return;
+    };
+    db.generate().await;
+    let memory = renamed(all_features(&db.store(0)), "it_ab_memory");
+    let tiles = renamed(all_features(&db.store(1)), "it_ab_tiles");
+    assert!(memory.len() > 10, "{} tiles", memory.len());
+    assert_eq!(memory, tiles);
+    // Only points within the bounds: ids with i % 60 <= 30
+    assert!(memory
+        .values()
+        .flat_map(|l| l.values().flatten())
+        .all(|(id, _)| id % 60 <= 30));
+}
+
 /// A build that doesn't fit its budget stops loading and fails, leaving the
 /// MBTiles it would have replaced alone; with `fallback = "native"` the
 /// source is generated anyway, with the native backend's tiles.

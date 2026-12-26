@@ -199,6 +199,29 @@ async fn layer_query(
     }
 }
 
+/// Rows of `layer` touching `b` by their geometry (or label column): what a
+/// load of `b` reads, as a condition with `b` written out.
+fn within_bounds(layer: &LayerConfig, b: &Bounds) -> String {
+    let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
+    let envelope = format!(
+        "ST_MakeEnvelope({:?}, {:?}, {:?}, {:?}, 4326)",
+        b.min_lon, b.min_lat, b.max_lon, b.max_lat
+    );
+    let mut sides = vec![format!(
+        "({} IS NOT NULL AND ST_Intersects({}, {envelope}))",
+        quote(geom_col),
+        layer.col_4326(geom_col)
+    )];
+    if let Some(col) = layer.active_label_column() {
+        sides.push(format!(
+            "({} IS NOT NULL AND ST_Intersects({}, {envelope}))",
+            quote(col),
+            layer.col_4326(col)
+        ));
+    }
+    format!("({})", sides.join(" OR "))
+}
+
 fn params(q: &LayerQuery) -> Vec<&(dyn ToSql + Sync)> {
     let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
     if let Some(b) = &q.bounds {
@@ -343,12 +366,19 @@ pub(crate) async fn load(
     let mut client = reader.client().await?;
     match area {
         Area::Tile(tile) => {
+            let limit = super::plan::configured_bounds(source);
             for (i, layer) in source.layers.iter().enumerate() {
                 if !source.layer_applies_at_zoom(layer, tile.z) {
                     continue;
                 }
                 let keep = source.point_keep_fraction(layer, tile.z);
-                let q = layer_query(reader, &client, layer, &area, keep).await;
+                let mut q = layer_query(reader, &client, layer, &area, keep).await;
+                if let Some(b) = &limit {
+                    // As a full load within `bounds` reads them.
+                    let within = format!(" AND {}", within_bounds(layer, b));
+                    q.sql.push_str(&within);
+                    q.from_where.push_str(&within);
+                }
                 let rows = crate::postgis::query_cached(&client, &q.sql, &params(&q))
                     .await
                     .with_context(|| format!("Failed to query layer '{}'", layer.name))?;
