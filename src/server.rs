@@ -262,6 +262,11 @@ async fn serve_tile(
 ) -> Response {
     let m = metrics();
 
+    #[cfg(test)]
+    if source == tests::PANICKING_SOURCE {
+        panic!("test panic answering a tile of {source}");
+    }
+
     let y: u32 = match y_pbf.strip_suffix(".pbf").and_then(|y| y.parse().ok()) {
         Some(y) => y,
         None => {
@@ -927,6 +932,41 @@ mod tests {
 
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERVER_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// A tile request for this source panics in `serve_tile` (test builds only).
+    pub(super) const PANICKING_SOURCE: &str = "test_panicking_source";
+
+    /// A handler's panic is answered 500 by `CatchPanicLayer`, and the router
+    /// goes on answering: the panic unwound through axum and tower-http rather
+    /// than aborting. release.yml runs this on the release toolchain too
+    /// (cargo-zigbuild, whose linker and unwinder differ from the host's).
+    #[tokio::test]
+    async fn a_panicking_request_is_answered_500_and_serving_goes_on() {
+        let (path, store) = make_test_store();
+        let mut stores = HashMap::new();
+        stores.insert("test_source".to_string(), Arc::new(Mutex::new(store)));
+        let app = make_app(make_test_config(), stores);
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+
+        let panicking = format!("/{PANICKING_SOURCE}/0/0/0.pbf");
+        assert_eq!(
+            get(panicking.clone()).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(get("/test_source/0/0/0.pbf".into()).await, StatusCode::OK);
+        // Again: the first panic left nothing poisoned behind
+        assert_eq!(get(panicking).await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(get("/test_source/0/0/0.pbf".into()).await, StatusCode::OK);
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn make_test_store() -> (String, MbtilesStore) {
         let id = SERVER_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);

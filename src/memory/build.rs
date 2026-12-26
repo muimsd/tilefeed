@@ -2057,6 +2057,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A panic in a spawned task, blocking (a tile's cut) or async, unwinds
+    /// into a `JoinError` and the runtime goes on. release.yml runs this on
+    /// the release toolchain too.
+    #[tokio::test]
+    async fn a_task_panic_is_a_panic_of_the_build() {
+        let joined = tokio::task::spawn_blocking(|| -> Result<()> { panic!("cut on fire") }).await;
+        let e = Panicked::from_join("cutting the tile", joined.unwrap_err());
+        assert!(is_panicked(&e), "{e:#}");
+        assert!(format!("{e:#}").contains("cut on fire"), "{e:#}");
+
+        let joined = tokio::spawn(async { panic!("render on fire") }).await;
+        let e = Panicked::from_join("rendering the tile", joined.unwrap_err());
+        assert!(format!("{e:#}").contains("render on fire"), "{e:#}");
+
+        assert_eq!(tokio::spawn(async { 7 }).await.unwrap(), 7);
+    }
+
     #[test]
     fn a_writer_panic_is_a_panic_of_the_build() {
         let joined = std::thread::spawn(|| -> Result<()> { panic!("disk on fire") }).join();

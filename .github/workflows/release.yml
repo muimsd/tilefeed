@@ -28,15 +28,16 @@ jobs:
     strategy:
       matrix:
         include:
-          # macos-15 rather than macos-latest: v0.18.0's job was cancelled
-          # three times after ~15 minutes without a macos-latest runner
-          # (macos-14 is retired). No guarantee of a runner either: if it is
+          # macos-15 rather than macos-latest: macos-latest jobs were cancelled
+          # ("not acquired by Runner ... capacity constraints") in v0.18.0 and
+          # in this workflow's dry runs (macos-14 is retired). macos-15 is
+          # arm64 too, so no guarantee of a runner either: if a job is
           # cancelled waiting, re-run the failed jobs.
           - os: macos-15
             target: aarch64-apple-darwin
             artifact: tilefeed
             archive: tilefeed-aarch64-apple-darwin.tar.gz
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             artifact: tilefeed
             archive: tilefeed-x86_64-apple-darwin.tar.gz
@@ -118,13 +119,45 @@ jobs:
           sudo apt-get install -y protobuf-compiler rpm
           cargo install --locked cargo-deb@3.8.0
           if [ -n "${{ matrix.rpm }}" ]; then cargo install --locked cargo-generate-rpm@0.21.1; fi
+      - name: Unit tests on the glibc floor
+        # The whole unit suite, built by the same toolchain for the same
+        # target, on the oldest distributions: panics must unwind (the
+        # server's CatchPanicLayer, panicking tasks and threads; see
+        # a_panicking_request_is_answered_500_and_serving_goes_on), not abort.
+        # --init: some tests count on not being PID 1. The repository is the
+        # working directory, for the tests that read examples/. Before the
+        # release build: --tests also links the binary (for tests/), which
+        # must not happen after objcopy below.
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: |
+          TESTS=$(cargo zigbuild --release --tests --target "${{ matrix.target }}.$GLIBC_FLOOR" --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.kind == ["bin"]) | .executable')
+          [ -n "$TESTS" ] || { echo "::error::no unit test binary built"; exit 1; }
+          for IMAGE in debian:10 rockylinux:8; do
+            echo "::group::$IMAGE"
+            docker run --rm --init -e RUST_BACKTRACE=1 -v "$PWD:/repo:ro" -w /repo "$IMAGE" "/repo/${TESTS#"$PWD"/}"
+            echo "::endgroup::"
+          done
       - name: Build release binary
-        # Output goes to target/<target>/release, without the glibc suffix
-        run: cargo zigbuild --release --target "${{ matrix.target }}.$GLIBC_FLOOR"
-      - name: Check the glibc floor
+        # Output goes to target/<target>/release, without the glibc suffix.
+        # Cargo's default (strip = "debuginfo") has zig's linker strip the
+        # symbol table too, and a panic's backtrace then has no function
+        # names; build with everything and drop only the debug info instead.
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: |
+          cargo zigbuild --release --target "${{ matrix.target }}.$GLIBC_FLOOR"
+          objcopy --strip-debug target/${{ matrix.target }}/release/tilefeed
+      - name: Check the binary
         run: |
           BIN=target/${{ matrix.target }}/release/tilefeed
           file "$BIN"
+          ls -l "$BIN"
+          if ! readelf -S "$BIN" | grep -q '\.symtab'; then
+            echo "::error::tilefeed has no symbol table: backtraces would have no function names"
+            exit 1
+          fi
           # Every versioned glibc symbol the binary needs; none may be newer
           NEWEST=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
           echo "Newest glibc symbol version: $NEWEST (floor $GLIBC_FLOOR)"
@@ -144,9 +177,11 @@ jobs:
         run: tar czf "$ARCHIVE" -C target/${{ matrix.target }}/release tilefeed
       - name: Package .deb
         # --no-build packages the zigbuilt binary; --target maps the
-        # target/release asset paths to target/<target>/release
+        # target/release asset paths to target/<target>/release. --no-strip
+        # keeps its symbol table, as in the tar.gz and the .rpm (it has no
+        # debug info left to strip).
         run: |
-          cargo deb --no-build --target ${{ matrix.target }} --output "$DEB"
+          cargo deb --no-build --no-strip --target ${{ matrix.target }} --output "$DEB"
           dpkg-deb --info "$DEB"
           DEPENDS=$(dpkg-deb -f "$DEB" Depends)
           if [ "$DEPENDS" != "libc6 (>= $GLIBC_FLOOR)" ]; then
