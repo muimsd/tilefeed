@@ -156,9 +156,10 @@ fn read_progress(store: &MbtilesStore) -> Result<Progress> {
     Ok(p)
 }
 
-/// Open the work file a crashed attempt left at `path`, if it is sound and
-/// of `fingerprint`: quick-checked, its metadata and progress readable.
-fn reopen(path: &str, fingerprint: &str) -> Result<(MbtilesStore, Progress)> {
+/// Open the work file a crashed attempt left at `path`, if it is sound, of
+/// `fingerprint` and drew its ids as `ids` does (`PostgisReader::id_schemes`):
+/// quick-checked, its metadata and progress readable.
+fn reopen(path: &str, fingerprint: &str, ids: &str) -> Result<(MbtilesStore, Progress)> {
     // Opening replays a WAL the crash left behind.
     let store = MbtilesStore::open(path)?;
     store.check_integrity()?;
@@ -166,6 +167,9 @@ fn reopen(path: &str, fingerprint: &str) -> Result<(MbtilesStore, Progress)> {
         Some(f) if f == fingerprint => {}
         Some(_) => bail!("it was built from another definition"),
         None => bail!("it has no fingerprint"),
+    }
+    if get_meta(&store, "feature_ids")?.as_deref() != Some(ids) {
+        bail!("its feature ids were drawn from id columns of other types");
     }
     let progress = read_progress(&store)?;
     Ok((store, progress))
@@ -177,6 +181,7 @@ fn reopen(path: &str, fingerprint: &str) -> Result<(MbtilesStore, Progress)> {
 pub(crate) fn open(
     path: &Path,
     fingerprint: &str,
+    ids: &str,
     name: &str,
     description: &str,
     fresh: bool,
@@ -188,7 +193,7 @@ pub(crate) fn open(
         );
     }
     if Path::new(&p).exists() && !fresh {
-        match reopen(&p, fingerprint) {
+        match reopen(&p, fingerprint, ids) {
             Ok((store, progress)) => {
                 if progress.units() > 0 {
                     info!(
@@ -205,6 +210,7 @@ pub(crate) fn open(
     store.write_default_metadata(name, description)?;
     store.conn().execute_batch(SCHEMA)?;
     set_meta(&store, "fingerprint", fingerprint)?;
+    set_meta(&store, "feature_ids", ids)?;
     Ok((store, Progress::default()))
 }
 
@@ -472,7 +478,7 @@ mod tests {
         let path = d.join("s.build");
         let t = TileCoord { z: 3, x: 1, y: 2 };
         {
-            let (store, progress) = open(&path, "fp1", "s", "d", false).unwrap();
+            let (store, progress) = open(&path, "fp1", "l=int", "s", "d", false).unwrap();
             assert_eq!(progress.units(), 0);
             store.begin_transaction().unwrap();
             store.put_tile(3, 1, 2, b"tile").unwrap();
@@ -501,7 +507,7 @@ mod tests {
                 std::mem::forget(store);
             }
         }
-        let (store, progress) = open(&path, "fp1", "s", "d", false).unwrap();
+        let (store, progress) = open(&path, "fp1", "l=int", "s", "d", false).unwrap();
         assert_eq!(progress.zooms, HashSet::from([2]));
         assert!(progress.chunks.contains(&t) && progress.forced.contains(&t));
         assert_eq!(progress.tiles.get(&t), Some(&true));
@@ -509,10 +515,30 @@ mod tests {
         assert!(store.get_tile(3, 1, 2).unwrap().is_some());
         drop(store);
 
-        let (store, progress) = open(&path, "fp2", "s", "d", false).unwrap();
+        let (store, progress) = open(&path, "fp2", "l=int", "s", "d", false).unwrap();
         assert_eq!(progress.units(), 0, "another definition: discarded");
         assert!(store.get_tile(3, 1, 2).unwrap().is_none());
         drop(store);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_work_file_of_other_id_types_starts_over() {
+        // The same definition, but a layer's id column changed from an
+        // integer to a uuid: its tiles carry the other kind of ids.
+        let d = dir("ids");
+        let path = d.join("s.build");
+        {
+            let (store, _) = open(&path, "fp", "l=int", "s", "d", false).unwrap();
+            store.put_tile(3, 1, 2, b"tile").unwrap();
+            record_units(&store, &[Unit::Zoom(3)]).unwrap();
+        }
+        let (store, progress) = open(&path, "fp", "l=hash:uuid", "s", "d", false).unwrap();
+        assert_eq!(progress.units(), 0, "other id types: discarded");
+        assert!(store.get_tile(3, 1, 2).unwrap().is_none());
+        drop(store);
+        let (_, progress) = open(&path, "fp", "l=hash:uuid", "s", "d", false).unwrap();
+        assert_eq!(progress.units(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -521,7 +547,7 @@ mod tests {
         let d = dir("damaged");
         let path = d.join("s.build");
         {
-            let (store, _) = open(&path, "fp", "s", "d", false).unwrap();
+            let (store, _) = open(&path, "fp", "l=int", "s", "d", false).unwrap();
             store.begin_transaction().unwrap();
             for x in 0..200 {
                 store.put_tile(8, x, 0, &[7u8; 3000]).unwrap();
@@ -537,13 +563,13 @@ mod tests {
             *b = 0xA5;
         }
         std::fs::write(&path, bytes).unwrap();
-        let (store, progress) = open(&path, "fp", "s", "d", false).unwrap();
+        let (store, progress) = open(&path, "fp", "l=int", "s", "d", false).unwrap();
         assert_eq!(progress.units(), 0);
         assert_eq!(store.tile_count().unwrap(), 0);
         drop(store);
         // Not SQLite at all
         std::fs::write(&path, b"not a database").unwrap();
-        let (_, progress) = open(&path, "fp", "s", "d", false).unwrap();
+        let (_, progress) = open(&path, "fp", "l=int", "s", "d", false).unwrap();
         assert_eq!(progress.units(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -556,7 +582,7 @@ mod tests {
         // Not a database: replaced, with what was beside it.
         std::fs::write(&target, b"old").unwrap();
         std::fs::write(d.join("out.mbtiles-wal"), b"stale").unwrap();
-        let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+        let (store, _) = open(&work, "fp", "l=int", "s", "d", false).unwrap();
         store.put_tile(0, 0, 0, b"t").unwrap();
         finish_into(store, &work, &target.to_string_lossy()).unwrap();
         assert!(!work.exists() && !d.join("out.mbtiles-wal").exists());
@@ -578,7 +604,7 @@ mod tests {
     fn damaged_work(d: &Path, name: &str) -> (MbtilesStore, PathBuf) {
         let work = d.join(name);
         {
-            let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+            let (store, _) = open(&work, "fp", "l=int", "s", "d", false).unwrap();
             store.begin_transaction().unwrap();
             for x in 0..512 {
                 store.put_tile(9, x, 0, &[7u8; 2048]).unwrap();
@@ -629,7 +655,7 @@ mod tests {
         drop(served);
         // The next build starts afresh.
         assert!(!work.exists());
-        let (_, progress) = open(&work, "fp", "s", "d", false).unwrap();
+        let (_, progress) = open(&work, "fp", "l=int", "s", "d", false).unwrap();
         assert_eq!(progress.units(), 0);
         MbtilesStore::remove_files(&work.to_string_lossy());
 
@@ -643,7 +669,7 @@ mod tests {
         let path = target.to_string_lossy().to_string();
         let finish = |name: &str| {
             let work = d.join(format!("{name}.build"));
-            let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+            let (store, _) = open(&work, "fp", "l=int", "s", "d", false).unwrap();
             store.put_tile(0, 0, 0, b"new").unwrap();
             finish_into(store, &work, &path).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert!(!work.exists());
@@ -697,7 +723,7 @@ mod tests {
         writer
             .execute_batch("BEGIN IMMEDIATE; UPDATE tiles SET tile_data = CAST('theirs' AS BLOB);")
             .unwrap();
-        let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+        let (store, _) = open(&work, "fp", "l=int", "s", "d", false).unwrap();
         store.put_tile(0, 0, 0, b"new").unwrap();
         let e = finish_into(store, &work, &path).unwrap_err();
         assert!(crate::mbtiles::is_busy(&e), "{e:#}");
@@ -727,7 +753,7 @@ mod tests {
         let before = version(&served);
         assert_eq!(served.get_tile(0, 0, 0).unwrap().unwrap(), b"old");
 
-        let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+        let (store, _) = open(&work, "fp", "l=int", "s", "d", false).unwrap();
         store.put_tile(0, 0, 0, b"new").unwrap();
         store.put_tile(1, 1, 1, b"new").unwrap();
         finish_into(store, &work, &path).unwrap();
@@ -748,7 +774,7 @@ mod tests {
     #[test]
     fn a_swap_keeps_tiles_already_served_and_skips_dirty_ones() {
         let d = dir("swap");
-        let (work, _) = open(&d.join("w.prebuild"), "fp", "s", "d", false).unwrap();
+        let (work, _) = open(&d.join("w.prebuild"), "fp", "l=int", "s", "d", false).unwrap();
         for x in 0..3 {
             work.put_tile(1, x % 2, x / 2, b"built").unwrap();
         }
@@ -774,7 +800,7 @@ mod tests {
     #[test]
     fn a_failed_swap_commit_leaves_the_live_store_writable() {
         let d = dir("swap-fail");
-        let (work, _) = open(&d.join("w.prebuild"), "fp", "s", "d", false).unwrap();
+        let (work, _) = open(&d.join("w.prebuild"), "fp", "l=int", "s", "d", false).unwrap();
         work.put_tile(1, 0, 0, b"built").unwrap();
         let live = MbtilesStore::create(&d.join("live.mbtiles").to_string_lossy()).unwrap();
         // Make the commit fail: each tile inserted adds a row whose deferred

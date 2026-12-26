@@ -20,7 +20,11 @@ use crate::tiles::{tile_ranges_for_bounds, tiles_for_bounds, TileCoord, TileRang
 #[derive(Debug, Clone)]
 struct UpdateEvent {
     layer_name: String,
-    feature_id: i64,
+    /// The changed row's id as text: a JSON number's digits, or a string
+    /// (a uuid, text, …), as the trigger sends it. `None` for a row whose
+    /// id is NULL: it can't be looked up, but its old place (`old_bounds`)
+    /// is still redrawn.
+    feature_id: Option<String>,
     old_bounds: Option<Bounds>,
 }
 
@@ -1268,7 +1272,7 @@ async fn start_catch_up(
 struct Held {
     limit: usize,
     events: Vec<UpdateEvent>,
-    seen: std::collections::HashSet<(String, i64, Option<[u64; 4]>)>,
+    seen: std::collections::HashSet<(String, Option<String>, Option<[u64; 4]>)>,
     /// Notifications received, duplicates included.
     arrived: usize,
     /// More than `limit` distinct ones: let go, regenerate again.
@@ -1300,7 +1304,7 @@ impl Held {
             .map(|b| [b.min_lon, b.min_lat, b.max_lon, b.max_lat].map(f64::to_bits));
         if !self
             .seen
-            .insert((event.layer_name.clone(), event.feature_id, old))
+            .insert((event.layer_name.clone(), event.feature_id.clone(), old))
         {
             return;
         }
@@ -2036,9 +2040,15 @@ fn parse_notification(payload: &str) -> Result<UpdateEvent> {
             .as_str()
             .context("Missing 'layer' in notification")?
             .to_string();
-        let feature_id = json["id"]
-            .as_i64()
-            .context("Missing 'id' in notification")?;
+        // A number (integer ids) or a string (any other type, sent as its
+        // text), kept as text; looking it up parses it as the layer's id
+        // column needs.
+        let feature_id = match json.get("id").context("Missing 'id' in notification")? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(id) => Some(id.clone()),
+            serde_json::Value::Number(id) => Some(id.to_string()),
+            other => anyhow::bail!("'id' in notification is not a number or a string: {other}"),
+        };
 
         // The trigger sends nulls when the old geometry was NULL. Anything but
         // four numbers forming a box is no old location at all — defaulting
@@ -2066,9 +2076,10 @@ fn parse_notification(payload: &str) -> Result<UpdateEvent> {
         anyhow::bail!("Expected format 'layer:id' or JSON");
     }
 
+    // Everything after the first ':' is the id, colons included.
     Ok(UpdateEvent {
         layer_name: parts[0].to_string(),
-        feature_id: parts[1].parse()?,
+        feature_id: Some(parts[1].to_string()),
         old_bounds: None,
     })
 }
@@ -2096,16 +2107,14 @@ async fn update_source(
 
     // Current bounds of every changed feature, one query per layer: a batch
     // of hundreds of rows would otherwise be hundreds of round trips.
-    let mut ids_by_layer: HashMap<&str, Vec<i64>> = HashMap::new();
+    let mut ids_by_layer: HashMap<&str, Vec<String>> = HashMap::new();
     for event in events {
         if source.find_layer(&event.layer_name).is_some() {
-            ids_by_layer
-                .entry(event.layer_name.as_str())
-                .or_default()
-                .push(event.feature_id);
+            let ids = ids_by_layer.entry(event.layer_name.as_str()).or_default();
+            ids.extend(event.feature_id.clone());
         }
     }
-    let mut current: HashMap<&str, HashMap<i64, Bounds>> = HashMap::new();
+    let mut current: HashMap<&str, HashMap<String, Bounds>> = HashMap::new();
     for (layer_name, mut ids) in ids_by_layer {
         ids.sort_unstable();
         ids.dedup();
@@ -2120,10 +2129,11 @@ async fn update_source(
         };
 
         let (min_zoom, max_zoom) = source.layer_zoom_range(layer);
-        if let Some(bounds) = current
-            .get(event.layer_name.as_str())
-            .and_then(|b| b.get(&event.feature_id))
-        {
+        if let Some(bounds) = event.feature_id.as_ref().and_then(|id| {
+            current
+                .get(event.layer_name.as_str())
+                .and_then(|b| b.get(id))
+        }) {
             areas.push(crate::events::ChangedArea::new(bounds, min_zoom, max_zoom));
         }
         if let Some(ref old_bounds) = event.old_bounds {
@@ -2504,7 +2514,7 @@ mod tests {
     fn event(layer: &str, id: i64, old: Option<f64>) -> UpdateEvent {
         UpdateEvent {
             layer_name: layer.to_string(),
-            feature_id: id,
+            feature_id: Some(id.to_string()),
             old_bounds: old.map(|x| Bounds {
                 min_lon: x,
                 min_lat: x,
@@ -3428,7 +3438,7 @@ mod tests {
         let payload = r#"{"layer": "buildings", "id": 42}"#;
         let event = parse_notification(payload).unwrap();
         assert_eq!(event.layer_name, "buildings");
-        assert_eq!(event.feature_id, 42);
+        assert_eq!(event.feature_id.as_deref(), Some("42"));
         assert!(event.old_bounds.is_none());
     }
 
@@ -3437,7 +3447,7 @@ mod tests {
         let payload = r#"{"layer": "roads", "id": 7, "old_bounds": {"min_lon": -0.5, "min_lat": 51.0, "max_lon": 0.5, "max_lat": 52.0}}"#;
         let event = parse_notification(payload).unwrap();
         assert_eq!(event.layer_name, "roads");
-        assert_eq!(event.feature_id, 7);
+        assert_eq!(event.feature_id.as_deref(), Some("7"));
         let bounds = event.old_bounds.unwrap();
         assert!((bounds.min_lon - (-0.5)).abs() < 1e-6);
         assert!((bounds.min_lat - 51.0).abs() < 1e-6);
@@ -3450,14 +3460,14 @@ mod tests {
         let payload = "water:123";
         let event = parse_notification(payload).unwrap();
         assert_eq!(event.layer_name, "water");
-        assert_eq!(event.feature_id, 123);
+        assert_eq!(event.feature_id.as_deref(), Some("123"));
         assert!(event.old_bounds.is_none());
     }
 
     #[test]
     fn test_parse_notification_simple_negative_id() {
         let event = parse_notification("layer:-1").unwrap();
-        assert_eq!(event.feature_id, -1);
+        assert_eq!(event.feature_id.as_deref(), Some("-1"));
     }
 
     #[test]
@@ -3467,9 +3477,53 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_notification_invalid_id() {
-        let result = parse_notification("layer:not_a_number");
-        assert!(result.is_err());
+    fn test_parse_notification_simple_text_id() {
+        // Any id text: the layer's id column decides what it must be.
+        let event = parse_notification("layer:not_a_number").unwrap();
+        assert_eq!(event.feature_id.as_deref(), Some("not_a_number"));
+        let event = parse_notification("layer:a:b").unwrap();
+        assert_eq!(event.layer_name, "layer");
+        assert_eq!(event.feature_id.as_deref(), Some("a:b"));
+    }
+
+    #[test]
+    fn test_parse_notification_json_string_ids_round_trip() {
+        // uuids and text ids come as JSON strings, whatever they hold.
+        for id in [
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            r#"it's "quoted", back\slashed"#,
+            "ünïcødé 東京 🗺",
+            "",
+            "42",
+        ] {
+            let payload = serde_json::json!({"layer": "t", "id": id, "op": "update"}).to_string();
+            let event = parse_notification(&payload).unwrap();
+            assert_eq!(event.feature_id.as_deref(), Some(id), "{payload}");
+        }
+    }
+
+    #[test]
+    fn test_parse_notification_json_null_id_keeps_old_bounds() {
+        // A row with a NULL id: nothing to look up, but its old place is
+        // still redrawn.
+        let payload = r#"{"layer": "t", "id": null, "old_bounds": {"min_lon": 1, "min_lat": 2, "max_lon": 3, "max_lat": 4}}"#;
+        let event = parse_notification(payload).unwrap();
+        assert_eq!(event.feature_id, None);
+        assert!(event.old_bounds.is_some());
+    }
+
+    #[test]
+    fn test_parse_notification_json_other_ids_are_rejected() {
+        for payload in [
+            r#"{"layer": "t", "id": {"a": 1}}"#,
+            r#"{"layer": "t", "id": [1]}"#,
+            r#"{"layer": "t", "id": true}"#,
+        ] {
+            assert!(parse_notification(payload).is_err(), "{payload}");
+        }
+        // A decimal number is kept as written (a numeric id column).
+        let event = parse_notification(r#"{"layer": "t", "id": 1.5}"#).unwrap();
+        assert_eq!(event.feature_id.as_deref(), Some("1.5"));
     }
 
     #[test]
@@ -3496,7 +3550,7 @@ mod tests {
     fn test_parse_notification_json_large_id() {
         let payload = r#"{"layer": "test", "id": 9999999999}"#;
         let event = parse_notification(payload).unwrap();
-        assert_eq!(event.feature_id, 9999999999);
+        assert_eq!(event.feature_id.as_deref(), Some("9999999999"));
     }
 
     #[test]

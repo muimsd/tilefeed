@@ -112,13 +112,15 @@ async fn layer_query(
     layer: &LayerConfig,
     area: &Area,
     point_keep: Option<f64>,
-) -> LayerQuery {
+) -> Result<LayerQuery> {
     let schema = layer.schema.as_deref().unwrap_or("public");
     let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
     let id_col = layer.id_column.as_deref().unwrap_or("id");
     let geom_4326 = layer.col_4326(geom_col);
     let g = quote(geom_col);
     let label_col = layer.active_label_column();
+    // The MVT id, as the native backend selects it.
+    let id_sql = reader.feature_id_sql(client, layer).await?;
 
     // Label points: one column per distinct expression (several label
     // layers on a label column all read the column).
@@ -135,7 +137,7 @@ async fn layer_query(
     let boundary = layer.generate_boundary_lines;
 
     let mut select = vec![
-        quote(id_col),
+        id_sql.to_string(),
         format!("ST_AsBinary({geom_4326})"),
         properties_sql(layer, schema),
         point_keep_position_sql(&quote(id_col)),
@@ -232,7 +234,7 @@ async fn layer_query(
     let from_where = format!("FROM {table} WHERE {predicate}");
     let estimate_where = estimate.map(|e| format!("FROM {table} WHERE {e}"));
     let sql = format!("SELECT {} {from_where}", select.join(", "));
-    LayerQuery {
+    Ok(LayerQuery {
         sql,
         from_where,
         estimate_where,
@@ -243,7 +245,7 @@ async fn layer_query(
         label_col: label_col.is_some(),
         bounds,
         point_keep: point_keep.filter(|_| reads_keep),
-    }
+    })
 }
 
 /// Rows of `layer` touching `b` by their geometry (or label column): what a
@@ -310,7 +312,8 @@ fn read_geom(store: &mut Store, bytes: Option<&[u8]>, stats: &mut LayerLoad) -> 
     }
 }
 
-/// The id as the native backend reads it: a 64, 32 or 16-bit integer, else 0.
+/// The id as the native backend reads it: a 64, 32 or 16-bit integer (an
+/// integer id, or the hash of another: [`crate::postgis::IdKind`]), else 0.
 fn feature_id(row: &PgRow) -> i64 {
     row.try_get::<_, i64>(0)
         .or_else(|_| row.try_get::<_, i32>(0).map(i64::from))
@@ -420,7 +423,7 @@ pub(crate) async fn load(
                     continue;
                 }
                 let keep = source.point_keep_fraction(layer, tile.z);
-                let mut q = layer_query(reader, &client, layer, &area, keep).await;
+                let mut q = layer_query(reader, &client, layer, &area, keep).await?;
                 if let Some(b) = &limit {
                     // As a full load within `bounds` reads them.
                     let within = format!(" AND {}", within_bounds(layer, b));
@@ -445,7 +448,7 @@ pub(crate) async fn load(
             };
             let mut queries = Vec::new();
             for layer in &source.layers {
-                let mut q = layer_query(reader, &client, layer, &area, None).await;
+                let mut q = layer_query(reader, &client, layer, &area, None).await?;
                 if let Some(b) = &limit {
                     // As a full load within `bounds` reads them.
                     let within = format!(" AND {}", within_bounds(layer, b));
@@ -574,7 +577,7 @@ pub(crate) async fn estimate_layers(
     let area = Area::All(bounds);
     let mut sizes = Vec::new();
     for (i, layer) in source.layers.iter().enumerate() {
-        let q = layer_query(reader, &client, layer, &area, None).await;
+        let q = layer_query(reader, &client, layer, &area, None).await?;
         let what = || format!("Failed to estimate the size of layer '{}'", layer.name);
         let counted: i64 = client
             .query_one(
@@ -591,7 +594,7 @@ pub(crate) async fn estimate_layers(
             Some(rows) => rows,
             // Bounds the planner can't estimate: the whole layer's rows.
             None => {
-                let all = layer_query(reader, &client, layer, &Area::All(None), None).await;
+                let all = layer_query(reader, &client, layer, &Area::All(None), None).await?;
                 planner_estimate(&client, &all)
                     .await
                     .with_context(what)?
@@ -638,7 +641,7 @@ pub(crate) async fn planner_rows_within(
     let area = Area::All(Some(bounds));
     let mut rows = Vec::new();
     for layer in &source.layers {
-        let q = layer_query(reader, &client, layer, &area, None).await;
+        let q = layer_query(reader, &client, layer, &area, None).await?;
         rows.push(
             planner_estimate(&client, &q).await.with_context(|| {
                 format!("Failed to estimate the rows of layer '{}'", layer.name)

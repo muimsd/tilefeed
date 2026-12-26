@@ -1094,7 +1094,7 @@ async fn prefiltered_columns_return_what_the_scan_returns() {
          UPDATE it_prefilter.any_4326 SET geom = ST_Transform(geom, 3857);",
     )
     .await;
-    reader.forget_srids();
+    reader.forget_columns();
     assert!(compare_prefiltered(&reader, layers, &areas[..1]).await > 10);
 }
 

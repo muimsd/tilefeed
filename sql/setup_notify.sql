@@ -12,12 +12,19 @@
 -- Without it, an SRID-0 row's old position is unknown: the notification
 -- carries no old_bounds, so tiles at a moved or deleted feature's old place
 -- are not cleared, but the write itself still succeeds.
+--
+-- The row's `id` may be of any type. A smallint, integer or bigint id is
+-- sent as a JSON number, as it always was; any other (uuid, text, numeric,
+-- ...) as a JSON string of its text, which tilefeed casts back to the
+-- column's type to find the row. Tables whose id isn't an integer need this
+-- version of the function: an older one stored the id in a BIGINT and
+-- failed the write. (`tilefeed validate` reports such a trigger.)
 CREATE OR REPLACE FUNCTION notify_tile_update()
 RETURNS trigger AS $$
 DECLARE
     payload TEXT;
     layer_name TEXT;
-    feature_id BIGINT;
+    feature_id JSONB;
     old_geom geometry;
     old_box geometry;
 BEGIN
@@ -25,7 +32,8 @@ BEGIN
     layer_name := TG_ARGV[0];
 
     IF TG_OP = 'INSERT' THEN
-        feature_id := NEW.id;
+        feature_id := CASE WHEN pg_typeof(NEW.id) IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+            THEN to_jsonb(NEW.id) ELSE to_jsonb(NEW.id::text) END;
         payload := json_build_object(
             'layer', layer_name,
             'id', feature_id,
@@ -35,9 +43,11 @@ BEGIN
         -- UPDATE and DELETE include the old bounds, so tiles at the old
         -- location are refreshed (or cleared) too
         IF TG_OP = 'DELETE' THEN
-            feature_id := OLD.id;
+            feature_id := CASE WHEN pg_typeof(OLD.id) IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+                THEN to_jsonb(OLD.id) ELSE to_jsonb(OLD.id::text) END;
         ELSE
-            feature_id := NEW.id;
+            feature_id := CASE WHEN pg_typeof(NEW.id) IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+                THEN to_jsonb(NEW.id) ELSE to_jsonb(NEW.id::text) END;
         END IF;
 
         old_geom := OLD.geom;
