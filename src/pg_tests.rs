@@ -7665,36 +7665,88 @@ properties = ["name"]
 // Ids the same in every session
 // ---------------------------------------------------------------------------
 
-/// Switch `db`'s tilefeed connections to a role whose sessions read and
-/// write dates month first, in Auckland's time zone, with SQL-standard
-/// intervals, unlike the writer's ([`WRITER_SESSION`]), and let it read
-/// `schema`.
-async fn as_other_session(db: &mut TestDb, schema: &str) {
-    const ROLE: &str = "tilefeed_other_session";
-    const PASSWORD: &str = "other-session";
+/// A login role of a test's own ([`as_other_session`]), dropped when this
+/// is, even when the test fails: its privileges, its sessions and the role.
+struct OtherSession {
+    role: String,
+    admin: crate::config::DatabaseConfig,
+}
+
+impl Drop for OtherSession {
+    fn drop(&mut self) {
+        let (role, admin) = (self.role.clone(), self.admin.clone());
+        // Drop runs inside the test's runtime: clean up on a thread with its
+        // own, and wait for it.
+        let done = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let tls = crate::pgtls::make_tls_connector(&admin).unwrap();
+                let (client, connection) = admin.pg_config().connect(tls).await?;
+                tokio::spawn(connection);
+                client
+                    .batch_execute(&format!(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}';
+                         DROP OWNED BY {role};
+                         DROP ROLE {role};"
+                    ))
+                    .await
+            })
+        })
+        .join();
+        if !matches!(done, Ok(Ok(()))) {
+            eprintln!("test role {} not dropped: {done:?}", self.role);
+        }
+    }
+}
+
+/// Switch `db`'s tilefeed connections to a login role of the test's own
+/// (with a random password), whose sessions read and write dates month
+/// first, in Auckland's time zone, with SQL-standard intervals, unlike the
+/// writer's ([`WRITER_SESSION`]), and let it read `schema`. The role lives
+/// as long as the guard returned.
+async fn as_other_session(db: &mut TestDb, schema: &str) -> OtherSession {
+    let role = format!("tilefeed_test_{schema}_{}", std::process::id());
+    let password: String = db
+        .client
+        .query_one("SELECT md5(random()::text || clock_timestamp()::text)", &[])
+        .await
+        .unwrap()
+        .get(0);
+    // Left by a run that was killed: its password was as random.
     db.client
         .batch_execute(&format!(
-            "BEGIN;
-             SELECT pg_advisory_xact_lock(7418);
-             DO $$ BEGIN
-                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ROLE}') THEN
-                     CREATE ROLE {ROLE} LOGIN PASSWORD '{PASSWORD}';
+            "DO $$ BEGIN
+                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+                     DROP OWNED BY {role};
+                     DROP ROLE {role};
                  END IF;
              END $$;
-             ALTER ROLE {ROLE} SET DateStyle = 'SQL, MDY';
-             ALTER ROLE {ROLE} SET TimeZone = 'Pacific/Auckland';
-             ALTER ROLE {ROLE} SET IntervalStyle = 'sql_standard';
-             COMMIT;
-             GRANT USAGE ON SCHEMA {schema} TO {ROLE};
-             GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {ROLE};
-             -- information_schema.triggers shows only tables a role has
-             -- more than SELECT on (`validate` reads it).
-             GRANT TRIGGER ON ALL TABLES IN SCHEMA {schema} TO {ROLE};"
+             CREATE ROLE {role} LOGIN PASSWORD '{password}';"
         ))
         .await
         .unwrap();
-    db.config.database.user = ROLE.into();
-    db.config.database.password = PASSWORD.into();
+    let guard = OtherSession {
+        role: role.clone(),
+        admin: db.config.database.clone(),
+    };
+    db.client
+        .batch_execute(&format!(
+            "ALTER ROLE {role} SET DateStyle = 'SQL, MDY';
+             ALTER ROLE {role} SET TimeZone = 'Pacific/Auckland';
+             ALTER ROLE {role} SET IntervalStyle = 'sql_standard';
+             GRANT USAGE ON SCHEMA {schema} TO {role};
+             GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role};
+             -- information_schema.triggers shows only tables a role has
+             -- more than SELECT on (`validate` reads it).
+             GRANT TRIGGER ON ALL TABLES IN SCHEMA {schema} TO {role};"
+        ))
+        .await
+        .unwrap();
+    db.config.database.user = role;
+    db.config.database.password = password;
     // The role's settings are what its sessions run with.
     let reader = db.reader().await;
     let client = reader.client().await.unwrap();
@@ -7709,6 +7761,7 @@ async fn as_other_session(db: &mut TestDb, schema: &str) {
         (row.get::<_, String>(0), row.get::<_, String>(1)),
         ("SQL, MDY".to_string(), "Pacific/Auckland".to_string())
     );
+    guard
 }
 
 /// The writer's session: German dates, India's time zone (whose
@@ -7739,7 +7792,7 @@ async fn ids_of_every_session(
     else {
         return;
     };
-    as_other_session(&mut db, schema).await;
+    let _role = as_other_session(&mut db, schema).await;
     db.exec(WRITER_SESSION).await;
     let quiet = format!(
         "SELECT pg_notify('tile_update', json_build_object('layer', '{layer}', 'id', '{another_form}')::text);"
@@ -7962,7 +8015,7 @@ max_zoom = 4
     // tilefeed, in a session of its own settings, hashes what was sent.
     db.exec(&format!("SET search_path = it_keys, public; {writes}"))
         .await;
-    as_other_session(&mut db, "it_keys").await;
+    let _role = as_other_session(&mut db, "it_keys").await;
     let reader = db.reader().await;
     let client = reader.client().await.unwrap();
     for (layer, (table, _, _, sent)) in db.config.sources[0].layers.iter().zip(&types) {
@@ -8034,7 +8087,7 @@ properties = ["name"]
     else {
         return;
     };
-    as_other_session(&mut db, "it_ses_thin").await;
+    let _role = as_other_session(&mut db, "it_ses_thin").await;
     db.generate().await;
     let names = |source: usize, z: u8| -> BTreeSet<String> {
         let store = db.store(source);
@@ -8055,4 +8108,55 @@ properties = ["name"]
         assert!(native.len() < 400 || z == 3, "z{z}: nothing thinned");
         assert_eq!(names(1, z), native, "z{z}");
     }
+}
+
+/// A test's own login role is dropped when the test ends, also when it
+/// fails: none is left in a shared cluster.
+#[tokio::test]
+async fn a_failed_test_drops_its_role() {
+    let Some(mut db) = TestDb::new(
+        "it_role_drop",
+        "CREATE TABLE t (id int);",
+        r#"
+[[sources]]
+name = "it_role_drop"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 0
+
+[[sources.layers]]
+name = "t"
+schema = "it_role_drop"
+table = "t"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let admin = db.config.database.clone();
+    let failed = tokio::spawn(async move {
+        let _role = as_other_session(&mut db, "it_role_drop").await;
+        // A session of the role open, as a test's listener would have.
+        let reader = db.reader().await;
+        let _client = reader.client().await.unwrap();
+        panic!("the test fails");
+    })
+    .await;
+    assert!(failed.unwrap_err().is_panic());
+    let tls = crate::pgtls::make_tls_connector(&admin).unwrap();
+    let (client, connection) = admin.pg_config().connect(tls).await.unwrap();
+    tokio::spawn(connection);
+    let left: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_roles WHERE rolname = $1",
+            &[&format!(
+                "tilefeed_test_it_role_drop_{}",
+                std::process::id()
+            )],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0, "the role is left");
 }
