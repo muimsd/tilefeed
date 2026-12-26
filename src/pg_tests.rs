@@ -5989,7 +5989,11 @@ table = "lakes"
 
 /// A shutdown during a catch-up regeneration stops it at once (the worker
 /// doesn't wait for it to finish) and leaves its scratch file, which a
-/// cancelled build may still be writing, for the next start to remove.
+/// cancelled build may still be writing, for the next start to remove. The
+/// updates it held are applied to the served file first, and the next
+/// start (here without a startup generation, as `serve --skip-generate`)
+/// catches the source up as soon as it LISTENs, though its first
+/// connection is no reconnect.
 #[tokio::test]
 async fn shutdown_stops_a_catch_up_regeneration_at_once() {
     let Some(db) = TestDb::new_with_updates(
@@ -6036,9 +6040,33 @@ table = "parks"
     // Holds the regeneration as a long one would run
     let gate = crate::updater::test::hold_next_regeneration("it_rc_stop");
     kill_listener(&db, &registry, "it_rc_stop").await;
+    // Only a regeneration draws this one: no update touches its tile.
+    db.exec(&format!(
+        "INSERT INTO parks VALUES (3, 'Yoyogi', {})",
+        square(TOKYO.0, TOKYO.1, 0.002)
+    ))
+    .await;
     tokio::time::timeout(Duration::from_secs(30), gate.started.notified())
         .await
         .expect("no catch-up regeneration");
+    db.exec(&format!(
+        "INSERT INTO parks VALUES (2, 'During', {})",
+        square(PARIS.0 + 0.001, PARIS.1, 0.0005)
+    ))
+    .await;
+    let held = || {
+        crate::metrics::metrics()
+            .catchup_held_updates
+            .with(&["it_rc_stop"])
+            .get()
+    };
+    for _ in 0..200 {
+        if held() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(held(), 1, "the update isn't held");
 
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), listener)
@@ -6059,14 +6087,43 @@ table = "parks"
             .get(),
         0
     );
+    let names = |store: &MbtilesStore, at| names_at(store, "it_rcs_parks", at, 12);
     assert_eq!(
-        names_at(&*store.lock().await, "it_rcs_parks", PARIS, 12),
-        BTreeSet::from(["Luxembourg".to_string()]),
-        "swapped in"
+        names(&*store.lock().await, PARIS),
+        BTreeSet::from(["Luxembourg".to_string(), "During".to_string()]),
+        "the held update wasn't applied before the shutdown"
     );
-    // The next start
+    assert!(names(&*store.lock().await, TOKYO).is_empty(), "swapped in");
+    let marker = crate::updater::pending_marker(source);
+    assert!(
+        std::path::Path::new(&marker).exists(),
+        "nothing tells the next start to catch up"
+    );
+
+    // The next start: no startup generation, and a first connection.
     crate::filewatch::remove_stale_scratch(source);
     assert!(!std::path::Path::new(&scratch).exists());
+    assert!(std::path::Path::new(&marker).exists());
+    let (_registry, mut rx, listener) = listen_to_config_sources(
+        &db,
+        HashMap::from([("it_rc_stop".to_string(), store.clone())]),
+    );
+    caught_up(&mut rx, &["it_rc_stop"]).await;
+    let want = BTreeSet::from(["Yoyogi".to_string()]);
+    let mut seen = BTreeSet::new();
+    for _ in 0..100 {
+        seen = names(&*store.lock().await, TOKYO);
+        if seen == want && !std::path::Path::new(&marker).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen, want, "not caught up at the next start");
+    assert!(
+        !std::path::Path::new(&marker).exists(),
+        "marker left after the catch-up"
+    );
+    listener.abort();
 }
 
 /// An admin source serving a file tilefeed doesn't generate has its stored
