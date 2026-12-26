@@ -193,6 +193,14 @@ pub(crate) fn journal_path(work: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Delete a work file and its SQLite companions, keeping its journal (the
+/// crash count); whether there was one.
+pub(crate) fn remove_work_file(work: &Path) -> bool {
+    let existed = work.exists();
+    crate::mbtiles::MbtilesStore::remove_files(&work.to_string_lossy());
+    existed
+}
+
 /// Delete a work file, its SQLite companions and its journal.
 pub(crate) fn remove_work(work: &Path) {
     crate::mbtiles::MbtilesStore::remove_files(&work.to_string_lossy());

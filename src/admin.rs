@@ -229,7 +229,9 @@ const ON_DEMAND_DIR: &str = "on_demand";
 
 /// Where pre-builds of admin sources keep their work files and journals,
 /// under `cache_dir`, by source id and definition fingerprint. Startup
-/// leaves it alone, so a re-PUT after a restart resumes a build.
+/// removes the work files (the data may have changed while nothing
+/// listened) and keeps the journals, so a definition that crashed the
+/// process steps down when it is PUT again.
 const BUILDS_DIR: &str = "builds";
 
 /// A work file whose source isn't PUT again within this long after a
@@ -302,6 +304,20 @@ fn build_admin_with_token(
     let builds = cache_dir.join(BUILDS_DIR);
     std::fs::create_dir_all(&builds)
         .with_context(|| format!("Can't create {}", builds.display()))?;
+    let mut stale = 0;
+    for entry in std::fs::read_dir(&builds)?.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e != "json") && std::fs::remove_file(&path).is_ok() {
+            stale += 1;
+        }
+    }
+    if stale > 0 {
+        info!(
+            "Removed {stale} pre-build work file(s) an earlier run left in {}; \
+             pre-builds start afresh",
+            builds.display()
+        );
+    }
 
     let state = Arc::new(Admin {
         config: config.clone(),

@@ -194,9 +194,11 @@ left is the least of:
 - what the build's budget leaves after its data and the writer's batches;
 - what `[memory] memory_limit_mb` leaves after every build's reservations;
 - on Linux, what the system can still give: the cgroup's limit less its
-  usage (`memory.max` minus `memory.current` with cgroup v2,
-  `memory.limit_in_bytes` minus `memory.usage_in_bytes` with v1), and
-  `MemAvailable` from `/proc/meminfo`, whichever is lower.
+  working set (`memory.max` minus `memory.current` with cgroup v2,
+  `memory.limit_in_bytes` minus `memory.usage_in_bytes` with v1, each less
+  the inactive page cache, `inactive_file` or `total_inactive_file` in
+  `memory.stat`, which the kernel reclaims first: writing a large MBTiles
+  fills it), and `MemAvailable` from `/proc/meminfo`, whichever is lower.
 
 Jobs = that memory divided by one job's, at most the configured threads and
 at least one. A build's first tiles are cut one at a time, to be measured. The
@@ -342,9 +344,8 @@ behind. `low_zoom_debounce_ms = 0` re-renders them with every batch.
 
 A large build is the likeliest thing to get tilefeed killed for its memory.
 These builds (`memory`, `auto` and pre-builds) are written so that a crash
-costs the work since the last commit, never a damaged or half-built file
-being served, and so that a definition that keeps crashing the process
-stops being tried the same way.
+never leaves a damaged or half-built file being served, and so that a
+definition that keeps crashing the process stops being tried the same way.
 
 **Work files.** A build never writes into the file a source serves. A
 generation writes `<mbtiles_path>.build` beside its output and renames it
@@ -357,19 +358,31 @@ the work file's own (dropped before the rename): a whole zoom (a build in
 memory), a chunk, or a tile rendered on its own (those are committed in
 batches, every 2000 tiles or after 2 seconds, whichever comes first).
 
-**Resuming.** The next build of the same definition (after a restart, or a
-re-PUT of the same admin definition) opens the work file, checks it
-(SQLite replays its WAL; `PRAGMA quick_check`; metadata and progress
-readable; same definition) and skips the units it has: a build in memory
-loads the data again but doesn't cut finished zooms; chunks and tiles
-already done aren't loaded or rendered again. The definition is compared by
-a fingerprint of everything that changes the tiles: the definition without
-`mbtiles_path`, `memory_limit_mb`, `fallback`, `channel`, `watch_files` and
+**Starting afresh.** A work file left from before is not resumed by
+default: its tiles show the data as it was when they were cut, and changes
+made since (while tilefeed was down, nothing listened) would be lost. So
+`serve`, `run` and `watch` remove the work files of config sources at
+startup, and the admin API those in `<cache_dir>/builds/`, keeping their
+journals (below); a build that finds one anyway (an earlier build in the
+same process stopped) discards it, logging so. A `watch_files`
+regeneration removes its own before and after.
+
+Within one build, the attempt after a panic or a stop short of memory
+(below) resumes what the last one finished.
+
+**`generate --resume`** resumes the work files `memory` and `auto`
+generations left when an earlier `generate` was killed or ran out of
+memory, **as long as the data hasn't changed since**: tiles already cut are
+kept as they are. The work file is checked first (SQLite replays its WAL;
+`PRAGMA quick_check`; metadata and progress readable; same definition), and
+the units it has are skipped: a build in memory loads the data again but
+doesn't cut finished zooms; chunks and tiles already done aren't loaded or
+rendered again. The definition is compared by a fingerprint of everything
+that changes the tiles: the definition without `mbtiles_path`,
+`memory_limit_mb`, `fallback`, `channel`, `watch_files` and
 `max_concurrent_renders`, plus the zooms built and tilefeed's version. A
 changed definition, or a file that fails the check, is discarded and the
-build starts over. Tiles kept from before a restart show the data as it was
-when they were cut: changes made while tilefeed was down reached no
-listener. A `watch_files` regeneration discards a pre-build's work file.
+build starts over. Pre-builds never resume another run's work file.
 
 **Crash journal.** Each attempt is recorded in `<work file>.json` before it
 starts (source, fingerprint, work file, jobs, budget, attempt number,
@@ -402,12 +415,13 @@ sources too), or its journal is deleted. A finished build starts the count
 over and removes its work file and journal.
 
 **Shutting down** (SIGTERM, Ctrl+C) cancels running builds, also during the
-startup generation: they are recorded as interrupted, not crashed, and their
-work files stay for the next start to resume.
+startup generation: they are recorded as interrupted, not crashed (their
+work files stay for a `generate --resume`).
 
 **Running short of memory.** Before each batch of tiles, a build that is
 down to one job checks what the system can still give (the cgroup's limit
-less its usage, or `MemAvailable`; Linux only). When that is less than one
+less its working set, or `MemAvailable`; Linux only, see
+[Jobs and memory](#jobs-and-memory)). When that is less than one
 tile has been measured to need, the build stops before it is killed, logs
 `stopped before running out of memory: one tile needs about … MB, and cgroup
 leaves … MB`, records the attempt as stopped (a crash, for the ladder) and
@@ -416,7 +430,7 @@ tries again a step down.
 **Panics.** A panic cutting one tile is caught: the tile is cut again, and
 if it panics again, rendered from PostGIS on its own; tile by tile, it is
 rendered again, and if it panics again, left out (an on-demand request
-renders it later). Each is logged and counted
+renders it later); the tiles below it are cut all the same. Each is logged and counted
 (`tilefeed_memory_tile_panics_total{outcome}`); the build and the process go
 on. A panic elsewhere in an attempt is recorded as a crash and the next
 attempt runs a step down (at most six times in one process). A panic while
@@ -431,10 +445,11 @@ on-demand source's prepared afresh). A PMTiles export writes
 `<output>.partial` and renames it over the output once verified; a
 leftover `.partial` or `.tiles-staging` file is removed by the next export
 to that output.
-The admin API keeps `<cache_dir>/builds/` across restarts and removes a work
-file no source uses (its source not PUT again with the same definition)
-once it has been left alone for an hour (checked hourly); DELETE removes the
-source's, and a re-PUT with another definition the old one's.
+The admin API keeps `<cache_dir>/builds/` across restarts for the journals,
+so a definition that crashed the process steps down when it is PUT again,
+and removes one no source uses once it has been left alone for an hour
+(checked hourly); DELETE removes the source's work file and journal, and a
+re-PUT with another definition the old one's.
 
 ## Settings
 

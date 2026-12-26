@@ -143,7 +143,7 @@ pub(crate) fn read(store: &mut Store, wkb: &[u8]) -> Result<Option<u32>> {
             }
         }
         7 => {
-            collection(&mut r, &h, &mut b)?;
+            collection(&mut r, &h, &mut b, 0)?;
             Kind::Unknown
         }
         other => bail!("unsupported WKB geometry type {other}"),
@@ -172,41 +172,46 @@ fn polygon(r: &mut Reader, h: &Header, b: &mut super::store::GeomBuilder) -> Res
     Ok(())
 }
 
-/// A collection's members, flattened: they only give it a bounding box.
-fn collection(r: &mut Reader, h: &Header, b: &mut super::store::GeomBuilder) -> Result<()> {
+/// Collections nested deeper than this are refused.
+const MAX_DEPTH: usize = 32;
+
+/// A collection's members, each a group of rings of its own (see
+/// [`super::store::Store::members`]); nested collections too.
+fn collection(
+    r: &mut Reader,
+    h: &Header,
+    b: &mut super::store::GeomBuilder,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        bail!("WKB collections nested over {MAX_DEPTH} deep");
+    }
     let n = r.u32(h.le)?;
     for _ in 0..n {
-        let part = header(r)?;
-        match part.base {
-            1 => {
-                b.begin_ring(1);
-                if let Some((x, y)) = position(r, &part)? {
-                    b.push(x, y);
-                }
-                b.end_ring();
+        member(r, b, depth)?;
+    }
+    Ok(())
+}
+
+fn member(r: &mut Reader, b: &mut super::store::GeomBuilder, depth: usize) -> Result<()> {
+    let part = header(r)?;
+    match part.base {
+        1 => {
+            b.begin_ring(1);
+            if let Some((x, y)) = position(r, &part)? {
+                b.push(x, y);
             }
-            2 => line(r, &part, b)?,
-            3 => polygon(r, &part, b)?,
-            4..=7 => {
-                let m = r.u32(part.le)?;
-                for _ in 0..m {
-                    let inner = header(r)?;
-                    match inner.base {
-                        1 => {
-                            b.begin_ring(1);
-                            if let Some((x, y)) = position(r, &inner)? {
-                                b.push(x, y);
-                            }
-                            b.end_ring();
-                        }
-                        2 => line(r, &inner, b)?,
-                        3 => polygon(r, &inner, b)?,
-                        other => bail!("unsupported WKB type {other} in a collection"),
-                    }
-                }
-            }
-            other => bail!("unsupported WKB type {other} in a collection"),
+            b.end_ring();
+            b.end_member();
         }
+        2 => {
+            line(r, &part, b)?;
+            b.end_member();
+        }
+        3 => polygon(r, &part, b)?,
+        // A multi-geometry's parts each have a header of their own.
+        4..=7 => collection(r, &part, b, depth + 1)?,
+        other => bail!("unsupported WKB type {other} in a collection"),
     }
     Ok(())
 }

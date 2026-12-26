@@ -58,7 +58,7 @@ the API can't change or remove the config file's.
 |---|---|---|
 | `bind` | required | `host:port`, or a Unix socket path (`/…` or `unix:/…`, created with mode `0600`; a stale socket file is replaced). Keep a TCP address private: a non-loopback address is logged as a warning. The admin API never shares the tile port. |
 | `token_env` | `TILEFEED_ADMIN_TOKEN` | Environment variable holding the bearer token. **`serve` refuses to start** when it is unset or shorter than 16 characters. |
-| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup, and its `builds/` subdirectory (pre-build work files and crash journals, kept across restarts), so **two running processes must not share a `cache_dir`** (in a rolling restart, give each its own). |
+| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup, and its `builds/` subdirectory (pre-build work files, removed at startup, and crash journals, kept across restarts), so **two running processes must not share a `cache_dir`** (in a rolling restart, give each its own). |
 | `password_env_prefix` | `TILEFEED_PG_` | A definition's `database.password_env` must start with this, so a definition can't read any other environment variable. |
 
 The admin API only runs under `serve`; `watch` and `run` ignore `[admin]`
@@ -76,11 +76,11 @@ than before.
 On-demand render caches start empty after a restart (the data may have
 changed while nothing listened), as config file on-demand sources do.
 
-Pre-builds are the exception: an unfinished one keeps its work file and
-crash journal under `cache_dir/builds/`, by source id and definition
-fingerprint, and a PUT of the same definition after the restart resumes it
-where it stopped (see
-[Crashes and recovery](memory-backend.md#crashes-and-recovery)). A work file
+Pre-builds start afresh too (their work files are removed at startup: the
+data may have changed meanwhile), but their crash journals stay under
+`cache_dir/builds/`, by source id and definition fingerprint: a PUT of a
+definition whose pre-build crashed the process steps down (see
+[Crashes and recovery](memory-backend.md#crashes-and-recovery)). A journal
 whose source isn't PUT again with the same definition is removed once it has
 been left alone for an hour (checked hourly).
 

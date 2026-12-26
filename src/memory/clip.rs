@@ -95,19 +95,27 @@ pub(crate) fn intersects(store: &Store, g: &GeomRec, r: &Rect) -> bool {
     match g.kind {
         Kind::Point => (g.r0..g.r1).any(|i| store.ring(i).iter().any(|p| inside(*p, r))),
         Kind::Line => (g.r0..g.r1).any(|i| path_hits(store.ring(i), r)),
-        Kind::Polygon => store.polygons(g).any(|rings| {
-            let mut ring_hits = rings.clone().map(|i| store.ring(i));
-            if ring_hits.any(|ring| path_hits(ring, r)) {
-                return true;
+        Kind::Polygon => store.polygons(g).any(|rings| polygon_hits(store, rings, r)),
+        // A collection where one of its members does.
+        Kind::Unknown => store.members(g).any(|(rings, polygon)| {
+            if polygon {
+                polygon_hits(store, rings, r)
+            } else {
+                rings.into_iter().any(|i| path_hits(store.ring(i), r))
             }
-            // No edge crosses the rectangle: it is inside the polygon
-            // entirely, or outside.
-            let centre = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
-            point_in_rings(centre, rings.map(|i| store.ring(i)))
         }),
-        // Collections are never drawn: their box decides.
-        Kind::Unknown => true,
     }
+}
+
+/// Whether the polygon of `rings` (shell first) intersects `r`.
+fn polygon_hits(store: &Store, rings: std::ops::Range<u32>, r: &Rect) -> bool {
+    if rings.clone().any(|i| path_hits(store.ring(i), r)) {
+        return true;
+    }
+    // No edge crosses the rectangle: it is inside the polygon entirely, or
+    // outside.
+    let centre = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+    point_in_rings(centre, rings.map(|i| store.ring(i)))
 }
 
 /// Bounding box of points.
@@ -321,5 +329,69 @@ mod tests {
         let (lx, _) = crate::tiles::lonlat_to_world(50.0, 0.0);
         let crossing: Rect = [lx - 0.001, cy - 0.001, lx + 0.001, cy + 0.001];
         assert!(intersects(&store, &store.geom(line), &crossing));
+    }
+
+    #[test]
+    fn collections_intersect_where_a_member_does() {
+        use wkb::tests::{linestring, multi, point, polygon};
+        let mut store = Store::new();
+        let sq = |x: f64, y: f64| -> Vec<(f64, f64)> {
+            vec![
+                (x, y),
+                (x + 1.0, y),
+                (x + 1.0, y + 1.0),
+                (x, y + 1.0),
+                (x, y),
+            ]
+        };
+        let (west, east) = (sq(-30.0, 0.0), sq(30.0, 0.0));
+        // Two polygons far apart, a line and a point between, a nested
+        // collection holding a multi-polygon (-50..-30) with a hole
+        // (-45..-35).
+        let big = sq(-50.0, -50.0)
+            .into_iter()
+            .map(|(x, y)| (x + (x + 50.0) * 19.0, y + (y + 50.0) * 19.0))
+            .collect::<Vec<_>>();
+        let hole = sq(-45.0, -45.0)
+            .into_iter()
+            .map(|(x, y)| (x + (x + 45.0) * 9.0, y + (y + 45.0) * 9.0))
+            .collect::<Vec<_>>();
+        let gc = multi(
+            7,
+            &[
+                polygon(&[&west]),
+                linestring(&[(0.0, 20.0), (0.0, 22.0)]),
+                polygon(&[&east]),
+                point(10.0, -10.0),
+                multi(7, &[multi(6, &[polygon(&[&big, &hole])])]),
+            ],
+        );
+        let id = wkb::read(&mut store, &gc).unwrap().unwrap();
+        let g = store.geom(id);
+        assert_eq!(g.kind, Kind::Unknown);
+        let kinds: Vec<bool> = store.members(&g).map(|(_, polygon)| polygon).collect();
+        assert_eq!(kinds, [true, false, true, false, true]);
+        let at = |lon: f64, lat: f64| -> Rect {
+            let (x, y) = crate::tiles::lonlat_to_world(lon, lat);
+            [x - 1e-4, y - 1e-4, x + 1e-4, y + 1e-4]
+        };
+        for (lon, lat, hit) in [
+            (-29.5, 0.5, true),    // in the west polygon
+            (30.5, 0.5, true),     // in the east one
+            (0.0, 0.5, false),     // between them, inside the box
+            (0.0, 21.0, true),     // on the line
+            (1.0, 21.0, false),    // beside it
+            (10.0, -10.0, true),   // on the point
+            (-48.0, -48.0, true),  // in the nested polygon
+            (-40.0, -40.0, false), // in its hole
+        ] {
+            assert_eq!(intersects(&store, &g, &at(lon, lat)), hit, "{lon} {lat}");
+        }
+        // Too deep: refused.
+        let mut deep = point(0.0, 0.0);
+        for _ in 0..40 {
+            deep = multi(7, &[deep]);
+        }
+        assert!(wkb::read(&mut store, &deep).is_err());
     }
 }

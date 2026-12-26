@@ -2444,12 +2444,38 @@ fn assert_same_features(native: &TileFeatures, other: &TileFeatures, what: &str)
 /// buffer). Its MBTiles exports to PMTiles like any other.
 #[tokio::test]
 async fn memory_matches_native_tile_for_tile() {
+    // And a collection of two small polygons far apart, which isn't drawn
+    // but has a label point: it is in the tiles its polygons touch, not all
+    // those its box does. The first polygon ends just west of the z13 tile
+    // edge at x 4147 (lon 2.2412109375), its label within the clip buffer
+    // of tiles beside it, which only the box covers.
+    let groups = |n: &str| {
+        format!(
+            r#"
+[[sources.layers]]
+name = "{n}_groups"
+schema = "it_mem_eq"
+table = "groups"
+generate_label_points = true
+"#
+        )
+    };
     let sources = format!(
-        "{}\n{}",
+        "{}{}\n{}{}",
         mixed_source("it_meq_native", "it_mem_eq", "native", ""),
-        mixed_source("it_meq_memory", "it_mem_eq", "memory", "")
+        groups("it_meq_native"),
+        mixed_source("it_meq_memory", "it_mem_eq", "memory", ""),
+        groups("it_meq_memory")
     );
-    let Some(db) = TestDb::new("it_mem_eq", MIXED_DATA, &sources).await else {
+    let sql = format!(
+        "{MIXED_DATA}
+        CREATE TABLE groups (id int PRIMARY KEY, geom geometry(Geometry, 4326));
+        -- ST_Collect of polygons alone makes a multi-polygon.
+        INSERT INTO groups VALUES (1, ST_ForceCollection(ST_Collect(
+            ST_MakeEnvelope(2.2412109375 - 0.0008, 48.811, 2.2412109375 - 0.0001, 48.8115, 4326),
+            ST_MakeEnvelope(2.45, 48.89, 2.4501, 48.8901, 4326))));"
+    );
+    let Some(db) = TestDb::new("it_mem_eq", &sql, &sources).await else {
         return;
     };
     db.generate().await;
@@ -2457,6 +2483,14 @@ async fn memory_matches_native_tile_for_tile() {
     let memory = renamed(all_features(&db.store(1)), "it_meq_memory");
     assert!(native.len() > 50, "{} tiles", native.len());
     assert_same_features(&native, &memory, "memory");
+    let labelled = tiles_with(&native, "it_meq_groups_labels", 1);
+    // Just the tiles of its two polygons (the label is drawn at z13 only).
+    let tms = |t: TileCoord| (13, t.x, (1 << 13) - 1 - t.y);
+    let expected = BTreeSet::from([
+        tms(tile_at(2.2412109375 - 0.0004, 48.8112, 13)),
+        tms(tile_at(2.45005, 48.89005, 13)),
+    ]);
+    assert_eq!(labelled, expected);
     // Thinning, the late layer and property rules all showed up
     let at = |z: u8| -> usize {
         native
@@ -2705,9 +2739,14 @@ table = "long_lines"
             continue;
         }
         let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
-        crate::memory::build::generate_auto_into(source, &reader, status.clone())
-            .await
-            .unwrap_or_else(|e| panic!("{}: {e:#}", source.name));
+        crate::memory::build::generate_auto_into(
+            source,
+            &reader,
+            status.clone(),
+            crate::memory::Start::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}: {e:#}", source.name));
         views.push(Some(status.view()));
     }
     let native_all = renamed(all_features(&db.store(0)), "it_au_native");
@@ -3027,9 +3066,14 @@ table = "regions"
     for source in &db.config.sources {
         if source.generation_backend == crate::config::GenerationBackend::Auto {
             let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
-            crate::memory::build::generate_auto_into(source, &reader, status.clone())
-                .await
-                .unwrap();
+            crate::memory::build::generate_auto_into(
+                source,
+                &reader,
+                status.clone(),
+                crate::memory::Start::default(),
+            )
+            .await
+            .unwrap();
             views.push(status.view());
         } else {
             generate_source(source, &reader, None, None).await.unwrap();
@@ -3417,6 +3461,114 @@ reduce_low_zooms = false
     listener.abort();
 }
 
+/// A watched file's regeneration of an `auto` source builds the new
+/// contents afresh: a work file an earlier regeneration left (of the old
+/// contents) is removed first, not resumed, and nothing is left after.
+#[tokio::test]
+async fn a_regeneration_never_resumes_an_old_work_file() {
+    use crate::memory::plan::{test::set, test::Override};
+    let Some(db) = TestDb::new(
+        "it_watch_auto",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {}), (2, 'West', {});",
+            square(PARIS.0, PARIS.1, 0.002),
+            square(WEST.0, WEST.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_watch_auto"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "auto"
+watch_files = ["{dir}/data"]
+
+[[sources.layers]]
+name = "it_wa_parks"
+schema = "it_watch_auto"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let data = db.dir.join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("parks.shp"), b"v1").unwrap();
+    let mut config = db.config.clone();
+    config.updates.file_poll_secs = Some(1);
+    let config = Arc::new(config);
+    let baseline = crate::filewatch::Baseline::capture(&config);
+    db.generate().await;
+    let source = &config.sources[0];
+
+    // An earlier regeneration that stopped after zoom 10 and 11 of the old
+    // contents left its work file.
+    let mut scratch = source.clone();
+    scratch.mbtiles_path = format!("{}.regen", source.mbtiles_path);
+    let work = format!("{}.build", scratch.mbtiles_path);
+    set(
+        "it_watch_auto",
+        Override {
+            fail_after_units: Some(2),
+            ..Override::default()
+        },
+    );
+    let reader = db.reader().await;
+    crate::memory::generate_auto(&scratch, &reader, crate::memory::Start::default())
+        .await
+        .expect_err("stopped");
+    assert!(std::path::Path::new(&work).exists());
+    assert!(std::path::Path::new(&format!("{work}.json")).exists());
+
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let registry = crate::registry::tests::registry_for(
+        &config,
+        HashMap::from([("it_watch_auto".to_string(), store.clone())]),
+    );
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let watcher = crate::filewatch::spawn(
+        config.clone(),
+        registry,
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+        baseline,
+    )
+    .unwrap()
+    .expect("a source watches files");
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    std::fs::write(data.join("parks.dbf"), b"v2").unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("no regeneration within 30s")
+            .unwrap()
+            .event;
+        if matches!(event, TileEvent::GenerateComplete { ref source, .. } if source == "it_watch_auto")
+        {
+            break;
+        }
+    }
+    watcher.abort();
+    let store = store.lock().await;
+    for z in 10..=12 {
+        assert_eq!(
+            layers_at(&store, PARIS.0, PARIS.1, z)["it_wa_parks"][0]["name"],
+            "Jardin",
+            "z{z}"
+        );
+    }
+    for leftover in [work.clone(), format!("{work}.json"), scratch.mbtiles_path] {
+        assert!(!std::path::Path::new(&leftover).exists(), "{leftover}");
+    }
+}
+
 /// A source with `prebuild_max_zoom` whose watched files change: the
 /// pre-build of the old contents is cancelled (it would write them over
 /// the new ones), and the new contents are pre-built afresh.
@@ -3524,6 +3676,7 @@ table = "parks"
 async fn resumed_builds_skip_what_they_finished() {
     use crate::memory::plan::{test::set, test::Override, Estimate};
     use crate::memory::status::{BuildStatus, Mode};
+    use crate::memory::Start;
     let names = [
         "it_rs_native",
         "it_rs_memory",
@@ -3592,9 +3745,10 @@ async fn resumed_builds_skip_what_they_finished() {
         let source = &db.config.sources[i];
         let work = format!("{}.build", source.mbtiles_path);
         let first = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
-        let err = crate::memory::build::generate_auto_into(source, &reader, first)
-            .await
-            .expect_err("stopped");
+        let err =
+            crate::memory::build::generate_auto_into(source, &reader, first, Start::default())
+                .await
+                .expect_err("stopped");
         assert!(format!("{err:#}").contains("test stop"), "{err:#}");
         assert!(
             !std::path::Path::new(&source.mbtiles_path).exists(),
@@ -3622,10 +3776,56 @@ async fn resumed_builds_skip_what_they_finished() {
             serde_json::from_slice(&std::fs::read(format!("{work}.json")).unwrap()).unwrap();
         assert_eq!(journal["state"], "failed", "{journal}");
 
-        let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
-        crate::memory::build::generate_auto_into(source, &reader, status.clone())
+        if *name == "it_rs_memory" {
+            // A later build doesn't resume it: the data may have changed.
+            let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+            crate::memory::build::generate_auto_into(
+                source,
+                &reader,
+                status.clone(),
+                Start::default(),
+            )
             .await
-            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            .unwrap();
+            let view = status.view();
+            assert_eq!(view.recovery.resumed_units, 0, "{:?}", view.recovery);
+            assert_eq!(view.tiles as usize, native.len());
+            assert!(!std::path::Path::new(&work).exists());
+            // Nor does a later start, which removes it (and keeps the
+            // journal, for the crash count); `generate --resume` keeps it.
+            set(
+                name,
+                Override {
+                    fail_after_units: Some(2),
+                    ..Override::default()
+                },
+            );
+            let again = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+            crate::memory::build::generate_auto_into(source, &reader, again, Start::default())
+                .await
+                .expect_err("stopped");
+            crate::memory::remove_stale_work(source, true);
+            assert!(std::path::Path::new(&work).exists());
+            let copy = format!("{work}.copy");
+            std::fs::copy(&work, &copy).unwrap();
+            crate::memory::remove_stale_work(source, false);
+            assert!(!std::path::Path::new(&work).exists());
+            assert!(std::path::Path::new(&format!("{work}.json")).exists());
+            std::fs::rename(&copy, &work).unwrap();
+        }
+
+        let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+        crate::memory::build::generate_auto_into(
+            source,
+            &reader,
+            status.clone(),
+            Start {
+                resume: true,
+                ..Start::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         let view = status.view();
         assert_eq!(view.mode, mode, "{name}: {:?}", view.plan);
         assert_eq!(view.recovery.attempt, 2, "{name}: {:?}", view.recovery);
@@ -3898,6 +4098,35 @@ table = "parks"
         1
     );
 
+    // In memory, and its render from PostGIS panicking twice too: that tile
+    // is left out, the tiles below it aren't.
+    let paris10 = tile_at(PARIS.0, PARIS.1, 10);
+    set(
+        "it_panic",
+        Override {
+            panic_tile: Some(paris10),
+            panic_times: 4,
+            ..Override::default()
+        },
+    );
+    let skipped = m.memory_tile_panics.with(&["it_panic", "skipped"]).get();
+    let store = fresh();
+    let view = build(store.clone()).await;
+    assert_eq!((view.state, view.mode), (Phase::Done, Mode::Memory));
+    assert_eq!(view.recovery.panics, 4);
+    assert_eq!(view.tiles, 3);
+    let held = store.lock().await;
+    assert!(held
+        .get_tile(paris10.z, paris10.x, paris10.y)
+        .unwrap()
+        .is_none());
+    assert!(held.get_tile(paris.z, paris.x, paris.y).unwrap().is_some());
+    drop(held);
+    assert_eq!(
+        m.memory_tile_panics.with(&["it_panic", "skipped"]).get(),
+        skipped + 1
+    );
+
     // Tile by tile: once, tried again; twice, left out.
     for (times, outcome, tiles) in [(1, "retried", 4), (2, "skipped", 3)] {
         set(
@@ -3914,7 +4143,10 @@ table = "parks"
         assert_eq!((view.state, view.mode), (Phase::Done, Mode::PerTile));
         assert_eq!(view.recovery.panics, u64::from(times));
         assert_eq!(store.lock().await.tile_count().unwrap(), tiles, "{outcome}");
-        assert_eq!(m.memory_tile_panics.with(&["it_panic", outcome]).get(), 1);
+        assert_eq!(
+            m.memory_tile_panics.with(&["it_panic", outcome]).get(),
+            if outcome == "skipped" { 2 } else { 1 }
+        );
     }
 
     // A request: 500 for it, the next one answered.
@@ -3965,13 +4197,13 @@ table = "parks"
     assert_eq!(get(uri).await, axum::http::StatusCode::OK);
 }
 
-/// The child side of [`a_killed_prebuild_resumes_where_it_stopped`]: with
+/// The child side of [`a_killed_prebuild_starts_over_a_step_down`]: with
 /// `TILEFEED_CRASH_CHILD` naming its instructions, it serves the admin API
 /// over a cache directory a killed process may have left, PUTs a source
 /// with a pre-build, and either waits to be killed or waits for the build
 /// and reports it. Without, it does nothing.
 #[tokio::test]
-#[ignore = "run in a process of its own by a_killed_prebuild_resumes_where_it_stopped"]
+#[ignore = "run in a process of its own by a_killed_prebuild_starts_over_a_step_down"]
 async fn crash_child() {
     use crate::memory::plan::{test::set, test::Override};
     let Ok(spec) = std::env::var("TILEFEED_CRASH_CHILD") else {
@@ -4014,12 +4246,13 @@ async fn crash_child() {
     std::fs::write(text("report"), serde_json::to_vec(&view).unwrap()).unwrap();
 }
 
-/// A pre-build killed with SIGKILL mid-way: after a restart, a re-PUT of the
-/// same definition finds the attempt that didn't finish, steps down, resumes
-/// the work file without redoing its units, and draws what native draws.
+/// A pre-build killed with SIGKILL mid-way: the restart removes its work
+/// file (the data may have changed meanwhile), and a re-PUT of the same
+/// definition finds the attempt that didn't finish in its journal, steps
+/// down, builds afresh and draws what native draws.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_killed_prebuild_resumes_where_it_stopped() {
+async fn a_killed_prebuild_starts_over_a_step_down() {
     let sources = format!(
         r#"
 [[sources]]
@@ -4155,24 +4388,17 @@ properties = ["name", "area"]
     assert_eq!(recovery["attempt"], 2, "{view}");
     assert_eq!(recovery["crashes"], 1, "{view}");
     assert_eq!(recovery["step"], "fewer_jobs", "{view}");
-    assert!(
-        recovery["resumed_units"].as_i64().unwrap() >= units,
-        "{units} units committed before the kill: {view}"
-    );
-    assert!(
-        child_log().contains("did not finish (attempt 1"),
-        "{}",
-        child_log()
-    );
+    // Its work file was removed at startup, not resumed: the data may have
+    // changed while the process was down.
+    assert!(units > 0);
+    assert_eq!(recovery["resumed_units"], 0, "{view}");
+    let log = child_log();
+    assert!(log.contains("did not finish (attempt 1"), "{log}");
+    assert!(log.contains("pre-builds start afresh"), "{log}");
     let served =
         all_features(&MbtilesStore::open(&format!("{}.mbtiles", report.display())).unwrap());
-    assert_same_features(&native, &served, "the resumed pre-build");
-    assert!(
-        (view["tiles"].as_u64().unwrap() as usize) < served.len(),
-        "{} of {} tiles drawn again",
-        view["tiles"],
-        served.len()
-    );
+    assert_same_features(&native, &served, "the pre-build after the kill");
+    assert_eq!(view["tiles"].as_u64().unwrap() as usize, served.len());
     assert!(!work.exists());
     assert!(!crate::memory::crash::journal_path(&work).exists());
 }

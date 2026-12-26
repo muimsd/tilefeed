@@ -354,7 +354,12 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
                                         );
                                         match cut_after_panics(&w, *tile)? {
                                             Some(c) => c,
-                                            None => continue,
+                                            None => {
+                                                // Left out, but not what is below
+                                                // it (as tile by tile).
+                                                descend.push(*tile);
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -621,9 +626,12 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 /// `output`. Each attempt is journaled (see [`super::crash`]): one that
 /// follows crashes steps down and waits out a backoff first, and resumes
 /// the work file the last left; one that panics, or stops before running
-/// out of memory, is followed by another a step down. `start.fresh`
-/// discards a work file left from before (its data changed); `start.reset`
-/// starts the crash count over.
+/// out of memory, is followed by another a step down, resuming what the
+/// last finished. A work file left from before this build (by another
+/// process, or an earlier build in this one) is discarded: the data may
+/// have changed since, which its tiles wouldn't show; `start.resume` (a
+/// `generate --resume`) resumes it instead. `start.reset` starts the crash
+/// count over.
 async fn drive(
     source: &SourceConfig,
     reader: &PostgisReader,
@@ -650,7 +658,7 @@ async fn drive(
         // Holding the lock: no attempt of this file records itself after.
         crash::reset(&work);
     }
-    let mut fresh = start.fresh;
+    let mut fresh = !start.resume;
     let mut retries = 0;
     loop {
         let mut journal = Journal::open(name, &fingerprint, &work, prebuild);
@@ -931,6 +939,7 @@ pub(crate) async fn generate(
     source: &SourceConfig,
     reader: &PostgisReader,
     tippecanoe_bin: Option<&str>,
+    start: Start,
 ) -> Result<()> {
     let name = source.name.as_str();
     let started = Instant::now();
@@ -945,7 +954,7 @@ pub(crate) async fn generate(
         &status,
         &Output::File,
         How::Memory(tippecanoe_bin),
-        Start::default(),
+        start,
     )
     .await;
     let m = metrics();
@@ -971,9 +980,13 @@ pub(crate) async fn generate(
 
 /// `generation_backend = "auto"`: build every zoom of `source` into a new
 /// MBTiles at its `mbtiles_path`, in memory, by chunks or tile by tile.
-pub(crate) async fn generate_auto(source: &SourceConfig, reader: &PostgisReader) -> Result<()> {
+pub(crate) async fn generate_auto(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    start: Start,
+) -> Result<()> {
     let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
-    generate_auto_into(source, reader, status).await
+    generate_auto_into(source, reader, status, start).await
 }
 
 /// [`generate_auto`], reporting into `status`.
@@ -981,18 +994,11 @@ pub(crate) async fn generate_auto_into(
     source: &SourceConfig,
     reader: &PostgisReader,
     status: Arc<BuildStatus>,
+    start: Start,
 ) -> Result<()> {
     let name = source.name.as_str();
     let started = Instant::now();
-    let result = drive(
-        source,
-        reader,
-        &status,
-        &Output::File,
-        How::Auto,
-        Start::default(),
-    )
-    .await;
+    let result = drive(source, reader, &status, &Output::File, How::Auto, start).await;
     let m = metrics();
     m.memory_build_duration.with(&[name]).observe_since(started);
     let plan = status.plan();
@@ -1628,11 +1634,12 @@ pub(crate) async fn prebuild(
     prebuild_with(source, reader, store, status, Start::default()).await
 }
 
-/// How a pre-build starts.
+/// How a build starts.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Start {
-    /// Discard a work file an earlier attempt left (the data changed).
-    pub fresh: bool,
+pub struct Start {
+    /// Resume a work file an earlier build left, rather than discard it
+    /// (`generate --resume`: the operator knows the data hasn't changed).
+    pub resume: bool,
     /// Start the crash count over (an admin reset).
     pub reset: bool,
 }
@@ -1780,6 +1787,45 @@ pub(crate) fn prebuild_work(source: &SourceConfig) -> Option<std::path::PathBuf>
     let max = source.prebuild_max_zoom()?;
     let fingerprint = crash::fingerprint(source, "prebuild", (source.min_zoom, max));
     Some(crash::work_path(source, "prebuild", &fingerprint))
+}
+
+/// Delete what a generation of `source` (a `memory` or `auto` one) left:
+/// its work file and journal.
+pub(crate) fn remove_build_work(source: &SourceConfig) {
+    let fingerprint = crash::fingerprint(source, "build", (source.min_zoom, source.max_zoom));
+    crash::remove_work(&crash::work_path(source, "build", &fingerprint));
+}
+
+/// At startup: delete the work files an earlier run left for config source
+/// `source` (never resumed: the data may have changed since), keeping their
+/// journals, so a definition that kept crashing still steps down. With
+/// `keep_builds` (`generate --resume`), a generation's work file stays.
+pub(crate) fn remove_stale_work(source: &SourceConfig, keep_builds: bool) {
+    let mut works = Vec::new();
+    if let Some(max) = source.prebuild_max_zoom() {
+        let fingerprint = crash::fingerprint(source, "prebuild", (source.min_zoom, max));
+        works.push(crash::work_path(source, "prebuild", &fingerprint));
+    }
+    if !keep_builds
+        && matches!(
+            source.generation_backend,
+            crate::config::GenerationBackend::Memory | crate::config::GenerationBackend::Auto
+        )
+    {
+        let zooms = (source.min_zoom, source.max_zoom);
+        let fingerprint = crash::fingerprint(source, "build", zooms);
+        works.push(crash::work_path(source, "build", &fingerprint));
+    }
+    for work in works {
+        if crash::remove_work_file(&work) {
+            info!(
+                "Source '{}': removed the work file {} an earlier run left; building afresh \
+                 (`generate --resume` resumes a generation's, if the data hasn't changed since)",
+                source.name,
+                work.display()
+            );
+        }
+    }
 }
 
 /// Delete a pre-build's work file and journal once no build holds them.

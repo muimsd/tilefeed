@@ -136,6 +136,10 @@ pub(crate) struct RingRec {
     pub len: u32,
 }
 
+/// In a collection's groups of rings ([`Store::members`]): a point or line
+/// member, where the others are polygons.
+const NOT_POLYGON: u32 = 1 << 31;
+
 /// What a geometry draws as in a tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -145,8 +149,9 @@ pub(crate) enum Kind {
     Line,
     /// Polygon or MultiPolygon: rings grouped into polygons, shell first.
     Polygon,
-    /// GeometryCollection (or a type the encoder can't draw): selected by
-    /// its bounding box, never drawn, as with the native encoder.
+    /// GeometryCollection: never drawn, as with the native encoder, but
+    /// selected (for its label points) where a member touches the tile.
+    /// Its rings are grouped by member (see [`Store::members`]).
     Unknown,
 }
 
@@ -551,10 +556,21 @@ impl Store {
 
     /// The rings of each polygon of a polygon geometry.
     pub fn polygons(&self, g: &GeomRec) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+        self.members(g).map(|(rings, _)| rings)
+    }
+
+    /// The rings of each member of a collection, and whether it is a
+    /// polygon (else points or a line).
+    pub fn members(&self, g: &GeomRec) -> impl Iterator<Item = (std::ops::Range<u32>, bool)> + '_ {
         let (p0, p1, r0) = (g.p0, g.p1, g.r0);
         (p0..p1).map(move |p| {
-            let start = if p == p0 { r0 } else { self.polys.get(p - 1) };
-            start..self.polys.get(p)
+            let start = if p == p0 {
+                r0
+            } else {
+                self.polys.get(p - 1) & !NOT_POLYGON
+            };
+            let end = self.polys.get(p);
+            (start..end & !NOT_POLYGON, end & NOT_POLYGON == 0)
         })
     }
 
@@ -623,14 +639,25 @@ impl GeomBuilder<'_> {
 
     /// End a polygon: the rings since the last one are its rings.
     pub fn end_polygon(&mut self) {
+        self.end_group(0);
+    }
+
+    /// End a point or line member of a collection: the rings since the last
+    /// polygon or member are its own.
+    pub fn end_member(&mut self) {
+        self.end_group(NOT_POLYGON);
+    }
+
+    fn end_group(&mut self, flag: u32) {
         let end = self.store.rings.len() as u32;
+        assert!(end < NOT_POLYGON, "too many rings in one store");
         let start = if self.store.polys.len() as u32 == self.p0 {
             self.r0
         } else {
-            self.store.polys.get(self.store.polys.len() as u32 - 1)
+            self.store.polys.get(self.store.polys.len() as u32 - 1) & !NOT_POLYGON
         };
         if end > start {
-            self.store.polys.push(end);
+            self.store.polys.push(end | flag);
         }
     }
 

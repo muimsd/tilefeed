@@ -51,7 +51,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Generate MBTiles from PostGIS using Tippecanoe (full rebuild)
-    Generate,
+    Generate {
+        /// Resume the work files `memory` and `auto` builds left when an
+        /// earlier run stopped (was killed, crashed, or ran out of memory),
+        /// keeping the zooms, chunks and tiles they finished. Only when the
+        /// data hasn't changed since: those tiles show it as it was then.
+        #[arg(long)]
+        resume: bool,
+    },
 
     /// Watch PostgreSQL LISTEN/NOTIFY and update MBTiles incrementally
     Watch,
@@ -102,7 +109,7 @@ impl Commands {
     /// Short name used for logging and the startup metric.
     fn name(&self) -> &'static str {
         match self {
-            Commands::Generate => "generate",
+            Commands::Generate { .. } => "generate",
             Commands::Watch => "watch",
             Commands::Run { .. } => "run",
             Commands::Serve { .. } => "serve",
@@ -118,7 +125,7 @@ impl Commands {
         // Spelled out rather than `_ => false`, so a new subcommand that generates
         // has to answer this question instead of silently skipping the tool check.
         match self {
-            Commands::Generate => true,
+            Commands::Generate { .. } => true,
             Commands::Run { skip_generate } | Commands::Serve { skip_generate } => !skip_generate,
             Commands::Watch
             | Commands::Validate
@@ -223,12 +230,31 @@ async fn main() -> Result<()> {
                 warn!("[admin] is only served by `serve`; ignoring it");
             }
 
+            // Work files an earlier run left are never resumed (the data may
+            // have changed since), unless `generate --resume` asks.
+            let resume = matches!(cli.command, Commands::Generate { resume: true });
+            if cli.command.generates() || cli.command.watches() {
+                for source in &app_config.sources {
+                    memory::remove_stale_work(source, resume);
+                }
+            }
+            let start = memory::Start {
+                resume,
+                ..Default::default()
+            };
+
             match cli.command {
-                Commands::Generate => {
+                Commands::Generate { .. } => {
                     let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                    if or_shutdown(generate_all_sources(&app_config, &reader, &event_tx, true))
-                        .await?
-                        .is_none()
+                    if or_shutdown(generate_all_sources(
+                        &app_config,
+                        &reader,
+                        &event_tx,
+                        true,
+                        start,
+                    ))
+                    .await?
+                    .is_none()
                     {
                         return Ok(());
                     }
@@ -243,9 +269,15 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        if or_shutdown(generate_all_sources(&app_config, &reader, &event_tx, true))
-                            .await?
-                            .is_none()
+                        if or_shutdown(generate_all_sources(
+                            &app_config,
+                            &reader,
+                            &event_tx,
+                            true,
+                            start,
+                        ))
+                        .await?
+                        .is_none()
                         {
                             return Ok(());
                         }
@@ -260,9 +292,15 @@ async fn main() -> Result<()> {
                     } else if !app_config.sources.is_empty() {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
                         // Pre-builds run in the background once serving.
-                        if or_shutdown(generate_all_sources(&app_config, &reader, &event_tx, false))
-                            .await?
-                            .is_none()
+                        if or_shutdown(generate_all_sources(
+                            &app_config,
+                            &reader,
+                            &event_tx,
+                            false,
+                            start,
+                        ))
+                        .await?
+                        .is_none()
                         {
                             return Ok(());
                         }
@@ -292,8 +330,8 @@ async fn main() -> Result<()> {
 
 /// Run `work` (a startup generation) unless tilefeed is asked to stop
 /// first: then its builds are stopped, recorded as interrupted rather than
-/// crashed, their work files kept for the next start to resume. `None`
-/// when stopped.
+/// crashed (their work files kept for a `generate --resume`). `None` when
+/// stopped.
 async fn or_shutdown<T>(work: impl std::future::Future<Output = Result<T>>) -> Result<Option<T>> {
     tokio::select! {
         result = work => result.map(Some),
@@ -353,16 +391,18 @@ async fn generate_all_sources(
     reader: &postgis::PostgisReader,
     event_tx: &events::EventSender,
     prebuild: bool,
+    how: memory::Start,
 ) -> Result<()> {
     for source in &config.sources {
         let start = std::time::Instant::now();
         let own = generation_reader(config, source)?;
         let reader = own.as_ref().unwrap_or(reader);
-        let mut result = generator::generate_source(
+        let mut result = generator::generate_source_with(
             source,
             reader,
             config.tippecanoe_bin.as_deref(),
             config.ogr2ogr_bin.as_deref(),
+            how,
         )
         .await;
         if let (true, Ok(()), Some(max)) = (prebuild, &result, source.prebuild_max_zoom()) {
@@ -854,6 +894,19 @@ mod tests {
         ] {
             assert_eq!(parse(&args).command.name(), name);
         }
+    }
+
+    #[test]
+    fn test_generate_resumes_only_when_asked() {
+        assert!(matches!(
+            parse(&["tilefeed", "generate"]).command,
+            Commands::Generate { resume: false }
+        ));
+        assert!(matches!(
+            parse(&["tilefeed", "generate", "--resume"]).command,
+            Commands::Generate { resume: true }
+        ));
+        assert!(Cli::try_parse_from(["tilefeed", "serve", "--resume"]).is_err());
     }
 
     #[test]

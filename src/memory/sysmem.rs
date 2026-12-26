@@ -1,7 +1,10 @@
 //! How much memory the system can still give the process: on Linux the
-//! cgroup's limit (v2 `memory.max` minus `memory.current`, else v1
-//! `memory.limit_in_bytes` minus `memory.usage_in_bytes`) and the kernel's
-//! `MemAvailable`, whichever is smaller. Elsewhere, unknown.
+//! cgroup's limit less its working set (v2 `memory.max` minus
+//! `memory.current`, else v1 `memory.limit_in_bytes` minus
+//! `memory.usage_in_bytes`, each less the inactive page cache in
+//! `memory.stat`, which the kernel reclaims before it runs out, as the
+//! kubelet counts it) and the kernel's `MemAvailable`, whichever is
+//! smaller. Elsewhere, unknown.
 //!
 //! Reading these is a few small file reads; the result is kept for a moment
 //! so a build checking between chunks of tiles doesn't reread them each time.
@@ -120,6 +123,19 @@ fn read_u64(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// A field of a cgroup's `memory.stat` (`key value` lines), 0 when absent.
+fn stat_field(dir: &Path, key: &str) -> u64 {
+    std::fs::read_to_string(dir.join("memory.stat"))
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                let (k, v) = line.split_once(' ')?;
+                (k == key).then(|| v.trim().parse().ok()).flatten()
+            })
+        })
+        .unwrap_or(0)
+}
+
 /// Limit minus usage of the process's cgroup (the least of it and its
 /// parents'), `None` without a limit.
 fn cgroup_room(root: &Path) -> Option<u64> {
@@ -137,7 +153,10 @@ fn cgroup_room(root: &Path) -> Option<u64> {
             // "max": no limit here
             continue;
         };
-        let here = max.saturating_sub(current);
+        // Writing a large file fills the page cache, which counts in
+        // `memory.current` but is given back on demand.
+        let used = current.saturating_sub(stat_field(&dir, "inactive_file"));
+        let here = max.saturating_sub(used);
         room = Some(room.map_or(here, |r| r.min(here)));
     }
     if v2 {
@@ -154,7 +173,8 @@ fn cgroup_room(root: &Path) -> Option<u64> {
         if limit >= 1 << 62 {
             continue;
         }
-        let here = limit.saturating_sub(usage);
+        let used = usage.saturating_sub(stat_field(&dir, "total_inactive_file"));
+        let here = limit.saturating_sub(used);
         room = Some(room.map_or(here, |r| r.min(here)));
     }
     room
@@ -279,5 +299,45 @@ mod tests {
         assert_eq!(read(root.path()), None);
         let root = fake_root(&[]);
         assert_eq!(read(root.path()), None);
+    }
+
+    #[test]
+    fn inactive_page_cache_is_room() {
+        // v2: 1.5 GB used of 2 GB, 1 GB of it inactive file cache (a large
+        // MBTiles just written): 1.5 GB of room, not 0.5.
+        let root = fake_root(&[
+            ("proc/self/cgroup", "0::/tilefeed\n"),
+            ("sys/fs/cgroup/tilefeed/memory.max", "2147483648\n"),
+            ("sys/fs/cgroup/tilefeed/memory.current", "1610612736\n"),
+            (
+                "sys/fs/cgroup/tilefeed/memory.stat",
+                "anon 536870912\nfile 1073741824\nactive_file 0\ninactive_file 1073741824\n",
+            ),
+        ]);
+        assert_eq!(read(root.path()).unwrap().bytes, 1536 << 20);
+        // v1: the hierarchy's total_inactive_file.
+        let root = fake_root(&[
+            ("proc/self/cgroup", "4:memory:/docker/abc\n"),
+            (
+                "sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+                "1073741824\n",
+            ),
+            (
+                "sys/fs/cgroup/memory/docker/abc/memory.usage_in_bytes",
+                "1073741824\n",
+            ),
+            (
+                "sys/fs/cgroup/memory/docker/abc/memory.stat",
+                "cache 805306368\ninactive_file 1\ntotal_inactive_file 805306368\n",
+            ),
+        ]);
+        assert_eq!(read(root.path()).unwrap().bytes, 768 << 20);
+        // More inactive cache than usage reads as none used.
+        let root = fake_root(&[
+            ("sys/fs/cgroup/memory.max", "1024\n"),
+            ("sys/fs/cgroup/memory.current", "10\n"),
+            ("sys/fs/cgroup/memory.stat", "inactive_file 20\n"),
+        ]);
+        assert_eq!(read(root.path()).unwrap().bytes, 1024);
     }
 }

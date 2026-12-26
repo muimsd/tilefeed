@@ -32,6 +32,6 @@ pub(crate) mod wkb;
 pub(crate) mod work;
 
 pub(crate) use build::{
-    discard_work, generate, generate_auto, prebuild, prebuild_work, render_tile, reset_prebuild,
-    spawn_prebuild, spawn_prebuild_with, Start,
+    discard_work, generate, generate_auto, prebuild, prebuild_work, remove_build_work,
+    remove_stale_work, render_tile, reset_prebuild, spawn_prebuild, Start,
 };

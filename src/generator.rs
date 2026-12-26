@@ -16,6 +16,24 @@ pub async fn generate_source(
     tippecanoe_bin: Option<&str>,
     ogr2ogr_bin: Option<&str>,
 ) -> Result<()> {
+    generate_source_with(
+        source,
+        reader,
+        tippecanoe_bin,
+        ogr2ogr_bin,
+        crate::memory::Start::default(),
+    )
+    .await
+}
+
+/// [`generate_source`]; a `memory` or `auto` build starts as `start` says.
+pub async fn generate_source_with(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    tippecanoe_bin: Option<&str>,
+    ogr2ogr_bin: Option<&str>,
+    start: crate::memory::Start,
+) -> Result<()> {
     // A regeneration is how a changed table is picked up: don't prefilter
     // its queries with an SRID looked up before the change.
     reader.forget_srids();
@@ -26,8 +44,10 @@ pub async fn generate_source(
         GenerationBackend::Gdal => generate_with_gdal(source, reader, ogr2ogr_bin).await,
         GenerationBackend::Native => generate_with_native(source, reader).await,
         GenerationBackend::OnDemand => prepare_on_demand(source, reader).await,
-        GenerationBackend::Memory => crate::memory::generate(source, reader, tippecanoe_bin).await,
-        GenerationBackend::Auto => crate::memory::generate_auto(source, reader).await,
+        GenerationBackend::Memory => {
+            crate::memory::generate(source, reader, tippecanoe_bin, start).await
+        }
+        GenerationBackend::Auto => crate::memory::generate_auto(source, reader, start).await,
     }
 }
 

@@ -147,6 +147,7 @@ Download from [GitHub Releases](https://github.com/muimsd/tilefeed/releases):
 
 ```bash
 tilefeed generate            # full tile generation from PostGIS
+tilefeed generate --resume   # resume memory/auto builds a killed run left (data unchanged)
 tilefeed watch               # watch LISTEN/NOTIFY for incremental updates
 tilefeed run                 # generate then watch
 tilefeed serve               # generate, start HTTP server, and watch

@@ -182,6 +182,11 @@ pub(crate) fn open(
     fresh: bool,
 ) -> Result<(MbtilesStore, Progress)> {
     let p = path.to_string_lossy().to_string();
+    if Path::new(&p).exists() && fresh {
+        info!(
+            "Source '{name}': discarding the work file {p} an earlier build left; building afresh"
+        );
+    }
     if Path::new(&p).exists() && !fresh {
         match reopen(&p, fingerprint) {
             Ok((store, progress)) => {
