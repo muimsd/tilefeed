@@ -240,7 +240,10 @@ up to date, since nothing says what changed in the gap:
   do. If a `watch_files` regeneration replaced the file meanwhile, nothing is
   swapped in: when that one started reading the database after the
   reconnect, it already brought the source up to date; otherwise the source
-  regenerates again. It also regenerates again, after any source already
+  regenerates again. Rows let go (below), and a catch-up that starts over
+  (a retry, held updates given up on), move that point to the moment they
+  happened: only a `watch_files` regeneration that started reading after
+  them counts. It also regenerates again, after any source already
   waiting, if the listener reconnected again, or if more than 10,000 distinct
   rows changed meanwhile (too many to hold: they are let go, and the next
   regeneration, which reads them from the database, holds twice as many, up
@@ -743,4 +746,7 @@ watch_files = ["/data/parcels.gpkg", "/data/roads/"]   # a directory: every file
   for at startup when a source has `watch_files`.
 - An incremental update that lands while a source regenerates would be lost by the
   swap, so the regeneration is redone (up to three times) when one does; an update
-  encoded before a swap and written after it is encoded again.
+  encoded before a swap and written after it is encoded again. The third is
+  swapped in anyway, except over a [catch-up](#after-a-lost-connection) that
+  wrote meanwhile (newer than what it read): then it is retried like a failed
+  one.
