@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Native generation draws every row of tiles for data reaching a pole.** When a source's data reached -90° or +90° (Antarctica in a world map, say), the native backend tiled only the top row (data reaching the south pole), only the bottom row (the north pole), or nothing below zoom 0 (both), so tiles that held data answered 204. The data extent, grown by a tiny margin before tiling, went just past the pole, where the latitude-to-tile-row conversion flipped sign; latitudes past Web Mercator's ±85.0511° now land in the edge rows, so such data tiles exactly as it would cut at that limit. The bug dates from the quadtree walk in 0.10.0. On-demand rendering and incremental updates of data within ±90° were not affected. Regenerate native sources whose data reaches a pole.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added
