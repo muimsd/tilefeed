@@ -42,6 +42,19 @@ cargo fmt -- --check
 cargo test
 ```
 
+## Releases
+
+A `v*` tag runs `.github/workflows/release.yml`. The Linux files are linked with
+cargo-zigbuild against glibc 2.28 (`GLIBC_FLOOR`), never the runner's glibc, and
+`verify-linux` installs each on Rocky 8/9, Amazon Linux 2023, Debian 10/12/13 and
+Ubuntu 20.04/24.04 (`scripts/release-smoke-test.sh`) before the release is
+created. Any change to the release workflow gets a dry run from its branch first,
+which builds and verifies everything but publishes nothing:
+
+```bash
+gh workflow run release.yml --ref <branch>
+```
+
 ## Running
 
 ```bash

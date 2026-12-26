@@ -4,12 +4,22 @@ on:
   push:
     tags:
       - "v*"
+  # Dry run from any branch (`gh workflow run release.yml --ref <branch>`):
+  # builds and verifies every file, but only a pushed tag creates a release
+  # or updates the package manifests.
+  workflow_dispatch:
 
+# Only the release and manifest jobs write, and they ask for it themselves
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Oldest glibc the Linux files run on: RHEL/Rocky/Alma 8, Debian 10,
+  # Ubuntu 20.04, Amazon Linux 2023. cargo-zigbuild links against this
+  # version's symbols whatever the runner's glibc is.
+  GLIBC_FLOOR: "2.28"
+  ZIG_VERSION: "0.15.2"
 
 jobs:
   build:
@@ -18,16 +28,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: tilefeed
-            archive: tilefeed-x86_64-unknown-linux-gnu.tar.gz
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            artifact: tilefeed
-            archive: tilefeed-aarch64-unknown-linux-gnu.tar.gz
-            cross: true
-          - os: macos-latest
+          # Pinned: in v0.18.0 this job waited ~15 minutes for a macos-latest
+          # runner and was cancelled three times (macos-14 is retired).
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: tilefeed
             archive: tilefeed-aarch64-apple-darwin.tar.gz
@@ -45,12 +48,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install protoc (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Install cross-compilation tools
-        if: matrix.cross
-        run: sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
         run: brew install protobuf
@@ -59,11 +56,6 @@ jobs:
         uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Configure cross-compilation
-        if: matrix.cross
-        run: |
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package (Unix)
@@ -79,77 +71,161 @@ jobs:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
 
-  package-deb:
-    name: Build .deb (${{ matrix.target }})
-    runs-on: ubuntu-latest
+  # Every Linux file (both tar.gz, both .deb, the .rpm) comes from one binary
+  # per architecture, linked by cargo-zigbuild against glibc $GLIBC_FLOOR's
+  # symbols: built on ubuntu-latest's glibc, it would need that glibc
+  # (v0.18.0 needed 2.39). Native runners for both architectures, so cargo deb
+  # reads the dependencies with the host's dpkg-shlibdeps.
+  build-linux:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            arch: amd64
-          - target: aarch64-unknown-linux-gnu
-            arch: arm64
-            cross: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            rpm: tilefeed-x86_64.rpm
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+    env:
+      ARCHIVE: tilefeed-${{ matrix.target }}.tar.gz
+      DEB: tilefeed_${{ matrix.deb_arch }}.deb
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install dependencies
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.25.1
+      - name: Install protoc and packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-          cargo install cargo-deb
-      - name: Install cross-compilation tools
-        if: matrix.cross
-        run: sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: Configure cross-compilation
-        if: matrix.cross
+          sudo apt-get install -y protobuf-compiler rpm
+          cargo install --locked cargo-deb@3.8.0
+          if [ -n "${{ matrix.rpm }}" ]; then cargo install --locked cargo-generate-rpm@0.21.1; fi
+      - name: Build release binary
+        # Output goes to target/<target>/release, without the glibc suffix
+        run: cargo zigbuild --release --target "${{ matrix.target }}.$GLIBC_FLOOR"
+      - name: Check the glibc floor
         run: |
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-      - name: Build .deb package
-        run: cargo deb --target ${{ matrix.target }}
-      - name: Rename .deb
+          BIN=target/${{ matrix.target }}/release/tilefeed
+          file "$BIN"
+          # Every versioned glibc symbol the binary needs; none may be newer
+          NEWEST=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          echo "Newest glibc symbol version: $NEWEST (floor $GLIBC_FLOOR)"
+          if [ "$(printf '%s\n%s\n' "$NEWEST" "$GLIBC_FLOOR" | sort -V | tail -1)" != "$GLIBC_FLOOR" ]; then
+            echo "::error::tilefeed needs GLIBC_$NEWEST, newer than the $GLIBC_FLOOR floor"
+            exit 1
+          fi
+          objdump -p "$BIN" | grep NEEDED
+      - name: Package tar.gz
+        run: tar czf "$ARCHIVE" -C target/${{ matrix.target }}/release tilefeed
+      - name: Package .deb
+        # --no-build packages the zigbuilt binary; --target maps the
+        # target/release asset paths to target/<target>/release
         run: |
-          DEB=$(find target/${{ matrix.target }}/debian -name '*.deb' | head -1)
-          cp "$DEB" tilefeed_${{ matrix.arch }}.deb
+          cargo deb --no-build --target ${{ matrix.target }} --output "$DEB"
+          dpkg-deb --info "$DEB"
+      - name: Package .rpm
+        if: matrix.rpm
+        run: |
+          cargo generate-rpm --target ${{ matrix.target }} --output ${{ matrix.rpm }}
+          rpm -qip ${{ matrix.rpm }}
+          rpm -qp --requires ${{ matrix.rpm }}
+      - name: Upload tar.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ env.ARCHIVE }}
       - name: Upload .deb
         uses: actions/upload-artifact@v4
         with:
-          name: tilefeed_${{ matrix.arch }}.deb
-          path: tilefeed_${{ matrix.arch }}.deb
-
-  package-rpm:
-    name: Build .rpm (x86_64)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-          cargo install cargo-generate-rpm
-      - name: Build release binary
-        run: cargo build --release
-      - name: Build .rpm package
-        run: cargo generate-rpm
-      - name: Rename .rpm
-        run: |
-          RPM=$(find target/generate-rpm -name '*.rpm' | head -1)
-          cp "$RPM" tilefeed-x86_64.rpm
+          name: ${{ env.DEB }}
+          path: ${{ env.DEB }}
       - name: Upload .rpm
+        if: matrix.rpm
         uses: actions/upload-artifact@v4
         with:
-          name: tilefeed-x86_64.rpm
-          path: tilefeed-x86_64.rpm
+          name: ${{ matrix.rpm }}
+          path: ${{ matrix.rpm }}
+
+  # Each Linux file on the oldest and newest distributions it supports: the
+  # binary from the tar.gz on all of them, the .deb installed with dpkg and
+  # the .rpm with rpm (which refuse unmet dependencies). See
+  # scripts/release-smoke-test.sh for what runs.
+  verify-linux:
+    name: Verify (${{ matrix.arch }}, ${{ matrix.image }})
+    needs: build-linux
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image:
+          - rockylinux:8
+          - rockylinux:9
+          - amazonlinux:2023
+          - debian:10
+          - debian:12
+          - debian:13
+          - ubuntu:20.04
+          - ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tilefeed*
+          path: pkg
+          merge-multiple: true
+      - name: Pick this distribution's files
+        id: files
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir bin
+          tar xzf "pkg/tilefeed-$ARCH-unknown-linux-gnu.tar.gz" -C bin
+          FILES="/bin-tar/tilefeed"
+          case "$IMAGE" in
+            debian:*|ubuntu:*)
+              DEB_ARCH=$([ "$ARCH" = x86_64 ] && echo amd64 || echo arm64)
+              FILES="$FILES /pkg/tilefeed_$DEB_ARCH.deb"
+              ;;
+            *)
+              if [ "$ARCH" = x86_64 ]; then FILES="$FILES /pkg/tilefeed-x86_64.rpm"; fi
+              ;;
+          esac
+          echo "files=$FILES" >> "$GITHUB_OUTPUT"
+      - name: Start PostGIS (TLS only)
+        run: scripts/release-smoke-test.sh db "$RUNNER_TEMP/smoke"
+      - name: Smoke test
+        env:
+          IMAGE: ${{ matrix.image }}
+          FILES: ${{ steps.files.outputs.files }}
+        run: |
+          for FILE in $FILES; do
+            # A fresh container per file: a package must install on a clean image
+            docker run --rm --network tilefeed-smoke \
+              -v "$PWD/scripts:/scripts:ro" -v "$PWD/pkg:/pkg:ro" -v "$PWD/bin:/bin-tar:ro" \
+              -v "$RUNNER_TEMP/smoke:/smoke:ro" \
+              "$IMAGE" bash /scripts/release-smoke-test.sh run "$FILE"
+          done
 
   release:
     name: Create Release
-    needs: [build, package-deb, package-rpm]
+    # Never on a dry run, and only once every Linux file passed verification
+    needs: [build, build-linux, verify-linux]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -167,8 +243,11 @@ jobs:
   update-manifests:
     name: Update Package Manifests
     needs: release
-    # Prereleases must not overwrite the manifests that stable installs follow
-    if: ${{ !contains(github.ref_name, '-') }}
+    # Prereleases must not overwrite the manifests that stable installs follow;
+    # the event check repeats the release job's, in case that one ever changes.
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
