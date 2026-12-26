@@ -1392,16 +1392,6 @@ impl PostgisReader {
             query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
         }
 
-        if layer.schema.as_deref() == Some("bench2") {
-            std::fs::write(
-                format!(
-                    "/private/tmp/claude-501/s/411518033562/scratchpad/qdump/bench_{}_{}.sql",
-                    bounds.max_lon, self.walk_above
-                ),
-                &query,
-            )
-            .ok();
-        }
         let rows = query_tile(&client, &query, bounds, point_keep).await?;
 
         let mut features = Vec::with_capacity(rows.len());
