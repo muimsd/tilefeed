@@ -288,7 +288,10 @@ impl OsLock {
     /// The lock of `work`, or `None` while another process holds it: the
     /// lock file opened with no sharing, which no other handle (in any
     /// process, as with `flock`) can open until this one closes, and which
-    /// Windows deletes when it does, also when the process dies.
+    /// Windows deletes when it does, also when the process dies. A handle
+    /// from outside tilefeed (an antivirus scan, the search indexer) can
+    /// briefly hold the file too, or keep one being deleted from going, so
+    /// a busy open is tried again a few times before it counts as held.
     #[cfg(windows)]
     pub fn try_acquire(work: &Path) -> std::io::Result<Option<OsLock>> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -296,26 +299,74 @@ impl OsLock {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const DELETE: u32 = 0x0001_0000;
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-            .open(lock_path(work))
-        {
-            Ok(file) => Ok(Some(OsLock { _file: file })),
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
-            Err(e) => Err(e),
+        let path = lock_path(work);
+        let mut tries = 0;
+        loop {
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&path);
+            let e = match opened {
+                Ok(file) => return Ok(Some(OsLock { _file: file })),
+                Err(e) => e,
+            };
+            // A file being deleted is still there; with none at all, access
+            // is denied to the directory.
+            let absent = matches!(std::fs::try_exists(&path), Ok(false));
+            match windows_lock_open_error(e.raw_os_error(), absent) {
+                LockOpenError::Fatal => return Err(e),
+                LockOpenError::Busy if tries < WINDOWS_LOCK_RETRIES => {
+                    tries += 1;
+                    std::thread::sleep(WINDOWS_LOCK_RETRY_WAIT);
+                }
+                LockOpenError::Busy => return Ok(None),
+            }
         }
     }
 
     #[cfg(not(any(unix, windows)))]
     pub fn try_acquire(_: &Path) -> std::io::Result<Option<OsLock>> {
         Ok(Some(OsLock {}))
+    }
+}
+
+/// Tries again at a busy Windows lock file, [`WINDOWS_LOCK_RETRY_WAIT`]
+/// apart, before it counts as held.
+#[cfg(windows)]
+const WINDOWS_LOCK_RETRIES: u32 = 5;
+#[cfg(windows)]
+const WINDOWS_LOCK_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What a failed open of a Windows lock file means.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum LockOpenError {
+    /// Held: by another tilefeed process, or for now by an outside handle.
+    Busy,
+    /// Anything else: the lock can't be taken there at all.
+    Fatal,
+}
+
+/// The meaning of the raw OS error of a failed open of a Windows lock
+/// file, `absent` if the file isn't there at all. ERROR_SHARING_VIOLATION
+/// (32): another handle has it open. ERROR_ACCESS_DENIED (5) on a file
+/// that is there: it is being deleted (its holder closed it while an
+/// outside handle still has it open), so it is let go, not gone yet; on
+/// one that isn't, the directory refuses a new file. Pure, so it is
+/// tested on every platform.
+#[cfg(any(windows, test))]
+fn windows_lock_open_error(code: Option<i32>, absent: bool) -> LockOpenError {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match code {
+        Some(ERROR_SHARING_VIOLATION) => LockOpenError::Busy,
+        Some(ERROR_ACCESS_DENIED) if !absent => LockOpenError::Busy,
+        _ => LockOpenError::Fatal,
     }
 }
 
@@ -640,6 +691,30 @@ pub(crate) fn stop_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Windows lock file another handle has open, or that is being
+    /// deleted, is busy (tried again, then held); any other error, and a
+    /// denied create of a file that isn't there, is not.
+    #[test]
+    fn windows_lock_errors_are_busy_or_fatal() {
+        use LockOpenError::{Busy, Fatal};
+        for (code, absent, want) in [
+            (Some(32), false, Busy),
+            (Some(32), true, Busy),
+            (Some(5), false, Busy),
+            (Some(5), true, Fatal),
+            (Some(2), true, Fatal),
+            (Some(3), true, Fatal),
+            (Some(112), false, Fatal),
+            (None, false, Fatal),
+        ] {
+            assert_eq!(
+                windows_lock_open_error(code, absent),
+                want,
+                "{code:?}, absent {absent}"
+            );
+        }
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
