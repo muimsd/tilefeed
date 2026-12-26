@@ -795,6 +795,13 @@ impl MbtilesStore {
             .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
+    /// Whether it holds any tile.
+    pub fn has_tiles(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM tiles)", [], |row| row.get(0))?)
+    }
+
     /// Count total tiles
     pub fn tile_count(&self) -> Result<u64> {
         let count: i64 = self
