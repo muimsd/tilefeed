@@ -7996,3 +7996,62 @@ max_zoom = 4
         }
     }
 }
+
+/// Point thinning hashes a timestamptz id's key in every backend, so
+/// memory and native keep the same points in tilefeed's session, whatever
+/// its settings.
+#[tokio::test]
+async fn timestamptz_ids_thin_alike_in_memory_and_native() {
+    let mut sources = String::new();
+    for backend in ["native", "memory"] {
+        sources.push_str(&format!(
+            r#"
+[[sources]]
+name = "it_ses_thin_{backend}"
+mbtiles_path = "{{dir}}/{backend}.mbtiles"
+min_zoom = 0
+max_zoom = 3
+generation_backend = "{backend}"
+
+[[sources.layers]]
+name = "pts"
+schema = "it_ses_thin"
+table = "pts"
+properties = ["name"]
+"#
+        ));
+    }
+    let Some(mut db) = TestDb::new(
+        "it_ses_thin",
+        "CREATE TABLE pts (id timestamptz PRIMARY KEY, name text, geom geometry(Point, 4326));
+         INSERT INTO pts SELECT timestamptz '2024-01-01 00:00+00' + i * interval '1 hour', 'p' || i,
+             ST_SetSRID(ST_MakePoint((i * 37) % 360 - 179.5, (i * 53) % 160 - 79.5), 4326)
+         FROM generate_series(1, 400) i;",
+        &sources,
+    )
+    .await
+    else {
+        return;
+    };
+    as_other_session(&mut db, "it_ses_thin").await;
+    db.generate().await;
+    let names = |source: usize, z: u8| -> BTreeSet<String> {
+        let store = db.store(source);
+        let mut names = BTreeSet::new();
+        for x in 0..1u32 << z {
+            for y in 0..1u32 << z {
+                if let Some(data) = store.get_tile(z, x, y).unwrap() {
+                    for props in decode(&data).remove("pts").unwrap_or_default() {
+                        names.insert(props["name"].clone());
+                    }
+                }
+            }
+        }
+        names
+    };
+    for z in 0..=3u8 {
+        let native = names(0, z);
+        assert!(native.len() < 400 || z == 3, "z{z}: nothing thinned");
+        assert_eq!(names(1, z), native, "z{z}");
+    }
+}
