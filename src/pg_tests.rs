@@ -5819,7 +5819,8 @@ async fn only_tiles_rendered_before_the_first_connection_are_dropped() {
 
 /// A render that read before the listener's first connection, and stores
 /// after it has LISTENed, stores nothing: a row it read may have changed
-/// meanwhile, unheard.
+/// meanwhile, unheard. A request that arrives after the LISTEN doesn't wait
+/// on it (and serve and cache what it read): it renders afresh.
 #[tokio::test]
 async fn a_render_in_flight_at_the_first_connection_stores_nothing() {
     let Some(db) = TestDb::new(
@@ -5873,21 +5874,37 @@ async fn a_render_in_flight_at_the_first_connection_stores_nothing() {
     d.listening(&["it_ifr_a"]).await;
     // Told: it rendered before
     next_update(&mut rx, "ifr-parks").await;
+    let after = tokio::time::timeout(Duration::from_secs(10), d.tile("ifr-parks", PARIS, 12))
+        .await
+        .expect("a request after the LISTEN waited on the render that read before")
+        .expect("a tile");
+    assert_eq!(after["parks"][0]["name"], "Jardin");
     gate.go.notify_one();
     let served = render.await.expect("a tile");
     assert_eq!(served["parks"][0]["name"], "Luxembourg");
 
     let t = tile_at(PARIS.0, PARIS.1, 12);
     let live = d.h.registry.get("ifr-parks").unwrap();
-    assert!(
-        live.store
-            .lock()
-            .await
-            .get_tile(t.z, t.x, t.y)
-            .unwrap()
-            .is_none(),
+    // The later request's tile, not overwritten by the one that read before
+    let stored = live
+        .store
+        .lock()
+        .await
+        .get_tile(t.z, t.x, t.y)
+        .unwrap()
+        .expect("the later request's tile");
+    assert_eq!(
+        decode(&stored)["parks"][0]["name"],
+        "Jardin",
         "the render that read before stored its tile"
     );
+    match d.h.cache.lookup("ifr-parks", t.z, t.x, t.y) {
+        crate::cache::Lookup::Hit(crate::cache::CachedTile::Tile { data, .. }) => {
+            assert_eq!(decode(&data)["parks"][0]["name"], "Jardin", "cached");
+        }
+        crate::cache::Lookup::Hit(crate::cache::CachedTile::Empty) => panic!("cached empty"),
+        crate::cache::Lookup::Miss { .. } => panic!("not cached"),
+    }
     assert_eq!(d.name_at("ifr-parks", "parks", PARIS).await, "Jardin");
 
     listener.abort();
