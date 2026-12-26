@@ -42,6 +42,21 @@ cargo fmt -- --check
 cargo test
 ```
 
+## Releases
+
+A `v*` tag runs `.github/workflows/release.yml`. The Linux files are linked with
+cargo-zigbuild against glibc 2.28 (`GLIBC_FLOOR`), never the runner's glibc, and
+`verify-linux` installs each on Rocky 8/9, Amazon Linux 2023, Debian 10/12/13 and
+Ubuntu 20.04/24.04 (`scripts/release-smoke-test.sh`) before the release is
+created; `build-linux` also runs the unit tests, built the same way, on
+debian:10 and rockylinux:8, so they must pass in a plain container (no
+PostGIS, no Tippecanoe, read-only checkout). Any change to the release workflow gets a dry run from its branch first,
+which builds and verifies everything but publishes nothing:
+
+```bash
+gh workflow run release.yml --ref <branch>
+```
+
 ## Running
 
 ```bash
@@ -131,6 +146,7 @@ The config defines `[[sources]]`, each producing an independent MBTiles file wit
 - **Update events say where they changed**: emit `UpdateComplete` with `.with_areas(...)` (bbox + the layer's zoom range per changed geometry, old and new). Without areas the viewport filter has to send the event to every client. Areas may only ever be widened when merged or compacted — narrowing one makes a client miss a visible change.
 - **Geometry reaches EPSG:4326 only through `LayerConfig::to_4326` / `col_4326`**: never write `ST_Transform(col, 4326)` directly. It applies the layer's `srid` to geometries stored with SRID 0 (only to those: a stored SRID always wins), which a bare `ST_Transform` rejects.
 - **Server tests build the production router**: `build_router()` is what both `start_server` and the tests use. Tests must never declare their own route patterns — a test harness that did exactly that hid a startup panic through two releases.
+- **Tests that make a tile request panic hold `metrics::REQUEST_PANICS_TEST_LOCK`**: `tilefeed_tile_request_panics_total` is process-wide, and a test that counts panics exactly would count a concurrent test's too.
 
 ### Config (`config.toml`)
 
