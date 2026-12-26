@@ -1606,19 +1606,18 @@ async fn redraw_page(
     }
     let config = &source.config;
     let zooms = (config.min_zoom, config.max_zoom);
-    if redraw.after.is_none() && redraw.tiles == 0 {
-        if redraw.failures == 0 {
-            match source.store.lock().await.count_tiles_not_listed(zooms) {
-                Ok(0) => {}
-                Ok(n) => warn!(
-                    "Source '{}': {} stored row(s) aren't tiles of zoom {}-{} and won't be redrawn",
-                    name, n, zooms.0, zooms.1
-                ),
-                Err(e) => warn!(
-                    "Source '{}': counting its stored tiles failed: {:#}",
-                    name, e
-                ),
-            }
+    // Once per redraw: its first page, first attempt.
+    if redraw.after.is_none() && redraw.tiles == 0 && redraw.failures == 0 {
+        match source.store.lock().await.count_tiles_not_listed(zooms) {
+            Ok(0) => {}
+            Ok(n) => warn!(
+                "Source '{}': {} stored row(s) aren't tiles of zoom {}-{} and won't be redrawn",
+                name, n, zooms.0, zooms.1
+            ),
+            Err(e) => warn!(
+                "Source '{}': counting its stored tiles failed: {:#}",
+                name, e
+            ),
         }
     }
     let page = source

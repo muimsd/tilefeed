@@ -225,31 +225,46 @@ up to date, since nothing says what changed in the gap:
   transaction, as a [`watch_files`](#watching-source-files) change does.
   Tiles are served from the current file meanwhile, unchanged: the source's
   notifications wait until the new tiles are in (each row and old place
-  once), and are then applied over them like any update, so a change made
-  during the regeneration is never lost to it. While it waits, the log says
+  once), and are then applied over them, 1,000 at a time. A batch of them
+  that still fails after the usual retries isn't dropped: the source catches
+  up again, reading those rows from the database. So a change made during
+  the regeneration is never lost to it. While updates wait, the log says
   so every 30 seconds, and `tilefeed_catchup_regenerating` and
   `tilefeed_catchup_held_updates` show it. Other sources' updates never wait
   for it. One source regenerates at a time (`memory` and `auto` builds also
   wait for `[memory]`'s slots and budget); a source waiting for its turn keeps
-  applying its updates. It regenerates again, after any source already
-  waiting, if a `watch_files` regeneration replaced the file meanwhile (that
-  one may predate the outage: nothing is swapped in), if the listener
-  reconnected again, or if more than 10,000 distinct rows changed meanwhile
-  (too many to hold: they are let go, and the next regeneration, which reads
-  them from the database, holds twice as many, up to 160,000). A
-  regeneration that fails is retried with backoff, and after 3 failures
-  (Tippecanoe missing under `serve --skip-generate`, say) the source is
-  redrawn as below instead. A shutdown stops a regeneration at once
-  (Tippecanoe and ogr2ogr are killed, a `memory` build is cancelled); what it
-  left is removed at the next start. A `memory` build killed in the scratch
-  file (out of memory, say) keeps its crash journal, so the next attempt
-  steps down as a startup generation would.
+  applying its updates, and takes the turn only when it has nothing else to
+  do. If a `watch_files` regeneration replaced the file meanwhile, nothing is
+  swapped in: when that one started reading the database after the
+  reconnect, it already brought the source up to date; otherwise the source
+  regenerates again. It also regenerates again, after any source already
+  waiting, if the listener reconnected again, or if more than 10,000 distinct
+  rows changed meanwhile (too many to hold: they are let go, and the next
+  regeneration, which reads them from the database, holds twice as many, up
+  to 160,000). A regeneration that fails is retried with backoff, and after
+  3 failures (Tippecanoe missing under `serve --skip-generate`, say) the
+  source is redrawn as below instead, until the next reconnect tries
+  regenerating again. A shutdown stops a regeneration at once (Tippecanoe and
+  ogr2ogr are killed, a `memory` build is cancelled) and applies the updates
+  it held to the served file; what it left is removed at the next start. A
+  `memory` build killed in the scratch file (out of memory, say) keeps its
+  crash journal, so the next attempt steps down as a startup generation
+  would.
+
+  While a source catches up, `<mbtiles_path>.pending-catchup` is beside its
+  MBTiles. A tilefeed stopped or killed before the catch-up ends leaves it,
+  and the next start catches the source up as soon as it LISTENs, also under
+  `serve --skip-generate` and `watch`, which don't generate at startup. A
+  startup generation removes it.
 - **Admin sources serving a file** (which tilefeed never generates) have every
   stored tile rendered again through the incremental update path, 64 at a time
   with updates applied in between. A row added during the gap where the file
   has no tile at all is drawn with that row's next change. Rows of the file
   that aren't tiles of the source's zooms are passed over (the log counts
-  them), and a page that keeps failing is given up after 3 retries.
+  them), a page that keeps failing is passed over after 3 retries, and a
+  redraw that can't list the stored tiles is started over later. A page
+  rendered for a definition replaced meanwhile is never written: the new
+  definition catches up itself.
 
 The order makes it safe: LISTEN first, then the catch-up, so a change committed
 after the reconnect is either seen by the catch-up or announced and applied
