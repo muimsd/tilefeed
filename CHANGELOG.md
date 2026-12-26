@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux release binaries run on glibc 2.28+.** The Linux tar.gz files, `.deb` and `.rpm` were built against the runner's glibc (2.39 for v0.18.0), so they failed with "GLIBC_2.39 not found" on Debian 12, Ubuntu 22.04, RHEL/Rocky 8 and 9 and anything older. They are now linked with cargo-zigbuild against glibc 2.28: RHEL/Rocky/AlmaLinux 8, Debian 10, Ubuntu 20.04, Amazon Linux 2023 and newer. The `.deb`s declare the matching `libc6` version (v0.18.0's asked for `libc6 (>= 2.39)` on amd64 and `libc6:arm64 (>= 2.43)` on arm64); the arm64 one is now built on an arm64 runner. Before a release is created, the release workflow now installs each Linux file on Rocky Linux 8 and 9, Amazon Linux 2023, Debian 10, 12 and 13 and Ubuntu 20.04 and 24.04 (x86_64 and arm64) and builds tiles with it from a PostGIS reached over verified TLS; run by hand (`workflow_dispatch`), it builds and verifies everything without publishing.
+
 ## [0.18.0] - 2026-12-26
 
 ### Added
