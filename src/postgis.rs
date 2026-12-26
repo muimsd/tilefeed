@@ -338,13 +338,13 @@ pub(crate) fn first_point_sql(
     } else {
         ""
     };
-    // Each value once per row: the point, then its cell, then the key.
+    // Each value once per row: the point, then its cell, then the key. A
+    // latitude past Web Mercator's edge lands on the edge row, as in Rust.
     let world = 2147483648u64;
-    let max_lat = crate::tiles::MAX_MERCATOR_LAT;
     format!(
         "(SELECT p FROM (SELECT p, \
          least(greatest(floor((ST_XMin(g) + 180) / 360 * {world}), 0), {cell})::int8 AS x, \
-         least(greatest(floor((1 - asinh(tan(radians(least(greatest(ST_YMax(g), -{max_lat}), {max_lat})))) / pi()) / 2 * {world}), 0), {cell})::int8 AS y \
+         least(greatest(floor((1 - asinh(tan(radians(ST_YMax(g)))) / pi()) / 2 * {world}), 0), {cell})::int8 AS y \
          FROM (SELECT {pos} AS p, {point} AS g {from_where} OFFSET 0) f {within}OFFSET 0) f \
          ORDER BY ({spread_x} << 1) | {spread_y}, p LIMIT 1)",
         cell = world - 1,
