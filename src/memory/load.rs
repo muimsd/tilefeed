@@ -40,6 +40,13 @@ pub(crate) enum Area {
 /// The SQL of one layer and how to read its columns.
 struct LayerQuery {
     sql: String,
+    /// `FROM … WHERE …` of `sql`, for counting its rows.
+    from_where: String,
+    /// The same rows by their bounding boxes alone, for the planner's
+    /// estimate (it can't estimate an exact test on a transformed column);
+    /// `None` when the column has no such test (an SRID other than 4326 and
+    /// 3857, or none declared).
+    estimate_where: Option<String>,
     /// Label layers, each reading column `4 + label_exprs[i]`.
     label_exprs: Vec<usize>,
     distinct_labels: usize,
@@ -102,9 +109,12 @@ async fn layer_query(
         ));
     }
 
-    let envelope = "ST_MakeEnvelope($1, $2, $3, $4, 4326)";
+    let envelope = ENVELOPE;
     let mut predicate;
+    let mut estimate;
     let mut bounds = None;
+    // Whether the query reads the keep fraction ($5).
+    let mut reads_keep = false;
     let hits = matches!(area, Area::Tile(_));
     let spatial = match area {
         Area::All(b) => *b,
@@ -116,6 +126,7 @@ async fn layer_query(
             if let Some(col) = label_col {
                 predicate = format!("({predicate} OR {} IS NOT NULL)", quote(col));
             }
+            estimate = Some(predicate.clone());
         }
         Some(b) => {
             bounds = Some(b);
@@ -124,6 +135,8 @@ async fn layer_query(
             let mut geom_side = format!(
                 "({g} IS NOT NULL AND {geom_prefilter}ST_Intersects({geom_4326}, {envelope}))"
             );
+            estimate = (!geom_prefilter.is_empty())
+                .then(|| format!("({g} IS NOT NULL AND {geom_prefilter}TRUE)"));
             // Thinning as the native queries do it: the layer's points and its
             // label points below the keep fraction (and those without an id);
             // a boundary needs every row the geometry selects.
@@ -132,6 +145,7 @@ async fn layer_query(
                 point_keep_position_sql(&quote(id_col))
             );
             if point_keep.is_some() && !boundary {
+                reads_keep = true;
                 geom_side = format!(
                     "({geom_side} AND (GeometryType({g}) NOT IN ('POINT', 'MULTIPOINT') OR {kept}))"
                 );
@@ -148,9 +162,13 @@ async fn layer_query(
                     "({c} IS NOT NULL AND {label_prefilter}ST_Intersects({label_4326}, {envelope}))"
                 );
                 if point_keep.is_some() {
+                    reads_keep = true;
                     label_side = format!("({label_side} AND {kept})");
                 }
                 predicate = format!("({predicate} OR {label_side})");
+                estimate = estimate
+                    .filter(|_| !label_prefilter.is_empty())
+                    .map(|e| format!("({e} OR ({c} IS NOT NULL AND {label_prefilter}TRUE))"));
                 if hits {
                     select.push(format!(
                         "({c} IS NOT NULL AND ST_Intersects({label_4326}, {envelope}))"
@@ -161,24 +179,28 @@ async fn layer_query(
     }
     if let Some(filter) = &layer.filter {
         predicate = format!("{predicate} AND ({filter})");
+        estimate = estimate.map(|e| format!("{e} AND ({filter})"));
     }
-    let sql = format!(
-        "SELECT {} FROM {}.{} WHERE {predicate}",
-        select.join(", "),
-        quote(schema),
-        quote(&layer.table),
-    );
+    let table = format!("{}.{}", quote(schema), quote(&layer.table));
+    let from_where = format!("FROM {table} WHERE {predicate}");
+    let estimate_where = estimate.map(|e| format!("FROM {table} WHERE {e}"));
+    let sql = format!("SELECT {} {from_where}", select.join(", "));
     LayerQuery {
         sql,
+        from_where,
+        estimate_where,
         distinct_labels: exprs.len(),
         label_exprs,
         boundary,
         hits,
         label_col: label_col.is_some(),
         bounds,
-        point_keep: point_keep.filter(|_| hits),
+        point_keep: point_keep.filter(|_| reads_keep),
     }
 }
+
+/// The bounds of a query, as its parameters.
+const ENVELOPE: &str = "ST_MakeEnvelope($1, $2, $3, $4, 4326)";
 
 fn params(q: &LayerQuery) -> Vec<&(dyn ToSql + Sync)> {
     let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
@@ -402,4 +424,140 @@ pub(crate) async fn load(
         }
     }
     Ok(store)
+}
+
+/// Rows counted exactly before an estimate falls back to the planner's.
+const COUNT_CAP: i64 = 200_000;
+/// Rows read to measure what a row takes in memory.
+const SAMPLE_ROWS: usize = 1000;
+
+/// One layer's size, estimated before loading it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayerSize {
+    /// Rows a full load reads: counted, or past [`COUNT_CAP`] the planner's
+    /// estimate (if higher).
+    pub rows: f64,
+    /// The planner's estimate of the same, to scale its estimates of parts
+    /// of the data by.
+    pub planner_rows: f64,
+    /// What a row took in memory in a sample of them.
+    pub bytes_per_row: f64,
+}
+
+/// The planner's estimate of a query's rows; `None` when it can't make a
+/// useful one.
+async fn planner_estimate(
+    client: &deadpool_postgres::Object,
+    q: &LayerQuery,
+) -> Result<Option<f64>> {
+    let Some(mut from_where) = q.estimate_where.clone() else {
+        return Ok(None);
+    };
+    // With the bounds as literals: given as parameters, the planner
+    // estimates for any bounds at all, a fixed share of the table.
+    if let Some(b) = &q.bounds {
+        from_where = from_where.replace(
+            ENVELOPE,
+            &format!(
+                "ST_MakeEnvelope({:?}, {:?}, {:?}, {:?}, 4326)",
+                b.min_lon, b.min_lat, b.max_lon, b.max_lat
+            ),
+        );
+    }
+    let row = client
+        .query_one(&format!("EXPLAIN (FORMAT JSON) SELECT 1 {from_where}"), &[])
+        .await?;
+    let plan: JsonValue = row.try_get(0)?;
+    plan.get(0)
+        .and_then(|p| p.get("Plan"))
+        .and_then(|p| p.get("Plan Rows"))
+        .and_then(JsonValue::as_f64)
+        .context("EXPLAIN gave no row estimate")
+        .map(Some)
+}
+
+/// Estimate each layer's size for a load of `bounds` (all of it: `None`):
+/// its rows (counted up to a cap, then the planner's estimate), and the
+/// bytes a row takes, measured by loading a sample of them.
+pub(crate) async fn estimate_layers(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    bounds: Option<Bounds>,
+) -> Result<Vec<LayerSize>> {
+    let client = reader.client().await?;
+    let area = Area::All(bounds);
+    let mut sizes = Vec::new();
+    for (i, layer) in source.layers.iter().enumerate() {
+        let q = layer_query(reader, &client, layer, &area, None).await;
+        let what = || format!("Failed to estimate the size of layer '{}'", layer.name);
+        let counted: i64 = client
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM (SELECT 1 {} LIMIT {COUNT_CAP}) s",
+                    q.from_where
+                ),
+                &params(&q),
+            )
+            .await
+            .with_context(what)?
+            .try_get(0)?;
+        let planner_rows = match planner_estimate(&client, &q).await.with_context(what)? {
+            Some(rows) => rows,
+            // Bounds the planner can't estimate: the whole layer's rows.
+            None => {
+                let all = layer_query(reader, &client, layer, &Area::All(None), None).await;
+                planner_estimate(&client, &all)
+                    .await
+                    .with_context(what)?
+                    .unwrap_or(counted as f64)
+            }
+        };
+        let rows = if counted < COUNT_CAP {
+            counted as f64
+        } else {
+            planner_rows.max(counted as f64)
+        };
+        let sample = client
+            .query(&format!("{} LIMIT {SAMPLE_ROWS}", q.sql), &params(&q))
+            .await
+            .with_context(what)?;
+        let mut store = Store::new();
+        let at = store.add_layer(i, q.label_col);
+        let mut stats = LayerLoad::default();
+        for row in &sample {
+            add_row(&mut store, at, &q, row, true, &mut stats)?;
+        }
+        let bytes_per_row = if store.rows == 0 {
+            0.0
+        } else {
+            store.used_bytes() as f64 / store.rows as f64
+        };
+        sizes.push(LayerSize {
+            rows,
+            planner_rows,
+            bytes_per_row,
+        });
+    }
+    Ok(sizes)
+}
+
+/// The planner's estimate of each layer's rows within `bounds`, `None` for
+/// a layer it can't estimate (see [`LayerQuery::estimate_where`]).
+pub(crate) async fn planner_rows_within(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    bounds: Bounds,
+) -> Result<Vec<Option<f64>>> {
+    let client = reader.client().await?;
+    let area = Area::All(Some(bounds));
+    let mut rows = Vec::new();
+    for layer in &source.layers {
+        let q = layer_query(reader, &client, layer, &area, None).await;
+        rows.push(
+            planner_estimate(&client, &q).await.with_context(|| {
+                format!("Failed to estimate the rows of layer '{}'", layer.name)
+            })?,
+        );
+    }
+    Ok(rows)
 }

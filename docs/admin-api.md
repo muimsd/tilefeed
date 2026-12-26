@@ -294,6 +294,21 @@ One [source view](#source-view), or `404` (`not_found`).
   "tiles": 18342,
   "features_dropped": 0,
   "peak_memory_mb": 412.5,
+  "plan": {
+    "reason": "estimated 1840 MB, over the 576 MB data may take of its 768 MB budget",
+    "estimate_mb": 1840.2,
+    "budget_mb": 768.0,
+    "chunks_done": 9,
+    "chunks_planned": 14,
+    "split_zooms": [5, 6],
+    "per_tile_tiles": 21,
+    "switches": 0
+  },
+  "jobs": {
+    "jobs": 3,
+    "configured": 8,
+    "reason": "8 → 3 jobs: 410 MB available (cgroup), 120.0 MB per job"
+  },
   "error": null,
   "started_at": 1798206284,
   "finished_at": null
@@ -303,14 +318,16 @@ One [source view](#source-view), or `404` (`not_found`).
 | Field | |
 |---|---|
 | `state` | `queued` (waiting for a build slot, `[memory] max_concurrent_builds`), `loading` (reading the rows), `cutting`, `done`, `failed` or `cancelled` |
-| `mode` | `memory`, or `per_tile` when the data didn't fit and `fallback = "native"` builds it tile by tile from PostGIS |
+| `mode` | How it builds (see [`auto`](memory-backend.md#auto-in-memory-by-chunks-or-tile-by-tile)): `memory` (everything loaded at once), `chunked` (one quadtree tile's rows at a time) or `per_tile` (tile by tile from PostGIS) |
 | `min_zoom`, `max_zoom` | The zooms being pre-built |
 | `zoom` | The zoom being cut now; `null` when not cutting |
-| `progress` | Share of those zooms done, 0 to 1 |
-| `rows` | Rows loaded so far |
+| `progress` | 0 to 1: chunks cut out of those planned so far (`chunked`), else zooms done |
+| `rows` | Rows loaded so far (every chunk's) |
 | `tiles` | Tiles written |
 | `features_dropped` | Features left out to keep low-zoom tiles within `max_tile_bytes` and `max_tile_features` |
-| `peak_memory_mb` | The most memory the loaded data held |
+| `peak_memory_mb` | The most memory the build held: loaded data and tiles being cut |
+| `plan` | Why it took its path: `reason`; `estimate_mb`, the data's estimated size before loading (absent without an estimate); `budget_mb`; `chunks_done` of `chunks_planned`; `split_zooms`, the shallowest and deepest zoom of the chunks cut (absent with none); `per_tile_tiles`, tiles rendered from PostGIS one by one; `switches`, loads that outgrew their estimate, after which the build re-planned |
+| `jobs` | Tiles cut (or rendered) at once now: `jobs` of the `configured` `[memory] threads`, and `reason`, the memory that decided it (see [Jobs and memory](memory-backend.md#jobs-and-memory)) |
 | `error` | Why it failed (for example, the memory limit it would have gone over), else `null` |
 | `started_at`, `finished_at` | Unix seconds; `finished_at` is `null` until it ends |
 

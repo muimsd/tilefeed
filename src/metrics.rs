@@ -380,6 +380,14 @@ pub struct Metrics {
     pub memory_tiles_limited: Family<Counter>,
     pub memory_builds_running: Family<Gauge>,
     pub memory_reserved_bytes: Family<Gauge>,
+    /// The path a build took: `memory`, `chunked`, `per_tile`.
+    pub memory_build_path: Family<Counter>,
+    pub memory_build_chunks: Family<Counter>,
+    /// Loads that outgrew their estimate, after which the build re-planned.
+    pub memory_build_switches: Family<Counter>,
+    pub memory_build_estimate_bytes: Family<Gauge>,
+    /// Tiles a build cuts (or renders) at once now.
+    pub memory_build_jobs: Family<Gauge>,
     /// Render time of tiles drawn on request or by updates, by zoom only
     /// (sources stay in `tilefeed_tile_render_duration_seconds`).
     pub tile_render_zoom_duration: Family<Histogram>,
@@ -591,6 +599,36 @@ impl Metrics {
                 &[],
                 Gauge::default,
             ),
+            memory_build_path: Family::new(
+                "tilefeed_memory_build_path_total",
+                "Builds by the path they took: memory (everything loaded at once), chunked, per_tile.",
+                &["source", "path"],
+                Counter::default,
+            ),
+            memory_build_chunks: Family::new(
+                "tilefeed_memory_build_chunks_total",
+                "Chunks loaded and cut by chunked builds, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_build_switches: Family::new(
+                "tilefeed_memory_build_switches_total",
+                "Loads that outgrew their estimate and the budget, after which the build re-planned, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_build_estimate_bytes: Family::new(
+                "tilefeed_memory_build_estimate_bytes",
+                "Estimated size of the source's data before its last build loaded it.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_build_jobs: Family::new(
+                "tilefeed_memory_build_jobs",
+                "Tiles the source's build cuts or renders at once, as memory allows.",
+                &["source"],
+                Gauge::default,
+            ),
             tile_render_zoom_duration: Family::new(
                 "tilefeed_tile_render_zoom_duration_seconds",
                 "Time spent rendering one tile from PostGIS (on request or for an update), by zoom.",
@@ -772,6 +810,11 @@ impl Metrics {
         self.memory_builds.forget_source(source);
         self.memory_build_duration.forget_source(source);
         self.memory_build_rows.forget_source(source);
+        self.memory_build_path.forget_source(source);
+        self.memory_build_chunks.forget_source(source);
+        self.memory_build_switches.forget_source(source);
+        self.memory_build_estimate_bytes.forget_source(source);
+        self.memory_build_jobs.forget_source(source);
         self.memory_build_peak_bytes.forget_source(source);
         self.memory_build_tiles.forget_source(source);
         self.memory_features_dropped.forget_source(source);
@@ -819,6 +862,11 @@ impl Metrics {
         self.memory_builds.encode(&mut out);
         self.memory_build_duration.encode(&mut out);
         self.memory_build_rows.encode(&mut out);
+        self.memory_build_path.encode(&mut out);
+        self.memory_build_chunks.encode(&mut out);
+        self.memory_build_switches.encode(&mut out);
+        self.memory_build_estimate_bytes.encode(&mut out);
+        self.memory_build_jobs.encode(&mut out);
         self.memory_build_peak_bytes.encode(&mut out);
         self.memory_build_tiles.encode(&mut out);
         self.memory_features_dropped.encode(&mut out);

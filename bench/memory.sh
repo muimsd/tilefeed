@@ -2,9 +2,11 @@
 # Compare a full `generate` with the memory backend against the native one:
 # wall time, queries sent to PostgreSQL, and the process's peak memory.
 #
-#   bench/memory.sh <tilefeed-binary> [backend...]
+#   bench/memory.sh <tilefeed-binary> [backend[:limit_mb]...]
 #
-# Backends default to "native memory". Load bench/data.sql with scale=0.5
+# Backends default to "native memory". A backend with ":<n>" builds with
+# [sources.memory] memory_limit_mb = n (e.g. "auto:24" for a budget too small
+# for the data, which `auto` builds by chunks). Load bench/data.sql with scale=0.5
 # first (100,000 points; the source reads the first 20,000 parcels) into a
 # PostgreSQL started with pg_stat_statements (see bench/README.md). Prints one
 # TSV row per backend:
@@ -43,9 +45,16 @@ peak_rss() {
 time_flag=-v
 /usr/bin/time -l true >/dev/null 2>&1 && time_flag=-l
 
-for backend in $backends; do
-  mbtiles="$out/$backend.mbtiles"
-  cfg="$out/$backend.toml"
+for spec in $backends; do
+  backend=${spec%%:*}
+  limit=
+  run=$backend
+  if [[ $spec == *:* ]]; then
+    limit=${spec#*:}
+    run="$backend-${limit}mb"
+  fi
+  mbtiles="$out/$run.mbtiles"
+  cfg="$out/$run.toml"
   rm -f "$mbtiles" "$mbtiles"-*
   cat >"$cfg" <<TOML
 [database]
@@ -62,7 +71,10 @@ mbtiles_path = "$mbtiles"
 min_zoom = 0
 max_zoom = $max_zoom
 generation_backend = "$backend"
-
+${limit:+
+[sources.memory]
+memory_limit_mb = $limit
+}
 [[sources.layers]]
 name = "points"
 schema = "bench"
@@ -82,14 +94,14 @@ TOML
   psql_ "SELECT pg_stat_statements_reset()" >/dev/null
   start=$(now)
   RUST_LOG=info /usr/bin/time $time_flag "$bin" -c "$cfg" generate \
-    >"$out/$backend.log" 2>"$out/$backend.time" \
-    || { echo "generation failed, see $out/$backend.log and $out/$backend.time" >&2; exit 1; }
+    >"$out/$run.log" 2>"$out/$run.time" \
+    || { echo "generation failed, see $out/$run.log and $out/$run.time" >&2; exit 1; }
   end=$(now)
   # Every statement but the reset and this count.
   queries=$(psql_ "SELECT coalesce(sum(calls), 0) FROM pg_stat_statements
                    WHERE query NOT ILIKE '%pg_stat_statements%'")
   stats=$(sqlite3 -separator $'\t' "$mbtiles" \
     "SELECT count(*), coalesce(sum(length(tile_data)), 0) FROM tiles")
-  printf '%s\t%.2f\t%s\t%s\t%s\n' "$backend" "$(echo "$end - $start" | bc)" "$stats" \
-    "$queries" "$(peak_rss "$out/$backend.time")"
+  printf '%s\t%.2f\t%s\t%s\t%s\n' "$run" "$(echo "$end - $start" | bc)" "$stats" \
+    "$queries" "$(peak_rss "$out/$run.time")"
 done

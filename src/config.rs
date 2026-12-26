@@ -385,6 +385,9 @@ pub enum GenerationBackend {
     /// Read each layer once into memory and cut every tile from there
     /// (`[sources.memory]`), with the native MVT encoder's rules
     Memory,
+    /// Estimate the data's size first, then build in memory, in memory by
+    /// chunks, or tile by tile from PostGIS: whichever fits the budget
+    Auto,
 }
 
 /// What an in-memory build does when its data would not fit in
@@ -1100,8 +1103,10 @@ impl SourceConfig {
     /// memory build, a pre-build, an on-demand render or an update. A tile
     /// then looks the same however it was produced.
     pub fn uses_memory_encoder(&self) -> bool {
-        matches!(self.generation_backend, GenerationBackend::Memory)
-            || self.prebuild_max_zoom().is_some()
+        matches!(
+            self.generation_backend,
+            GenerationBackend::Memory | GenerationBackend::Auto
+        ) || self.prebuild_max_zoom().is_some()
     }
 
     /// The clip buffer in tile units (of 4096): `buffer` pixels of 256.
@@ -1513,7 +1518,7 @@ impl SourceConfig {
         if let Some(z) = m.prebuild_max_zoom {
             if !self.renders_on_demand() {
                 anyhow::bail!(
-                    "source \"{name}\": [sources.memory] prebuild_max_zoom is for generation_backend = \"on_demand\" (a \"memory\" source builds every zoom)"
+                    "source \"{name}\": [sources.memory] prebuild_max_zoom is for generation_backend = \"on_demand\" (a \"memory\" or \"auto\" source builds every zoom)"
                 );
             }
             if z < self.min_zoom || z > self.max_zoom {
@@ -1523,11 +1528,11 @@ impl SourceConfig {
                     self.max_zoom
                 );
             }
-            if self.memory_fallback() == MemoryFallback::Tippecanoe {
-                anyhow::bail!(
-                    "source \"{name}\": [sources.memory] fallback = \"tippecanoe\" can't pre-build an on-demand source; use \"native\" or \"fail\""
-                );
-            }
+        }
+        if m.fallback.is_some() && self.generation_backend != GenerationBackend::Memory {
+            anyhow::bail!(
+                "source \"{name}\": [sources.memory] fallback is for generation_backend = \"memory\"; \"auto\" and pre-builds pick in memory, by chunks or tile by tile on their own"
+            );
         }
         Ok(())
     }
@@ -2398,10 +2403,15 @@ table = "t"
         assert!(err("on_demand", "prebuild_max_zoom = 13", "").contains("outside"));
         assert!(err(
             "on_demand",
-            "prebuild_max_zoom = 6\nfallback = \"tippecanoe\"",
+            "prebuild_max_zoom = 6\nfallback = \"native\"",
             ""
         )
-        .contains("tippecanoe"));
+        .contains("fallback is for"));
+        assert!(err("auto", "fallback = \"fail\"", "").contains("fallback is for"));
+        // auto draws with the memory encoder, takes [sources.memory]
+        let cfg = memory_config("auto", "memory_limit_mb = 768", "").unwrap();
+        assert!(cfg.sources[0].uses_memory_encoder());
+        assert_eq!(cfg.sources[0].memory_limit_bytes(), 768 * 1024 * 1024);
         assert!(err("memory", "", "[memory]\nmax_concurrent_builds = 0")
             .contains("max_concurrent_builds"));
         // A pre-build draws with the memory encoder, on demand too

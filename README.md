@@ -37,7 +37,7 @@ Full generation exports PostGIS layers through one of four backends (Tippecanoe,
 
 - Cross-platform: Linux, macOS, and Windows
 - Four generation backends: [Tippecanoe](docs/tippecanoe.md), GDAL (ogr2ogr), the native Rust MVT encoder, and [in memory](docs/memory-backend.md)
-- [Memory backend](docs/memory-backend.md): `generation_backend = "memory"` reads each layer from PostGIS once and cuts every tile from RAM in parallel, within a memory budget (with a fallback to native or Tippecanoe when the data doesn't fit), holding low-zoom tiles to a size and feature limit; it can also pre-build an on-demand source's low zooms in the background
+- [Memory backend](docs/memory-backend.md): `generation_backend = "memory"` reads each layer from PostGIS once and cuts every tile from RAM in parallel, within a memory budget (with a fallback to native or Tippecanoe when the data doesn't fit), holding low-zoom tiles to a size and feature limit; `generation_backend = "auto"` (recommended) builds in memory when the data fits and by chunks or tile by tile when it doesn't, with as many tiles at once as memory allows; it can also pre-build an on-demand source's low zooms in the background
 - [Tiles on demand](docs/configuration.md#on-demand): `generation_backend = "on_demand"` skips generation and renders each tile from PostGIS the first time it is requested, for datasets too large to tile up front
 - Multiple sources: separate MBTiles outputs with independent layers and zoom ranges
 - [Sources at runtime](#sources-at-runtime-admin-api): an opt-in admin API adds, replaces and removes sources while `serve` runs, each with its own database role and NOTIFY channel, for one process serving many tenants
@@ -214,7 +214,7 @@ mbtiles_path = "./basemap.mbtiles"
 min_zoom = 0
 max_zoom = 14
 # generation_backend = "native"  # no external tools needed
-# generation_backend = "memory"  # read once, cut every tile in RAM
+# generation_backend = "auto"    # in memory, by chunks or tile by tile, as it fits
 # generation_backend = "on_demand"  # render tiles when requested, nothing up front
 
 [[sources.layers]]
@@ -295,7 +295,7 @@ codes and errors.
 |-----|-------------|
 | [Configuration Reference](docs/configuration.md) | All config fields, sections, and generation backends |
 | [Tippecanoe Settings](docs/tippecanoe.md) | Fine-tuning Tippecanoe tile generation |
-| [Memory Backend](docs/memory-backend.md) | Generating in memory: budgets, tile limits, pre-building on-demand sources |
+| [Memory Backend](docs/memory-backend.md) | Generating in memory: `auto`, budgets, jobs, tile limits, pre-building on-demand sources |
 | [Tile Serving](docs/serving.md) | Built-in HTTP server, SSE, webhooks, and external alternatives |
 | [Admin API](docs/admin-api.md) | Adding, replacing and removing sources at runtime |
 | [Metrics](docs/metrics.md) | Prometheus metrics, scrape setup, and example queries |

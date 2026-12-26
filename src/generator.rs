@@ -27,6 +27,7 @@ pub async fn generate_source(
         GenerationBackend::Native => generate_with_native(source, reader).await,
         GenerationBackend::OnDemand => prepare_on_demand(source, reader).await,
         GenerationBackend::Memory => crate::memory::generate(source, reader, tippecanoe_bin).await,
+        GenerationBackend::Auto => crate::memory::generate_auto(source, reader).await,
     }
 }
 

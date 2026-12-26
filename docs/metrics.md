@@ -99,7 +99,8 @@ walking `/aaa/0/0/0.pbf`, `/aab/0/0/0.pbf`, … could grow the registry without 
 
 ### Memory builds
 
-[Memory backend](memory-backend.md) builds, and pre-builds of on-demand sources.
+[Memory backend](memory-backend.md) builds (`memory` and `auto` sources), and
+pre-builds of on-demand sources.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -112,6 +113,11 @@ walking `/aaa/0/0/0.pbf`, `/aab/0/0/0.pbf`, … could grow the registry without 
 | `tilefeed_memory_tiles_limited_total` | counter | `source`, `result` | Tiles over a limit. `result`: `reduced` (features were dropped to fit), `oversize` (still over, or at `max_zoom` where nothing is dropped, written as is) |
 | `tilefeed_memory_builds_running` | gauge | — | Builds running now (at most `[memory] max_concurrent_builds`) |
 | `tilefeed_memory_reserved_bytes` | gauge | — | Memory reserved by running builds from `[memory] memory_limit_mb` |
+| `tilefeed_memory_build_path_total` | counter | `source`, `path` | Builds by the path they took: `memory` (all loaded at once), `chunked`, `per_tile` (see [`auto`](memory-backend.md#auto-in-memory-by-chunks-or-tile-by-tile)) |
+| `tilefeed_memory_build_chunks_total` | counter | `source` | Chunks loaded and cut |
+| `tilefeed_memory_build_switches_total` | counter | `source` | Loads that outgrew their estimate and the budget, after which the build re-planned |
+| `tilefeed_memory_build_estimate_bytes` | gauge | `source` | The data's estimated size before the source's last build loaded it |
+| `tilefeed_memory_build_jobs` | gauge | `source` | Tiles the source's build cuts or renders at once, as memory allows (see [Jobs and memory](memory-backend.md#jobs-and-memory)) |
 | `tilefeed_tile_render_zoom_duration_seconds` | histogram | `zoom` | Time to render one tile from PostGIS (on-demand renders and incremental updates, every backend), by zoom |
 | `tilefeed_low_zoom_flushes_total` | counter | `source` | Held-back low-zoom re-renders applied (`[updates] low_zoom_debounce_ms`) |
 

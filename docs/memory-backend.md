@@ -5,25 +5,33 @@ rows in RAM, and cuts every tile from memory: the approach Tippecanoe takes,
 built into tilefeed. The native backend instead sends a query per tile (per
 layer); with many tiles that is most of its time.
 
+`generation_backend = "auto"` is the recommended setting: it estimates the
+data's size first and builds in memory when it fits the budget, by chunks
+(one area's rows at a time) when it doesn't, and tile by tile from PostGIS
+when not even a small chunk does. Whichever way, it writes the same tiles,
+and it never fails for lack of memory.
+
 ```toml
 [[sources]]
 name = "parcels"
 mbtiles_path = "./parcels.mbtiles"
 min_zoom = 0
 max_zoom = 14
-generation_backend = "memory"
+generation_backend = "auto"
 
 [sources.memory]
-memory_limit_mb = 2048        # this build's budget (default 1024)
-fallback = "native"           # when the data doesn't fit (default "fail")
+memory_limit_mb = 768         # this build's budget (default 1024)
 ```
 
-It needs no external tool, writes the same MBTiles as the other backends (so
+Both need no external tool, write the same MBTiles as the other backends (so
 [PMTiles export](pmtiles.md), publishing and serving work unchanged), and
-updates the tiles incrementally afterwards like the native backend does.
+update the tiles incrementally afterwards like the native backend does.
 
 - [How a build runs](#how-a-build-runs)
+- [`auto`: in memory, by chunks or tile by tile](#auto-in-memory-by-chunks-or-tile-by-tile)
 - [Memory](#memory)
+- [Jobs and memory](#jobs-and-memory)
+- [Sizing example](#sizing-example)
 - [Tile limits and low zooms](#tile-limits-and-low-zooms)
 - [Pre-building an on-demand source](#pre-building-an-on-demand-source)
 - [Live updates](#live-updates)
@@ -50,12 +58,68 @@ updates the tiles incrementally afterwards like the native backend does.
    plus its buffer, simplified and encoded with the same MVT encoder,
    property rules and thinning as the native backend. A tile is visited only
    below a parent that had features, as with the native backend.
+   As many tiles are cut at once as memory allows (see
+   [Jobs and memory](#jobs-and-memory)).
 4. **Write.** One writer thread stores the tiles in MBTiles transactions of up
-   to 2000 tiles (or 32 MB), while cutting goes on.
+   to 2000 tiles (or 32 MB, less on a small budget), while cutting goes on.
 
 Progress, peak memory and each zoom's tile count go to the log; the
 [metrics](metrics.md#memory-builds) count builds, rows, tiles and dropped
 features.
+
+## `auto`: in memory, by chunks or tile by tile
+
+Before loading anything, `auto` estimates what the data will take. For each
+layer it counts the rows (up to 200,000; past that, the planner's estimate is
+taken if higher) and loads a sample of 1000 of them to measure what a row
+takes in memory. The estimate is counted 1.25 times over, plus the store's
+fixed overhead. The budget is `[sources.memory] memory_limit_mb`, or
+`[memory] memory_limit_mb` if lower; loaded data may take three quarters of
+it, the rest is for cutting.
+
+- **The estimate fits:** everything is loaded and cut in memory, as with
+  `generation_backend = "memory"`.
+- **It doesn't:** the build goes by chunks. A chunk is a tile of the quadtree,
+  from zoom 0 down to `max_zoom - 2` at most. Each tile's rows are estimated
+  from the planner's estimate for its bounding box (plus the clip buffer),
+  corrected by how far off the planner was for the whole layer. The first
+  tiles whose estimate fits become chunks; a tile that doesn't fit is split
+  into its four children. Chunks are loaded one at a time, and each is freed
+  before the next loads, so memory stays at one chunk's size: its rows (those
+  touching the tile and its buffer) are loaded, every tile below it is cut,
+  from its zoom (or `min_zoom`) to `max_zoom`, and written.
+- **Zooms above the chunks** are rendered tile by tile from PostGIS (a query
+  per tile and layer, with the same encoder), as are tiles whose data doesn't
+  fit any chunk. Those zooms hold few tiles. A thinned copy of the data for those zooms isn't kept: its size couldn't be
+  bounded in advance.
+- **Not even one chunk fits** at `max_zoom - 2`, or there is no estimate (the
+  database couldn't give one), or `max_zoom` is below 2: the whole source is
+  rendered tile by tile.
+
+A load that outgrows the budget after all (the estimate was wrong) doesn't
+fail the build. The load is freed, estimates are raised (at least doubled,
+and at least to what the load showed), and the build re-plans: a full load
+goes by chunks; a chunk above `min_zoom` is split, and a chunk at `min_zoom` or
+deeper has its own tile rendered from PostGIS and its children planned again. Tiles
+already written stay; none is cut twice.
+
+However it builds, the tiles are the same: the test suite builds one source
+with the native backend and with `auto` in memory, by chunks, tile by tile
+and with estimates made wrong on purpose (so loads outgrow the budget
+mid-build), and compares every tile's features, chunk edges and features
+crossing chunks included.
+
+A layer whose geometry column has an SRID other than 4326 or 3857 (or none
+declared) has no bounding-box test the planner can estimate; its rows are
+taken as spread evenly over the data's extent.
+
+Which way a build went, and why, is logged (`Source 'parcels': building by
+chunks (zoom 0-14): estimated 58 MB, over the 18 MB data may take of its
+24 MB budget`, then `Build of source 'parcels' complete (by chunks: 8 chunks
+at zoom 5-6, 8 tiles rendered tile by tile)`), shown in the admin API's build
+status (`mode` and `plan`, see [the admin API](admin-api.md)) and counted in
+`tilefeed_memory_build_path_total`, `tilefeed_memory_build_chunks_total` and
+`tilefeed_memory_build_switches_total`.
 
 ## Memory
 
@@ -74,8 +138,9 @@ budget:
 - `[memory] max_concurrent_builds` (default 1) builds run at once; the others
   wait their turn.
 
-A build that would go over either limit stops loading at once and frees what
-it held. Then `fallback` decides:
+With `generation_backend = "memory"`, a build that would go over either limit
+stops loading at once and frees what it held. Then `fallback` decides (`auto`
+has no `fallback`: it builds by chunks or tile by tile instead):
 
 | `fallback` | What happens |
 |---|---|
@@ -87,12 +152,77 @@ it held. Then `fallback` decides:
 the features intersecting that box, for a source whose table covers more
 than you tile.
 
-The budget covers the loaded data, not the process. Cutting adds a bounded
-working set on top: the tiles in flight (each thread's tile, and up to two
-write batches of at most 32 MB), and the process itself. The peak each build
-reached is logged (`loaded 120000 rows into memory in 0.26s (peak 44.8 MB of
-its 1024 MB budget)`), reported in `tilefeed_memory_build_peak_bytes` and in
-the admin API's build status: a trial build tells you what a source needs.
+The budget covers the loaded data and the cutting: the tiles being cut and
+the writer's batches (up to four, of at most 32 MB, a sixteenth of what the
+data leaves on a small budget). Not covered: the process itself, and one tile
+when even one doesn't fit (a build always cuts at least one). The peak each
+build reached is logged (`loaded 120000 rows into memory in 0.26s (peak
+44.8 MB of its 1024 MB budget)`), reported in
+`tilefeed_memory_build_peak_bytes` and in the admin API's build status: a
+trial build tells you what a source needs.
+
+A build reserves its estimated size before it loads. When other builds hold
+the memory it would need, it waits for them to give some back (`"state":
+"queued"`) rather than start and run out; with none running, it starts.
+
+## Jobs and memory
+
+A build cuts as many tiles at once as fit in the memory left, up to
+`[memory] threads`. Each tile's working memory is measured as it is cut (the
+rows it selects, the encoded features, the protobuf and the gzipped tile,
+and for a tile rendered from PostGIS the rows the query returned), and a job
+is counted as 1.5 times the largest of this zoom and the last. The memory
+left is the least of:
+
+- what the build's budget leaves after its data and the writer's batches;
+- what `[memory] memory_limit_mb` leaves after every build's reservations;
+- on Linux, what the system can still give: the cgroup's limit less its
+  usage (`memory.max` minus `memory.current` with cgroup v2,
+  `memory.limit_in_bytes` minus `memory.usage_in_bytes` with v1), and
+  `MemAvailable` from `/proc/meminfo`, whichever is lower.
+
+Jobs = that memory divided by one job's, at most the configured threads and
+at least one. A build's first tiles are cut one at a time, to be measured. The
+count is decided again every few tiles, at each zoom and each chunk, so it
+goes back up as memory frees. Tiles rendered from PostGIS are held to the
+connection pool too (`pool_size`). The native backend's renders run in
+PostGIS and hold little in tilefeed; they stay at `pool_size` at once.
+
+A change is logged (`Source 'parcels': 8 → 3 jobs: 410 MB available (cgroup),
+120.0 MB per job`), shown in the build status (`jobs`) and in
+`tilefeed_memory_build_jobs`.
+
+## Sizing example
+
+A container with 2 GB, building one `auto` source:
+
+```toml
+[memory]
+memory_limit_mb = 1024        # every build together
+threads = 8
+
+[[sources]]
+name = "parcels"
+generation_backend = "auto"
+# ...
+
+[sources.memory]
+memory_limit_mb = 768
+```
+
+- The build's budget is 768 MB. Data estimated at up to 576 MB (three
+  quarters) is loaded at once. The benchmark's data below takes about 370
+  bytes a row, so roughly 1.2 million such rows fit; heavier geometry or more
+  properties fit fewer.
+- Larger data goes by chunks, each estimated at up to 576 MB, zooms above
+  them tile by tile.
+- What the data leaves (at least 192 MB, less the writer's batches) is for
+  jobs. The benchmark's jobs measured 0.6 to 1.5 MB each, so all 8 threads run;
+  a low-zoom tile over dense data holds every row it selects and takes much
+  more, and fewer run.
+- The other 1 GB is for the rest of the process (serving, the tile cache)
+  and headroom. If the container gets close to its limit anyway, the cgroup's
+  figure is what jobs are measured against, and fewer run.
 
 ## Tile limits and low zooms
 
@@ -144,7 +274,7 @@ generation_backend = "on_demand"
 
 [sources.memory]
 prebuild_max_zoom = 10
-fallback = "native"
+memory_limit_mb = 512
 ```
 
 - `serve` starts serving at once and pre-builds in the background, into the
@@ -155,17 +285,18 @@ fallback = "native"
   those zooms.
 - Tiles rendered on demand are drawn by the same encoder, from a per-tile
   query, so pre-built and on-demand tiles look the same.
-- With `fallback = "native"`, a source too large for its budget is pre-built
-  tile by tile from PostGIS instead (`"mode": "per_tile"` in its status).
-  `fallback = "tippecanoe"` can't pre-build and is refused.
+- A pre-build goes as [`auto`](#auto-in-memory-by-chunks-or-tile-by-tile)
+  does: in memory when the data fits the budget, by chunks or tile by tile
+  when it doesn't (`mode` in its status). `fallback` doesn't apply to it.
 - Pre-builds share `[memory] max_concurrent_builds` and `memory_limit_mb` with
   every other build; a queued one shows `"state": "queued"`.
 
 With the [admin API](admin-api.md), a PUT with `prebuild_max_zoom` starts the
 pre-build in the background and returns. Its progress is in the source's
 `state.build` (`GET /admin/sources/{id}`): `state` (`queued`, `loading`,
-`cutting`, `done`, `failed`, `cancelled`), `progress` (zooms done, 0 to 1),
-`rows`, `tiles`, `features_dropped`, `peak_memory_mb` and `error`. Replacing
+`cutting`, `done`, `failed`, `cancelled`), `mode`, `progress` (0 to 1),
+`rows`, `tiles`, `features_dropped`, `peak_memory_mb`, `plan` (why it took
+its path, chunks, switches), `jobs` and `error`. Replacing
 the source with a definition that draws the same tiles and has the same
 `[sources.memory]` settings lets a running build carry on; any other change
 cancels it and starts a new one, and deleting the source cancels it.
@@ -179,7 +310,7 @@ on-demand source, the affected tiles are dropped at once, to be rendered on
 the next request.
 
 At low zooms one edit touches tiles that cover very many features, and a
-stream of edits would re-render them over and over. For a `memory` source,
+stream of edits would re-render them over and over. For a `memory` or `auto` source,
 the zooms up to `[updates] low_zoom_max` (default 4) are re-rendered at most
 once per `[updates] low_zoom_debounce_ms` (default 2000): the first change
 starts the wait, and every change arriving meanwhile is applied with it. The
@@ -194,13 +325,13 @@ behind. `low_zoom_debounce_ms = 0` re-renders them with every batch.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `memory_limit_mb` | int | 1024 | The most memory this source's build may hold |
-| `fallback` | string | `fail` | Too large for the budget: `fail`, `native` or `tippecanoe` (see [Memory](#memory)) |
+| `fallback` | string | `fail` | `generation_backend = "memory"` only. Too large for the budget: `fail`, `native` or `tippecanoe` (see [Memory](#memory)) |
 | `bounds` | `[w, s, e, n]` | data extent | Only load and cut features intersecting this box (degrees) |
 | `buffer` | int | `[sources.tippecanoe] buffer`, else 5 | Pixels (of a 256-pixel tile) of geometry kept around each tile when clipping, at most 128 |
 | `max_tile_bytes` | int | 500000 | Below `max_zoom`, the most bytes (gzipped) of a tile before features are dropped |
 | `max_tile_features` | int | 200000 | Below `max_zoom`, the most features of a tile before features are dropped |
 | `tiny_polygons` | string | `drop` | Polygons under one tile unit at reduced zooms: `drop`, or `accumulate` into unit squares |
-| `prebuild_max_zoom` | int | unset | `on_demand` sources only: pre-build zooms up to this one in memory |
+| `prebuild_max_zoom` | int | unset | `on_demand` sources only: pre-build zooms up to this one, as `auto` builds |
 
 `[memory]`, for the whole process:
 
@@ -208,7 +339,7 @@ behind. `low_zoom_debounce_ms = 0` re-renders them with every batch.
 |---|---|---|---|
 | `max_concurrent_builds` | int | 1 | Builds (and pre-builds) running at once |
 | `memory_limit_mb` | int | 4096 | Memory all running builds may hold together |
-| `threads` | int | CPU cores | Threads cutting tiles |
+| `threads` | int | CPU cores | Threads cutting tiles: the most tiles a build cuts at once (fewer when memory is short) |
 
 `[updates]`: `low_zoom_max` (default 4) and `low_zoom_debounce_ms` (default
 2000), see [Live updates](#live-updates).

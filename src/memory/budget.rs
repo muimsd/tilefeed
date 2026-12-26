@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::MemoryConfig;
 
@@ -26,6 +26,8 @@ pub(crate) struct Scheduler {
     slots: Arc<Semaphore>,
     limit: u64,
     reserved: AtomicU64,
+    /// Woken whenever a build gives memory back.
+    released: Notify,
     threads: usize,
     pool: OnceLock<rayon::ThreadPool>,
 }
@@ -49,6 +51,7 @@ impl Scheduler {
             slots: Arc::new(Semaphore::new(config.max_concurrent_builds())),
             limit: config.memory_limit_bytes(),
             reserved: AtomicU64::new(0),
+            released: Notify::new(),
             threads: config.threads(),
             pool: OnceLock::new(),
         }
@@ -77,7 +80,20 @@ impl Scheduler {
     }
 
     fn release(&self, bytes: u64) {
-        self.reserved.fetch_sub(bytes, Ordering::AcqRel);
+        if bytes > 0 {
+            self.reserved.fetch_sub(bytes, Ordering::AcqRel);
+            self.released.notify_waiters();
+        }
+    }
+
+    /// The shared limit: `[memory] memory_limit_mb`.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// What is left of the shared limit.
+    pub fn free(&self) -> u64 {
+        self.limit.saturating_sub(self.reserved())
     }
 
     /// The pool tiles are cut on: `[memory] threads` threads.
@@ -183,6 +199,57 @@ impl Budget {
     pub fn peak(&self) -> u64 {
         self.peak
     }
+
+    /// The build's own limit.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// What the build has reserved of the shared limit.
+    pub fn reserved(&self) -> u64 {
+        self.reserved
+    }
+
+    pub fn scheduler(&self) -> &'static Scheduler {
+        self.scheduler
+    }
+
+    /// Give back everything reserved (the store it was for is gone).
+    pub fn release_all(&mut self) {
+        self.scheduler.release(self.reserved);
+        self.reserved = 0;
+    }
+
+    /// Wait until `bytes` (at most the build's and the process's limits) can
+    /// be reserved, then hold them, so a build doesn't start loading what
+    /// other running builds leave no room for. Returns at once when no
+    /// other build holds memory. `cancelled` resolving gives up.
+    pub async fn reserve_before_loading(
+        &mut self,
+        bytes: u64,
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<(), super::status::Cancelled> {
+        let target = bytes.min(self.limit).min(self.scheduler.limit);
+        tokio::pin!(cancelled);
+        loop {
+            let released = self.scheduler.released.notified();
+            if target <= self.reserved {
+                return Ok(());
+            }
+            if self.scheduler.try_reserve(target - self.reserved) {
+                self.reserved = target;
+                return Ok(());
+            }
+            if self.scheduler.reserved() == self.reserved {
+                // Nobody else holds any: nothing to wait for.
+                return Ok(());
+            }
+            tokio::select! {
+                _ = released => {}
+                _ = &mut cancelled => return Err(super::status::Cancelled),
+            }
+        }
+    }
 }
 
 impl Drop for Budget {
@@ -232,6 +299,42 @@ mod tests {
         drop(a);
         b.charge(20 * 1024 * 1024).unwrap();
         assert_eq!(s.reserved(), 32 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_build_waits_for_memory_other_builds_hold() {
+        let s = leaked(64, 2);
+        let mut a = Budget::with_scheduler(1 << 40, s);
+        a.charge(48 * 1024 * 1024).unwrap();
+        let mut b = Budget::with_scheduler(1 << 40, s);
+        let never = std::future::pending::<()>();
+        let waiting = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            b.reserve_before_loading(32 * 1024 * 1024, never),
+        )
+        .await;
+        assert!(waiting.is_err(), "16 MB free: it waits");
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            drop(a);
+        };
+        let (reserved, ()) = tokio::join!(
+            b.reserve_before_loading(32 * 1024 * 1024, std::future::pending::<()>()),
+            release
+        );
+        reserved.unwrap();
+        assert_eq!(b.reserved(), 32 * 1024 * 1024);
+        // More than the whole limit: as much as there is
+        let mut c = Budget::with_scheduler(1 << 40, s);
+        b.release_all();
+        c.reserve_before_loading(1 << 40, std::future::pending::<()>())
+            .await
+            .unwrap();
+        assert_eq!(c.reserved(), 64 * 1024 * 1024);
+        // Cancelled while waiting
+        let mut d = Budget::with_scheduler(1 << 40, s);
+        let cancelled = d.reserve_before_loading(1024, async {}).await;
+        assert!(cancelled.is_err());
     }
 
     #[tokio::test]

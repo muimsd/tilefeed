@@ -65,6 +65,16 @@ impl<T: Copy> Chunked<T> {
     pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
         self.chunks.iter().flat_map(|c| c.iter().copied())
     }
+
+    /// Bytes its elements take, not counting the unused end of the last chunk.
+    pub fn used_bytes(&self) -> usize {
+        self.len * std::mem::size_of::<T>()
+    }
+
+    /// Bytes of one chunk: what a nearly empty one allocates.
+    pub fn chunk_bytes() -> usize {
+        CHUNK * std::mem::size_of::<T>()
+    }
 }
 
 /// Coordinates, in chunks that each hold whole rings: a ring is always one
@@ -111,6 +121,10 @@ impl CoordArena {
 
     fn bytes(&self) -> usize {
         self.allocated + self.chunks.capacity() * std::mem::size_of::<Vec<[f64; 2]>>()
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<[f64; 2]>()
     }
 }
 
@@ -428,6 +442,38 @@ impl Store {
             + self.interner.bytes()
             + layers
             + index
+    }
+
+    /// What the rows loaded so far take, without the unused ends of chunks,
+    /// counting the index as at its build: the size per row a larger load
+    /// of the same rows grows by.
+    pub fn used_bytes(&self) -> usize {
+        let layers: usize = self.layers.iter().map(|l| l.rows.used_bytes()).sum();
+        let index = match &self.index {
+            Some(tree) => tree.size() * INDEX_ENTRY_BYTES,
+            None => self.entries.used_bytes() + self.entries.len() * (INDEX_ENTRY_BYTES + 40),
+        };
+        self.coords.used_bytes()
+            + self.rings.used_bytes()
+            + self.polys.used_bytes()
+            + self.geoms.used_bytes()
+            + self.labels.used_bytes()
+            + self.pairs.used_bytes()
+            + self.interner.bytes()
+            + layers
+            + index
+    }
+
+    /// What a store of `layers` layers allocates beyond [`Self::used_bytes`]
+    /// at most: a partly used last chunk of everything.
+    pub fn chunk_overhead(layers: usize) -> usize {
+        Chunked::<RingRec>::chunk_bytes()
+            + Chunked::<u32>::chunk_bytes() * 2
+            + Chunked::<GeomRec>::chunk_bytes()
+            + Chunked::<(u32, u32)>::chunk_bytes()
+            + Chunked::<Entry>::chunk_bytes()
+            + layers * Chunked::<Row>::chunk_bytes()
+            + COORD_CHUNK * std::mem::size_of::<[f64; 2]>()
     }
 
     pub fn add_layer(&mut self, cfg: usize, label_col: bool) -> usize {

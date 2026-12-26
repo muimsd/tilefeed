@@ -2373,6 +2373,69 @@ label_point_column = "label"
     )
 }
 
+/// `tiles` with its layers' names' `from` prefix replaced by `it_meq`.
+fn renamed(tiles: TileFeatures, from: &str) -> TileFeatures {
+    tiles
+        .into_iter()
+        .map(|(t, layers)| {
+            let layers = layers
+                .into_iter()
+                .map(|(name, f)| (name.replacen(from, "it_meq", 1), f))
+                .collect::<BTreeMap<_, _>>();
+            (t, layers)
+        })
+        .collect()
+}
+
+/// `other` has the tiles `native` has, each with the same features and
+/// properties (no feature missing or twice), but for boundaries, which the
+/// memory encoder draws only where they are.
+fn assert_same_features(native: &TileFeatures, other: &TileFeatures, what: &str) {
+    let only_native: Vec<_> = native.keys().filter(|t| !other.contains_key(t)).collect();
+    let only_other: Vec<_> = other.keys().filter(|t| !native.contains_key(t)).collect();
+    assert!(
+        only_native.is_empty() && only_other.is_empty(),
+        "tiles only native drew: {only_native:?}; only {what}: {only_other:?}"
+    );
+    for (tile, layers) in native {
+        let theirs = &other[tile];
+        for (name, feats) in layers {
+            // A polygon's boundary is drawn only where it is: a tile inside
+            // the polygon gets none (natively it gets the whole ring).
+            if name.ends_with("_boundary") {
+                let mine = theirs.get(name).map(Vec::as_slice).unwrap_or_default();
+                assert!(
+                    mine.iter().all(|f| feats.contains(f)),
+                    "{tile:?} {name}: {what} drew a boundary native didn't"
+                );
+                continue;
+            }
+            let mine = theirs
+                .get(name)
+                .unwrap_or_else(|| panic!("{tile:?}: no {name} in {what}"));
+            if feats != mine {
+                let a: BTreeSet<_> = feats.iter().map(|f| f.0).collect();
+                let b: BTreeSet<_> = mine.iter().map(|f| f.0).collect();
+                panic!(
+                    "{tile:?} {name}: only native {:?}, only {what} {:?} ({} vs {} features)",
+                    a.difference(&b).collect::<Vec<_>>(),
+                    b.difference(&a).collect::<Vec<_>>(),
+                    feats.len(),
+                    mine.len()
+                );
+            }
+        }
+        let without_boundaries = |l: &BTreeMap<String, Vec<(u64, Props)>>| {
+            l.keys().filter(|n| !n.ends_with("_boundary")).count()
+        };
+        assert_eq!(
+            without_boundaries(layers),
+            without_boundaries(theirs),
+            "{tile:?}: layers in {what}"
+        );
+    }
+}
+
 /// The memory backend draws the same tiles as the native one, with the same
 /// features and properties in each: only geometry differs (clipped to the
 /// buffer). Its MBTiles exports to PMTiles like any other.
@@ -2387,64 +2450,10 @@ async fn memory_matches_native_tile_for_tile() {
         return;
     };
     db.generate().await;
-    let native = all_features(&db.store(0));
-    let memory = all_features(&db.store(1));
+    let native = renamed(all_features(&db.store(0)), "it_meq_native");
+    let memory = renamed(all_features(&db.store(1)), "it_meq_memory");
     assert!(native.len() > 50, "{} tiles", native.len());
-    let rename = |tiles: TileFeatures, from: &str| {
-        tiles
-            .into_iter()
-            .map(|(t, layers)| {
-                let layers = layers
-                    .into_iter()
-                    .map(|(name, f)| (name.replacen(from, "it_meq", 1), f))
-                    .collect::<BTreeMap<_, _>>();
-                (t, layers)
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let native = rename(native, "it_meq_native");
-    let memory = rename(memory, "it_meq_memory");
-    let only_native: Vec<_> = native.keys().filter(|t| !memory.contains_key(t)).collect();
-    let only_memory: Vec<_> = memory.keys().filter(|t| !native.contains_key(t)).collect();
-    assert!(
-        only_native.is_empty() && only_memory.is_empty(),
-        "tiles only native drew: {only_native:?}; only memory: {only_memory:?}"
-    );
-    for (tile, layers) in &native {
-        let theirs = &memory[tile];
-        for (name, feats) in layers {
-            // A polygon's boundary is drawn only where it is: a tile inside
-            // the polygon gets none (natively it gets the whole ring).
-            if name.ends_with("_boundary") {
-                let mine = theirs.get(name).map(Vec::as_slice).unwrap_or_default();
-                assert!(
-                    mine.iter().all(|f| feats.contains(f)),
-                    "{tile:?} {name}: memory drew a boundary native didn't"
-                );
-                continue;
-            }
-            let mine = theirs
-                .get(name)
-                .unwrap_or_else(|| panic!("{tile:?}: no {name} in memory"));
-            if feats != mine {
-                let a: BTreeSet<_> = feats.iter().map(|f| f.0).collect();
-                let b: BTreeSet<_> = mine.iter().map(|f| f.0).collect();
-                panic!(
-                    "{tile:?} {name}: only native {:?}, only memory {:?}",
-                    a.difference(&b).collect::<Vec<_>>(),
-                    b.difference(&a).collect::<Vec<_>>()
-                );
-            }
-        }
-        let without_boundaries = |l: &BTreeMap<String, Vec<(u64, Props)>>| {
-            l.keys().filter(|n| !n.ends_with("_boundary")).count()
-        };
-        assert_eq!(
-            without_boundaries(layers),
-            without_boundaries(theirs),
-            "{tile:?}: layers"
-        );
-    }
+    assert_same_features(&native, &memory, "memory");
     // Thinning, the late layer and property rules all showed up
     let at = |z: u8| -> usize {
         native
@@ -2515,6 +2524,171 @@ async fn memory_matches_native_tile_for_tile() {
         .read_to_end(&mut stored)
         .unwrap();
     assert_eq!(raw, stored);
+}
+
+/// `generation_backend = "auto"` draws the native backend's tiles whichever
+/// way it builds: in memory, by chunks (features crossing chunks drawn once
+/// in every tile, on chunk edges too), tile by tile, and when loads outgrow
+/// their estimates mid-build (freed, re-planned, nothing redone).
+#[tokio::test]
+async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
+    use crate::memory::plan::{test::set, test::Override, Estimate};
+    use crate::memory::status::{BuildStatus, Mode, Phase};
+    let names = [
+        "it_au_native",
+        "it_au_memory",
+        "it_au_chunks",
+        "it_au_tiles",
+        "it_au_switch",
+    ];
+    let sources = names
+        .iter()
+        .map(|n| {
+            let backend = if *n == "it_au_native" {
+                "native"
+            } else {
+                "auto"
+            };
+            mixed_source(n, "it_auto", backend, "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // More points, over every chunk, so the data outweighs a store's fixed
+    // overhead and chunks hold less than all of it.
+    let sql = format!(
+        "{MIXED_DATA}
+        INSERT INTO pois SELECT i, 'more ' || i, 'shop', i % 7, i * 0.5, i % 3 = 0, NULL,
+            ST_Point(2.0 + (i % 397) * 0.0015, 48.6 + ((i / 397) % 101) * 0.004, 4326)
+        FROM generate_series(2000, 41999) i;
+        ANALYZE pois; ANALYZE roads; ANALYZE parks; ANALYZE places;"
+    );
+    let Some(db) = TestDb::new("it_auto", &sql, &sources).await else {
+        return;
+    };
+    let reader = db.reader().await;
+    let estimate = Estimate::of(&db.config.sources[1], &reader)
+        .await
+        .expect("an estimate");
+    let (o, d) = (estimate.overhead, estimate.data);
+    assert!(d > 3 * o, "{estimate:?}");
+    // Room for half the data: chunks it is.
+    set(
+        "it_au_chunks",
+        Override {
+            limit_bytes: Some((o + d / 2) * 4 / 3),
+            ..Override::default()
+        },
+    );
+    // Nothing fits: tile by tile.
+    set(
+        "it_au_tiles",
+        Override {
+            limit_bytes: Some(1),
+            ..Override::default()
+        },
+    );
+    // Estimates far too low: the full load and the first chunks outgrow
+    // the budget, and the build re-plans as it goes.
+    set(
+        "it_au_switch",
+        Override {
+            limit_bytes: Some(o + d * 3 / 5),
+            estimate_scale: Some(0.01),
+            chunk_scale: Some(0.05),
+        },
+    );
+    let mut views = Vec::new();
+    for source in &db.config.sources {
+        if source.name == "it_au_native" {
+            generate_source(source, &reader, None, None).await.unwrap();
+            views.push(None);
+            continue;
+        }
+        let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+        crate::memory::build::generate_auto_into(source, &reader, status.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e:#}", source.name));
+        views.push(Some(status.view()));
+    }
+    let native = renamed(all_features(&db.store(0)), "it_au_native");
+    assert!(native.len() > 50, "{} tiles", native.len());
+    for (i, name) in names.iter().enumerate().skip(1) {
+        let tiles = renamed(all_features(&db.store(i)), name);
+        assert_same_features(&native, &tiles, name);
+    }
+    let view = |i: usize| views[i].clone().unwrap();
+    let m = crate::metrics::metrics();
+
+    let memory = view(1);
+    assert_eq!(memory.state, Phase::Done);
+    assert_eq!(memory.mode, Mode::Memory, "{:?}", memory.plan);
+    assert_eq!(memory.plan.switches, 0);
+    assert!(
+        memory.jobs.jobs >= 1 && !memory.jobs.reason.is_empty(),
+        "{:?}",
+        memory.jobs
+    );
+    assert_eq!(
+        m.memory_build_path.with(&["it_au_memory", "memory"]).get(),
+        1
+    );
+
+    let chunks = view(2);
+    assert_eq!(chunks.mode, Mode::Chunked, "{:?}", chunks.plan);
+    assert!(chunks.plan.chunks_done > 1, "{:?}", chunks.plan);
+    assert_eq!(chunks.plan.chunks_done, chunks.plan.chunks_planned);
+    assert_eq!(chunks.plan.switches, 0);
+    assert!(
+        chunks.plan.reason.contains("over the"),
+        "{}",
+        chunks.plan.reason
+    );
+    assert_eq!(chunks.progress, 1.0);
+    assert!(chunks.rows > 0 && chunks.peak_memory_mb > 0.0);
+    assert!(
+        m.memory_build_chunks.with(&["it_au_chunks"]).get() == chunks.plan.chunks_done
+            && m.memory_build_path.with(&["it_au_chunks", "chunked"]).get() == 1
+    );
+    // The forest is in more than one chunk, and in each of its tiles once
+    // (the comparison above).
+    let [split, _] = chunks.plan.split_zooms.expect("split zooms");
+    let forest_chunks: BTreeSet<(u32, u32)> = native
+        .iter()
+        .filter(|((z, _, _), l)| {
+            *z >= split
+                && l.get("it_meq_parks")
+                    .is_some_and(|f| f.iter().any(|(id, _)| *id == 1000))
+        })
+        .map(|((z, x, y), _)| (x >> (z - split), y >> (z - split)))
+        .collect();
+    assert!(forest_chunks.len() > 1, "{forest_chunks:?} at z{split}");
+
+    let tiles = view(3);
+    assert_eq!(tiles.mode, Mode::PerTile, "{:?}", tiles.plan);
+    assert_eq!(tiles.plan.chunks_done, 0);
+    assert!(tiles.plan.per_tile_tiles > 0);
+    assert!(
+        tiles.plan.reason.contains("no chunk fits"),
+        "{}",
+        tiles.plan.reason
+    );
+    assert_eq!(
+        m.memory_build_path.with(&["it_au_tiles", "per_tile"]).get(),
+        1
+    );
+
+    let switch = view(4);
+    assert!(switch.plan.switches >= 2, "{:?}", switch.plan);
+    assert_eq!(
+        m.memory_build_switches.with(&["it_au_switch"]).get(),
+        switch.plan.switches
+    );
+    assert_ne!(switch.mode, Mode::Memory);
+    assert_eq!(switch.plan.chunks_done, switch.plan.chunks_planned);
+    // Every tile written once: as many as native drew.
+    assert_eq!(switch.tiles as usize, native.len(), "{switch:?}");
+    assert_eq!(chunks.tiles as usize, native.len());
+    assert_eq!(tiles.tiles as usize, native.len());
 }
 
 /// A build that doesn't fit its budget stops loading and fails, leaving the

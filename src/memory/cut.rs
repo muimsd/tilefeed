@@ -162,6 +162,31 @@ pub(crate) struct Cut {
     /// Still over a limit after every round (or at max zoom, where nothing
     /// is dropped): written as it is.
     pub oversize: bool,
+    /// The most memory cutting it held at once: the selected rows, the
+    /// encoded features, the protobuf and the gzipped tile (and the previous
+    /// round's tile, while reducing).
+    pub work: usize,
+}
+
+/// Bytes the encoded layers hold, as allocated.
+fn layers_bytes(layers: &[Layer]) -> usize {
+    let mut bytes = std::mem::size_of_val(layers);
+    for l in layers {
+        bytes += l.name.capacity()
+            + l.features.capacity() * std::mem::size_of::<Feature>()
+            + l.keys.capacity() * std::mem::size_of::<String>()
+            + l.values.capacity() * std::mem::size_of::<Value>();
+        for f in &l.features {
+            bytes += (f.tags.capacity() + f.geometry.capacity()) * 4;
+        }
+        bytes += l.keys.iter().map(String::capacity).sum::<usize>();
+        bytes += l
+            .values
+            .iter()
+            .filter_map(|v| v.string_value.as_ref().map(String::capacity))
+            .sum::<usize>();
+    }
+    bytes
 }
 
 /// The rows of one layer in a tile, with which of their geometries hit it.
@@ -174,12 +199,18 @@ struct Hit {
 /// Cut `tile`.
 pub(crate) fn cut(store: &Store, plan: &ZoomPlan, tile: TileCoord, select: Select) -> Result<Cut> {
     let hits = select_rows(store, plan, tile, select);
+    let hits_bytes = hits
+        .iter()
+        .map(|h| h.capacity() * std::mem::size_of::<Hit>())
+        .sum::<usize>()
+        + hits.capacity() * std::mem::size_of::<Vec<Hit>>();
     let descend = hits
         .iter()
         .zip(&plan.layers)
         .any(|(h, l)| l.descend && !h.is_empty());
     let mut cut = Cut {
         descend,
+        work: hits_bytes,
         ..Default::default()
     };
     if !plan.layers.iter().any(|l| l.active) {
@@ -203,7 +234,12 @@ pub(crate) fn cut(store: &Store, plan: &ZoomPlan, tile: TileCoord, select: Selec
             }
             return Ok(cut);
         }
-        let data = crate::mvt::gzip_tile(Tile { layers })?;
+        let held = hits_bytes + layers_bytes(&layers);
+        let tile_pb = Tile { layers };
+        let encoded = prost::Message::encoded_len(&tile_pb);
+        let data = crate::mvt::gzip_tile(tile_pb)?;
+        let previous = last.as_ref().map_or(0, |(d, _)| d.capacity());
+        cut.work = cut.work.max(held + encoded + data.capacity() + previous);
         let over = data.len() > plan.limits.max_bytes || count > plan.limits.max_features;
         if over && plan.can_drop && round < MAX_ROUNDS {
             last = Some((data, count));

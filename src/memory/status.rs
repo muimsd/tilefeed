@@ -35,11 +35,53 @@ impl Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// From the rows held in memory.
+    /// From every row, held in memory at once.
     Memory,
-    /// Tile by tile from PostGIS: the data didn't fit its budget and the
-    /// source falls back to `native`.
+    /// Region by region: each chunk's rows loaded, its tiles cut, then
+    /// freed; tiles above a chunk's zoom rendered tile by tile.
+    Chunked,
+    /// Tile by tile from PostGIS.
     PerTile,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Memory => "memory",
+            Mode::Chunked => "chunked",
+            Mode::PerTile => "per_tile",
+        }
+    }
+}
+
+/// How the build was planned and how far its chunks got.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PlanView {
+    /// Why it took its path.
+    pub reason: String,
+    /// The data's estimated size, before loading; `None` without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate_mb: Option<f64>,
+    /// The memory the build may use.
+    pub budget_mb: f64,
+    /// Chunks loaded so far, out of those planned (chunked builds).
+    pub chunks_done: u64,
+    pub chunks_planned: u64,
+    /// The shallowest and deepest zoom of a chunk cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_zooms: Option<[u8; 2]>,
+    /// Tiles rendered tile by tile from PostGIS.
+    pub per_tile_tiles: u64,
+    /// Times a load outgrew the budget and the build re-planned.
+    pub switches: u64,
+}
+
+/// How many tiles are cut at once, and why.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct JobsView {
+    pub jobs: usize,
+    pub configured: usize,
+    pub reason: String,
 }
 
 /// A snapshot of a build, as `GET /admin/sources/{id}` shows it.
@@ -59,6 +101,8 @@ pub struct BuildView {
     pub tiles: u64,
     pub features_dropped: u64,
     pub peak_memory_mb: f64,
+    pub plan: PlanView,
+    pub jobs: JobsView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Unix seconds.
@@ -73,9 +117,13 @@ struct Inner {
     zoom: Option<u8>,
     zooms_done: u32,
     rows: u64,
+    /// Rows of chunks already loaded and cut.
+    rows_done: u64,
     tiles: u64,
     dropped: u64,
     peak_bytes: u64,
+    plan: PlanView,
+    jobs: JobsView,
     error: Option<String>,
     started_at: SystemTime,
     finished_at: Option<SystemTime>,
@@ -107,6 +155,11 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// Bytes in MB, to one decimal.
+fn mb1(bytes: u64) -> f64 {
+    (bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0
+}
+
 fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -127,9 +180,12 @@ impl BuildStatus {
                 zoom: None,
                 zooms_done: 0,
                 rows: 0,
+                rows_done: 0,
                 tiles: 0,
                 dropped: 0,
                 peak_bytes: 0,
+                plan: PlanView::default(),
+                jobs: JobsView::default(),
                 error: None,
                 started_at: SystemTime::now(),
                 finished_at: None,
@@ -151,13 +207,17 @@ impl BuildStatus {
             zoom: i.zoom.filter(|_| !i.phase.finished()),
             progress: if i.phase == Phase::Done {
                 1.0
+            } else if i.mode == Mode::Chunked && i.plan.chunks_planned > 0 {
+                i.plan.chunks_done as f64 / i.plan.chunks_planned as f64
             } else {
-                f64::from(i.zooms_done) / f64::from(total)
+                (f64::from(i.zooms_done) / f64::from(total)).min(1.0)
             },
-            rows: i.rows,
+            rows: i.rows_done + i.rows,
             tiles: i.tiles,
             features_dropped: i.dropped,
-            peak_memory_mb: (i.peak_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+            peak_memory_mb: mb1(i.peak_bytes),
+            plan: i.plan.clone(),
+            jobs: i.jobs.clone(),
             error: i.error.clone(),
             started_at: unix_secs(i.started_at),
             finished_at: i.finished_at.map(unix_secs),
@@ -181,8 +241,63 @@ impl BuildStatus {
         }
     }
 
-    pub fn set_mode(&self, mode: Mode) {
-        lock(&self.inner).mode = mode;
+    pub fn mode(&self) -> Mode {
+        lock(&self.inner).mode
+    }
+
+    /// The path the build takes and why.
+    pub fn plan_path(&self, mode: Mode, reason: impl Into<String>) {
+        let mut i = lock(&self.inner);
+        i.mode = mode;
+        i.plan.reason = reason.into();
+    }
+
+    pub fn set_estimate(&self, estimate: Option<u64>, budget: u64) {
+        let mut i = lock(&self.inner);
+        i.plan.estimate_mb = estimate.map(mb1);
+        i.plan.budget_mb = mb1(budget);
+    }
+
+    /// `n` more chunks planned.
+    pub fn plan_chunks(&self, n: u64) {
+        lock(&self.inner).plan.chunks_planned += n;
+    }
+
+    /// A planned chunk was given up on (re-planned deeper or tile by tile).
+    pub fn drop_chunk(&self) {
+        let mut i = lock(&self.inner);
+        i.plan.chunks_planned = i.plan.chunks_planned.saturating_sub(1);
+    }
+
+    /// A chunk of zoom `z` loaded and cut.
+    pub fn chunk_done(&self, z: u8) {
+        let mut i = lock(&self.inner);
+        i.plan.chunks_done += 1;
+        i.plan.split_zooms = Some(match i.plan.split_zooms {
+            Some([a, b]) => [a.min(z), b.max(z)],
+            None => [z, z],
+        });
+    }
+
+    pub fn add_per_tile(&self, tiles: u64) {
+        lock(&self.inner).plan.per_tile_tiles += tiles;
+    }
+
+    pub fn add_switch(&self) {
+        lock(&self.inner).plan.switches += 1;
+    }
+
+    pub fn plan(&self) -> PlanView {
+        lock(&self.inner).plan.clone()
+    }
+
+    pub fn set_jobs(&self, jobs: usize, configured: usize, reason: &str) {
+        let mut i = lock(&self.inner);
+        i.jobs.jobs = jobs;
+        i.jobs.configured = configured;
+        if i.jobs.reason != reason {
+            i.jobs.reason = reason.to_string();
+        }
     }
 
     pub fn fail(&self, error: &anyhow::Error) {
@@ -190,8 +305,19 @@ impl BuildStatus {
         self.set_phase(Phase::Failed);
     }
 
+    /// Rows of the load under way.
     pub fn set_rows(&self, rows: u64) {
         lock(&self.inner).rows = rows;
+    }
+
+    /// The load under way is done with (a chunk cut, or given up on): count
+    /// its rows, if `kept`, and start the next from zero.
+    pub fn finish_load(&self, kept: bool) {
+        let mut i = lock(&self.inner);
+        if kept {
+            i.rows_done += i.rows;
+        }
+        i.rows = 0;
     }
 
     pub fn set_peak(&self, bytes: u64) {
