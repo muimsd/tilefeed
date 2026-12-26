@@ -255,7 +255,8 @@ is cut again, harder, up to ten times:
 - from the second round, points are thinned too: half of those left each
   round, by the same id hash as [low-zoom thinning](configuration.md#low-zoom-thinning),
   so what remains is evenly spread and the same points are kept in
-  neighbouring tiles.
+  neighbouring tiles. The tile's first point is always kept, as in low-zoom
+  thinning.
 
 A round that would leave the tile empty isn't taken. A tile still over the
 limits after the last round is written anyway and counted as `oversize`. At
@@ -408,9 +409,12 @@ doesn't cut finished zooms; chunks and tiles already done aren't loaded or
 rendered again. The definition is compared by a fingerprint of everything
 that changes the tiles: the definition without `mbtiles_path`,
 `memory_limit_mb`, `fallback`, `channel`, `watch_files` and
-`max_concurrent_renders`, plus the zooms built and tilefeed's version. A
-changed definition, or a file that fails the check, is discarded and the
-build starts over. Pre-builds never resume another run's work file.
+`max_concurrent_renders`, plus the zooms built and tilefeed's version. The
+work file also records the kind of [feature ids](configuration.md#feature-ids)
+each layer's id column gave (an integer column's values, or another type's
+hashes), since that comes from the database rather than the definition. A
+changed definition, other id kinds, or a file that fails the check, is
+discarded and the build starts over. Pre-builds never resume another run's work file.
 
 **Crash journal.** Each attempt is recorded in `<work file>.json` before it
 starts (source, fingerprint, work file, jobs, budget, attempt number,

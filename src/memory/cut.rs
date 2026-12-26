@@ -217,6 +217,7 @@ pub(crate) fn cut(store: &Store, plan: &ZoomPlan, tile: TileCoord, select: Selec
         return Ok(cut);
     }
     let ctx = TileCtx::new(tile, plan.buffer);
+    let firsts = first_points(store, plan, &hits, tile);
 
     let mut round = 0;
     let mut first_count = None;
@@ -225,7 +226,7 @@ pub(crate) fn cut(store: &Store, plan: &ZoomPlan, tile: TileCoord, select: Selec
     let mut last: Option<(Vec<u8>, usize)> = None;
     loop {
         let gen = Generalize::round(round);
-        let (layers, count) = encode_layers(store, plan, &hits, &ctx, &gen);
+        let (layers, count) = encode_layers(store, plan, &hits, &firsts, &ctx, &gen);
         let first = *first_count.get_or_insert(count);
         if layers.is_empty() {
             if let Some((data, count)) = last.take() {
@@ -451,11 +452,63 @@ fn position(row: &Row, index: u32) -> f64 {
     }
 }
 
+/// The thinning position of each tile layer's first point in the tile
+/// (`postgis::first_point_sql`), which thinning keeps: of a layer's points,
+/// and of each label layer's label points inside the tile. NaN when there is
+/// none, or it has no id (it is kept anyway).
+struct Firsts {
+    base: f64,
+    labels: Vec<f64>,
+}
+
+fn first_points(store: &Store, plan: &ZoomPlan, hits: &[Vec<Hit>], tile: TileCoord) -> Vec<Firsts> {
+    let rect = tile_rect(tile);
+    // The order of `first_point_sql`: the quadkey, then the position, a
+    // point without an id (NaN) last.
+    let first = |candidates: &mut dyn Iterator<Item = (Row, u32)>| {
+        candidates
+            .map(|(row, geom)| {
+                let b = store.geom(geom).bbox;
+                (crate::tiles::tile_order(b[0], b[1]), row.keep)
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .map_or(f64::NAN, |(_, keep)| keep)
+    };
+    plan.layers
+        .iter()
+        .zip(&store.layers)
+        .zip(hits)
+        .map(|((lp, data), hits)| {
+            let base = first(&mut hits.iter().filter(|h| h.geom).filter_map(|h| {
+                let row = data.rows.get(h.row);
+                (row.geom != NONE && store.geom(row.geom).kind == Kind::Point)
+                    .then_some((row, row.geom))
+            }));
+            let labels = (0..lp.labels.len() as u32)
+                .map(|i| {
+                    first(&mut hits.iter().filter_map(|h| {
+                        let selected = if data.label_col { h.label } else { h.geom };
+                        let row = data.rows.get(h.row);
+                        if !selected || row.labels == NONE {
+                            return None;
+                        }
+                        let label = store.labels.get(row.labels + i);
+                        (label != NONE && clip::intersects(store, &store.geom(label), &rect))
+                            .then_some((row, label))
+                    }))
+                })
+                .collect();
+            Firsts { base, labels }
+        })
+        .collect()
+}
+
 /// Every active tile layer of the tile, encoded, and how many features it holds.
 fn encode_layers(
     store: &Store,
     plan: &ZoomPlan,
     hits: &[Vec<Hit>],
+    firsts: &[Firsts],
     ctx: &TileCtx,
     gen: &Generalize,
 ) -> (Vec<Layer>, usize) {
@@ -471,10 +524,11 @@ fn encode_layers(
             min_size: gen.min_size,
             tiny: plan.tiny,
         };
-        // The thinning SQL would apply: points (a NULL id always kept), and
-        // with a size round, more of them by the same position.
-        let thinned = |row: &Row, index: u32, is_point: bool| {
-            if !is_point {
+        // The thinning SQL would apply: points (a NULL id and the tile's
+        // first point always kept), and with a size round, more of them by
+        // the same position.
+        let thinned = |row: &Row, index: u32, is_point: bool, first: f64| {
+            if !is_point || row.keep == first {
                 return false;
             }
             if lp
@@ -494,7 +548,7 @@ fn encode_layers(
                 continue;
             }
             let g = store.geom(row.geom);
-            if thinned(&row, h.row, g.kind == Kind::Point) {
+            if thinned(&row, h.row, g.kind == Kind::Point, firsts[l].base) {
                 continue;
             }
             enc.add(store, &row, g.kind, row.geom, false, &opts);
@@ -516,7 +570,7 @@ fn encode_layers(
                     continue;
                 }
                 let label = store.labels.get(row.labels + i as u32);
-                if label == NONE || thinned(&row, h.row, true) {
+                if label == NONE || thinned(&row, h.row, true, firsts[l].labels[i]) {
                     continue;
                 }
                 let kind = store.geom(label).kind;
@@ -1133,14 +1187,68 @@ mod tests {
             decode(&data).layers[0].features.len()
         };
         assert_eq!(count(10), 1000);
-        // keep = 2^-(10 - 8) = 1/4 of positions (i + 0.5) / 1000
-        assert_eq!(count(8), 250);
+        // keep = 2^-(10 - 8) = 1/4 of positions (i + 0.5) / 1000, and the
+        // tile's first point (its north-west corner, i = 960, at 0.9605)
+        assert_eq!(count(8), 251);
         // Thinned tiles still lead to the points below
         let plan = ZoomPlan::new(&src, &store, 2);
         assert!(
             cut(&store, &plan, tile_at(2.02, 48.01, 2), Select::Index)
                 .unwrap()
                 .descend
+        );
+    }
+
+    #[test]
+    fn a_tile_keeps_its_first_point() {
+        // Positions 1/8, 3/8, 5/8, 7/8: at z0 (keep 2.5^-14) none passes.
+        let pts = [(10.0, 10.0), (-20.0, 40.0), (-20.0, -40.0), (30.0, 50.0)];
+        let store = store_of(
+            &pts.iter()
+                .map(|(x, y)| w::point(*x, *y))
+                .collect::<Vec<_>>(),
+        );
+        let src = source("");
+        let names = |z: u8, at: (f64, f64)| -> Vec<String> {
+            let plan = ZoomPlan::new(&src, &store, z);
+            let cut = cut(&store, &plan, tile_at(at.0, at.1, z), Select::Index).unwrap();
+            let tile = decode(&cut.data.unwrap());
+            let layer = &tile.layers[0];
+            layer
+                .features
+                .iter()
+                .map(|f| {
+                    layer.values[f.tags[1] as usize]
+                        .string_value
+                        .clone()
+                        .unwrap()
+                })
+                .collect()
+        };
+        // West first, then north: f2 at (-20, 40).
+        assert_eq!(names(0, (0.0, 0.0)), ["f2"]);
+        // Each quadrant's first at z1. The north-east holds f1 and f4, in
+        // one column of quadkey cells down to z3, where f4 is the north one.
+        assert_eq!(names(1, (-20.0, 40.0)), ["f2"]);
+        assert_eq!(names(1, (-20.0, -40.0)), ["f3"]);
+        assert_eq!(names(1, (10.0, 10.0)), ["f4"]);
+        // f1 alone in its tile from z3.
+        assert_eq!(names(3, (10.0, 10.0)), ["f1"]);
+        // Still kept when a tile is over its limits and reduced.
+        let tight = source("[memory]\nmax_tile_features = 0\n");
+        let plan = ZoomPlan::new(&tight, &store, 0);
+        let reduced = cut(&store, &plan, tile_at(0.0, 0.0, 0), Select::Index).unwrap();
+        assert_eq!(decode(&reduced.data.unwrap()).layers[0].features.len(), 1);
+        // Points at one spot: the first by position (f1 at 1/4, not f2).
+        let store = store_of(&[w::point(5.0, 5.0), w::point(5.0, 5.0)]);
+        let plan = ZoomPlan::new(&src, &store, 0);
+        let same = cut(&store, &plan, tile_at(0.0, 0.0, 0), Select::Index).unwrap();
+        let tile = decode(&same.data.unwrap());
+        let layer = &tile.layers[0];
+        assert_eq!(layer.features.len(), 1);
+        assert_eq!(
+            layer.values[layer.features[0].tags[1] as usize].string_value,
+            Some("f1".to_string())
         );
     }
 

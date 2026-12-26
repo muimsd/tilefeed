@@ -202,6 +202,23 @@ sslrootcert = "/etc/ssl/certs/provider-ca.pem"
 | `low_zoom_max` | int | 4 | [`memory`](memory-backend.md#live-updates) sources re-render zooms up to this one at most once per `low_zoom_debounce_ms` |
 | `low_zoom_debounce_ms` | int | 2000 | How long those low-zoom re-renders collect changes before they run. `0` re-renders them with every batch. |
 
+#### Notifications
+
+Each notification names a layer and a row. `sql/setup_notify.sql` sends JSON:
+
+```json
+{"layer": "parks", "id": 42, "op": "update",
+ "old_bounds": {"min_lon": 2.3, "min_lat": 48.8, "max_lon": 2.4, "max_lat": 48.9}}
+```
+
+`id` is a number for an integer id column (or a domain over one) and a
+string for any other type (`"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"`), the
+id's [key](#feature-ids), or `null`; it is looked up as the layer's id column
+needs ([Feature ids](#feature-ids)). `old_bounds`, on
+updates and deletes, is where the row was, which is redrawn (or cleared) too.
+A plain `layer:id` payload works as well, the id being everything after the
+first `:`.
+
 #### After a lost connection
 
 PostgreSQL doesn't keep notifications for a listener that isn't connected, so
@@ -406,7 +423,7 @@ Turns on the [admin API](admin-api.md) of `serve`, which adds, replaces and remo
 | `schema` | string | no | Database schema (default: `"public"`) |
 | `table` | string | yes | Source table name |
 | `geometry_column` | string | no | Geometry column (default: `"geom"`) |
-| `id_column` | string | no | Feature ID column |
+| `id_column` | string | no | Feature ID column (default `"id"`), of any type. A `smallint`, `integer` or `bigint` id (or a domain over one) is the MVT feature id itself; any other (uuid, text, numeric, …) gets a 53-bit hash of its text. See [Feature ids](#feature-ids) |
 | `srid` | int | no | SRID of geometries stored without one (SRID 0, as `shp2pgsql` without `-s` or an OGR_FDW source with no recognized projection leaves them). Geometries with an SRID are always transformed from their own, whatever this says. Pass the same value as the trigger's second argument (see `sql/setup_notify.sql`). `tilefeed validate` reports SRID-0 geometries on a layer without it |
 | `properties` | string[] | no | Properties to include in tiles. Omit it to include every column except geometry and geography columns |
 | `filter` | string | no | SQL WHERE clause to filter features |
@@ -417,7 +434,7 @@ Turns on the [admin API](admin-api.md) of `serve`, which adds, replaces and remo
 | `generate_boundary_lines` | bool | no | Generate `{name}_boundary` polyline layer |
 | `min_zoom` | int | no | Lowest zoom the layer appears at (default: the source's `min_zoom`) |
 | `max_zoom` | int | no | Highest zoom the layer appears at (default: the source's `max_zoom`) |
-| `drop_rate` | float | no | Native encoding: points thin out below the base zoom at this rate, as Tippecanoe's `-r` (default: `[sources.tippecanoe] drop_rate`, else 2.5). `1` or `0` keeps every point. See [Low-zoom thinning](#low-zoom-thinning) |
+| `drop_rate` | float | no | Native encoding: points thin out below the base zoom at this rate, as Tippecanoe's `-r` (default: `[sources.tippecanoe] drop_rate`, else 2.5). `1` or `0` keeps every point, as `gdal` sources always do. See [Low-zoom thinning](#low-zoom-thinning) |
 | `reduce_low_zooms` | bool | no | Native encoding: below the base zoom, drop lines and polygons under one tile unit and simplify the rest to tile resolution (default: `true`) |
 
 #### Per-layer zoom range
@@ -466,6 +483,86 @@ All generation backends honour it:
 Incremental updates only re-encode tiles inside the changed layer's range, and a
 re-encoded tile only contains the layers whose range covers its zoom. The TileJSON
 endpoint reports each layer's range as `minzoom`/`maxzoom` in `vector_layers`.
+
+#### Feature ids
+
+Every feature in a tile has an MVT id, taken from the layer's `id_column`,
+which may be of any type:
+
+- **`smallint`, `integer`, `bigint`** (and domains over them, or over such a
+  domain, at any depth): the id is the value, exactly as in every earlier
+  version (a negative one as its 64-bit two's complement).
+- **Any other type** (uuid, text, varchar, numeric, …): the id is the low 53
+  bits of `hashtextextended(key, 0)` of the id's key (below), computed in
+  PostgreSQL, so every
+  backend (native, memory, on demand, Tippecanoe and GDAL through the
+  GeoJSON export), every update and every PostgreSQL version give a row the
+  same id, and a client that keeps ids in a double (JavaScript, MapLibre's
+  `feature-state`) sees them exactly. Two different ids can share a hash:
+  among n rows the chance that any two do is about n²/2⁵⁴, one in 18,000 for a
+  million rows. MVT ids are only hints for clients, so such a pair is drawn
+  correctly, with its own geometry and properties; it would only share
+  feature state in a client that keys state by id. Use a property (or
+  `promoteId`) when a client must tell every feature apart for certain.
+  Point thinning uses the same hash, so it is unchanged by the id type.
+
+An id's **key** is its text, the same in every session, so that a
+notification written under one session's settings finds its row in
+tilefeed's, and the hash doesn't change with them:
+
+| Type (or a domain over it) | Key | Example |
+|---|---|---|
+| `date`, `timestamp` | `to_jsonb(id) #>> '{}'`: ISO 8601, whatever the `DateStyle` | `2024-02-03`, `2024-02-03T04:05:06.5` |
+| `timestamptz` | `to_jsonb(id AT TIME ZONE 'UTC') #>> '{}'`: at UTC, without an offset, whatever the `TimeZone` | `2024-02-03T04:05:06.5` |
+| any other | `id::text` | `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`, `1.50`, `04:05:06.5` |
+
+The text of most types is the same in every session already (uuid, text,
+numeric, `time`, `timetz`). That of `real`, `double precision`
+(`extra_float_digits`), `interval` (`IntervalStyle`), `money`
+(`lc_monetary`) and `bytea` (`bytea_output`) is not, and they have no key
+of their own: an update written by a session with another setting than
+tilefeed's misses its row, and their MVT ids change with tilefeed's
+settings. `tilefeed validate` reports such an id column; use an integer,
+uuid or text id instead.
+
+A row whose id is NULL is drawn with id 0, as before. It can't be looked up
+by id, so its insert or update is drawn when its tiles are redrawn for
+another reason (a neighbour's change, a regeneration); its delete, and a
+move away, clear its old place, since the notification carries the old
+bounds. Rows sharing an id are each drawn, and a notification of that id
+redraws every one of them where it is now.
+
+Incremental updates find a changed row by the id its notification gives:
+
+- An integer column is looked up as before, `id = ANY($1::bigint[])`; an id
+  that isn't an integer is ignored, with a warning.
+- Any other type is compared in the column's own type (each id text cast to
+  it, as `format_type` names it with the column's modifier), so the
+  column's index is used and another spelling of the same value finds the
+  row: an upper-case uuid, or `1.5` for a numeric `1.50`. A `timestamptz`
+  id is read at UTC, unless it ends in an offset (`2024-02-03 04:05:06+05:30`,
+  `…Z`). An id the type
+  rejects (a malformed uuid, or one a domain's `CHECK` refuses) is ignored
+  with a warning, without holding up the rest of its batch; whether it does
+  is decided by casting each id alone. Any other error of the lookup (a
+  `filter` dividing by zero on the changed row) fails the batch, which is
+  retried, as for integer ids. A type without an `=`
+  operator (`json`) is compared as text, which no index answers.
+
+The notify function of [`sql/setup_notify.sql`](../sql/setup_notify.sql)
+sends an integer id as a JSON number, unchanged (a domain over an integer
+too, through domains over domains: an earlier tilefeed reads it as it always
+did), and any other as a JSON string of its key, which survives quotes,
+backslashes and any Unicode. A
+table whose id isn't an integer needs this version of the function: the one
+before kept the id in a `BIGINT` and failed every write of such a row
+(`tilefeed validate` reports a trigger running it). The id text counts
+towards PostgreSQL's 8000-byte limit on a notification's payload, so a write
+with a text id of several kilobytes fails in the trigger.
+
+A build's work file records the kind of ids each layer was drawn with, so
+`generate --resume` never mixes them: after an id column changes between an
+integer and another type, it starts over.
 
 ### `[[sources.layers.property_rules]]`
 
@@ -565,12 +662,21 @@ above it every feature is kept, unchanged.
 
 - **Points** (and label points) are kept with probability `drop_rate^-(base - z)`:
   with the default 2.5, 40% one zoom below the base, 16% two below, and so on. The
-  choice is a hash of the feature id (any type: integer, uuid or text), made in
-  PostgreSQL, so the dropped rows are never transferred. Full generation,
-  on-demand renders and incremental updates keep the same points, a point kept at
-  one zoom is kept at every deeper one, and an edit never changes which other
-  points are kept. It assumes ids are unique: rows sharing an id are kept or
-  dropped together. Points without an id are always kept.
+  choice is a hash of the feature id (any type: integer, uuid or text; the
+  one non-integer ids take as their [MVT id](#feature-ids)), made in
+  PostgreSQL, so the dropped rows are never transferred. It assumes ids are
+  unique: rows sharing an id are kept or dropped together. Points without an id
+  are always kept.
+- **Every tile keeps its first point**, as Tippecanoe keeps the first feature of
+  each tile: the first in Tippecanoe's order, the quadkey of its position (west
+  before east, then north before south, at every level), and of the label points,
+  the first lying in the tile. So a tile with points always draws one, and a source
+  of a handful of points shows them at every zoom much as Tippecanoe draws them:
+  each alone in its tile from the zoom where they part.
+- Full generation, on-demand renders and incremental updates keep the same points,
+  and a point kept at one zoom is kept at every deeper one. An edit changes which
+  other points are kept only where it changes a tile's first point, in tiles that
+  hold the edited point, which the update redraws.
 - **Lines and polygons**, part by part for multi-geometries: a part whose bounding
   box is under one tile unit (1/4096 of the tile) both wide and tall is dropped,
   and the rest are simplified with Douglas-Peucker to one tile unit, unless the
@@ -579,7 +685,7 @@ above it every feature is kept, unchanged.
   identically in each and their shared edges line up. Tippecanoe merges tiny
   polygons into representative squares instead, so its lowest zooms are somewhat
   smaller.
-- A tile whose features were all thinned away isn't stored, but generation still
+- A tile whose features were all reduced away isn't stored, but generation still
   descends into it, so the features appear again at the deeper zooms.
 
 The base zoom never exceeds the layer's own `max_zoom`: a layer always draws every
@@ -587,6 +693,18 @@ feature at its deepest zoom.
 
 `drop_rate = 1` keeps every point; `reduce_low_zooms = false` keeps every line and
 polygon unsimplified.
+
+**Updates of Tippecanoe and GDAL sources.** Their files are drawn by Tippecanoe or
+GDAL, and an incremental update redraws the tiles it touches with the native
+encoder. In a `tippecanoe` source it thins as above, with the source's
+`drop_rate` and `base_zoom`: a redrawn tile keeps the first point Tippecanoe keeps,
+but beyond it Tippecanoe picks every n-th point of the whole layer in its order
+and tilefeed points by id, so the other points kept below the base zoom can differ
+from those in the tiles around it. GDAL keeps every point at every zoom, so a
+`gdal` source is never thinned. Both draw features near a tile's edge into the
+neighbouring tiles' buffers too (`[sources.tippecanoe] buffer`, GDAL's 80 units of
+4096): an update redraws those tiles as well, so a moved or deleted feature leaves
+no copy behind. The native encoder draws no buffer of points.
 
 ### Memory
 
