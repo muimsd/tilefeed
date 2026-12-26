@@ -1039,7 +1039,7 @@ impl Held {
 }
 
 /// Regenerate source `name` once in its worker after a reconnect, holding
-/// the slot `_turn`. Tiles are served from the current file meanwhile; the
+/// the slot `turn` until the swap. Tiles are served from the current file meanwhile; the
 /// updates that arrive are held ([`Held`]) and go into `retry`, for the
 /// worker to apply over the regenerated tiles once they are swapped in.
 /// Nothing is swapped in if the store's contents were replaced meanwhile
@@ -1064,7 +1064,7 @@ async fn regenerate(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Job>,
     stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
     retry: &mut Vec<UpdateEvent>,
-    _turn: tokio::sync::OwnedSemaphorePermit,
+    turn: tokio::sync::OwnedSemaphorePermit,
 ) {
     let m = metrics();
     let Some(source) = registry.get(name) else {
@@ -1118,12 +1118,20 @@ async fn regenerate(
         return;
     };
     // Replaced or removed meanwhile: nothing to swap into. A successor
-    // gets the held updates (it may serve a file they change).
+    // gets the held updates (it may serve a file they change), or catches
+    // up itself if they were let go.
     let current = registry.get(name).filter(|_| open);
-    if current.as_ref().is_none_or(|s| s.version != source.version) {
+    if current
+        .as_ref()
+        .map_or(true, |s| s.version != source.version)
+    {
         crate::filewatch::remove_scratch(&source.config, &scratch, false);
-        if current.is_some() && !held.overflowed {
+        drop(turn);
+        if current.is_some() {
             retry.append(&mut held.events);
+            if held.overflowed || held.again {
+                start_catch_up(shared, registry, name, catchup).await;
+            }
         }
         return;
     }
@@ -1131,6 +1139,8 @@ async fn regenerate(
         Ok(()) => swap_in(&source, &scratch, replacements).await,
         Err(e) => Err(e),
     };
+    // The next source may regenerate while this one publishes.
+    drop(turn);
     // The journal goes only with a finished build: one killed in the
     // scratch (an OOM, say) steps the next attempt down.
     crate::filewatch::remove_scratch(&source.config, &scratch, matches!(swapped, Ok(true)));
