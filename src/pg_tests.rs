@@ -7665,8 +7665,8 @@ properties = ["name"]
 // Ids the same in every session
 // ---------------------------------------------------------------------------
 
-/// Switch `db`'s tilefeed connections to a role whose sessions write dates
-/// day first, in Auckland's time zone, with SQL-standard intervals, unlike
+/// Switch `db`'s tilefeed connections to a role whose sessions read and
+/// write dates month first, in Auckland's time zone, with SQL-standard intervals, unlike
 /// the test's own (`writer_session`), and let it read `schema`.
 async fn as_other_session(db: &mut TestDb, schema: &str) {
     const ROLE: &str = "tilefeed_other_session";
@@ -7680,7 +7680,7 @@ async fn as_other_session(db: &mut TestDb, schema: &str) {
                      CREATE ROLE {ROLE} LOGIN PASSWORD '{PASSWORD}';
                  END IF;
              END $$;
-             ALTER ROLE {ROLE} SET DateStyle = 'SQL, DMY';
+             ALTER ROLE {ROLE} SET DateStyle = 'SQL, MDY';
              ALTER ROLE {ROLE} SET TimeZone = 'Pacific/Auckland';
              ALTER ROLE {ROLE} SET IntervalStyle = 'sql_standard';
              COMMIT;
@@ -7706,7 +7706,7 @@ async fn as_other_session(db: &mut TestDb, schema: &str) {
         .unwrap();
     assert_eq!(
         (row.get::<_, String>(0), row.get::<_, String>(1)),
-        ("SQL, DMY".to_string(), "Pacific/Auckland".to_string())
+        ("SQL, MDY".to_string(), "Pacific/Auckland".to_string())
     );
 }
 
@@ -7757,8 +7757,8 @@ async fn date_ids_are_the_same_in_every_session() {
         "date",
         "date",
         "",
-        // 2024-02-03 is 03.02.2024 to the writer, and 3 Feb to tilefeed
-        // only read day first.
+        // 2024-02-03 is 03.02.2024 to the writer, which tilefeed, month
+        // first, would read as 2 March.
         ["2024-02-03", "1999-12-31", "2024-11-05"],
         "2024-02-03 00:00:00",
     )
