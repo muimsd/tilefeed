@@ -270,40 +270,38 @@ pub fn spawn(
 
 /// How many times a regeneration is redone because an incremental update
 /// committed while it ran (and would be lost by the swap).
-const MAX_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_ATTEMPTS: u32 = 3;
 
 /// Generate `source` into a scratch file next to its MBTiles and swap the
-/// result in through the open store.
-async fn regenerate(
+/// result in through the open store. Updates that keep landing make the
+/// last attempt swap in anyway, but never over a catch-up's writes after a
+/// reconnect (newer than what it read): then it fails, and is retried with
+/// the usual backoff, reading the database afresh.
+pub(crate) async fn regenerate(
     config: &AppConfig,
     reader: &PostgisReader,
     source: &SourceConfig,
     store: &Mutex<MbtilesStore>,
 ) -> Result<()> {
     let scratch = format!("{}.regen", source.mbtiles_path);
-    let mut target = source.clone();
-    target.mbtiles_path = scratch.clone();
-    // What an earlier regeneration's build left (never resumed: the files
-    // changed since) goes before and after.
-    let clean = || {
-        crate::mbtiles::MbtilesStore::remove_files(&scratch);
-        crate::memory::remove_build_work(&target);
+    let Some(lock) = lock_scratch(&scratch)? else {
+        anyhow::bail!("another tilefeed process is regenerating into {scratch}");
     };
-    clean();
 
     let mut attempt = 1;
+    // Built, but not swapped in over a catch-up.
+    let mut refused = false;
     let result = loop {
-        let before = store.lock().await.commit_count();
-        if let Err(e) = crate::generator::generate_source(
-            &target,
-            reader,
-            config.tippecanoe_bin.as_deref(),
-            config.ogr2ogr_bin.as_deref(),
-        )
-        .await
-        {
+        let (before, catch_ups) = {
+            let store = store.lock().await;
+            (store.commit_count(), store.catch_up_writes())
+        };
+        let started = std::time::Instant::now();
+        if let Err(e) = generate_into(config, reader, source, &scratch, &lock).await {
             break Err(e);
         }
+        #[cfg(test)]
+        crate::updater::test::at_flush(&format!("watch:{}", source.name)).await;
         let store = store.lock().await;
         if store.commit_count() != before {
             if attempt < MAX_ATTEMPTS {
@@ -314,6 +312,16 @@ async fn regenerate(
                 );
                 continue;
             }
+            if store.catch_up_writes() != catch_ups {
+                // A catch-up after a reconnect wrote what this attempt read
+                // before: swapping it in would take that back, and the
+                // caught-up source would never look again.
+                refused = true;
+                break Err(anyhow::anyhow!(
+                    "a catch-up after a reconnect wrote to it while it regenerated; \
+                     not swapping in tiles read before that"
+                ));
+            }
             warn!(
                 "Source '{}': updates kept landing during regeneration; \
                  swapping in the last one, which may miss the most recent",
@@ -322,17 +330,111 @@ async fn regenerate(
         }
         // Copying a large file takes a while; keep it off the async workers
         // (tile reads wait on this store's lock either way).
-        break blocking(|| store.replace_contents_from(&scratch))
+        let swapped = blocking(|| store.replace_contents_from(&scratch))
             .with_context(|| format!("Failed to swap in {}", scratch));
+        if swapped.is_ok() {
+            // A catch-up asked for before this started is covered by it.
+            store.note_replacement_read_since(started);
+        }
+        break swapped;
     };
 
-    clean();
+    // The journal goes only with a finished build: one that crashed steps
+    // the next down.
+    remove_scratch(source, &scratch, result.is_ok() || refused);
     result
+}
+
+/// Generate `source` into `scratch` (a file beside its MBTiles, never the
+/// one served) with its own backend, for swapping in with
+/// [`MbtilesStore::replace_contents_from`]. Whatever an earlier generation
+/// left there is removed first, never resumed (the data changed since),
+/// except a memory build's crash journal, so a build that was killed steps
+/// the next one down.
+pub(crate) async fn generate_into(
+    config: &AppConfig,
+    reader: &PostgisReader,
+    source: &SourceConfig,
+    scratch: &str,
+    _lock: &ScratchLock,
+) -> Result<()> {
+    remove_scratch(source, scratch, false);
+    let mut target = source.clone();
+    target.mbtiles_path = scratch.to_string();
+    crate::generator::generate_source(
+        &target,
+        reader,
+        config.tippecanoe_bin.as_deref(),
+        config.ogr2ogr_bin.as_deref(),
+    )
+    .await
+}
+
+/// A regeneration's hold on its scratch file (an flock on `<scratch>.lock`),
+/// for its whole generate-and-swap: another tilefeed process serving the
+/// same config uses the same stable name, and must neither remove nor
+/// generate into it meanwhile. Only a holder removes or writes the scratch.
+pub(crate) struct ScratchLock(#[allow(dead_code)] crate::memory::crash::OsLock);
+
+/// The hold on `scratch`, `None` while another process has it.
+pub(crate) fn lock_scratch(scratch: &str) -> Result<Option<ScratchLock>> {
+    Ok(
+        crate::memory::crash::OsLock::try_acquire(std::path::Path::new(scratch))
+            .with_context(|| format!("Failed to lock {scratch}"))?
+            .map(ScratchLock),
+    )
+}
+
+/// Remove `scratch` and what a build into it left: its work file, and with
+/// `journal` its crash journal too.
+pub(crate) fn remove_scratch(source: &SourceConfig, scratch: &str, journal: bool) {
+    let mut target = source.clone();
+    target.mbtiles_path = scratch.to_string();
+    crate::mbtiles::MbtilesStore::remove_files(scratch);
+    if journal {
+        crate::memory::remove_build_work(&target);
+    } else {
+        crate::memory::remove_build_work_file(&target);
+    }
+}
+
+/// At startup: remove the scratch files a regeneration of `source` left
+/// when the process died (`.regen` for watched files, `.catchup` after a
+/// reconnect), keeping crash journals. One another process has open is left.
+pub(crate) fn remove_stale_scratch(source: &SourceConfig) {
+    for scratch in [
+        format!("{}.regen", source.mbtiles_path),
+        crate::updater::catchup_scratch(source),
+    ] {
+        let Ok(Some(_lock)) = lock_scratch(&scratch) else {
+            info!(
+                "Source '{}': leaving {}, which another process is regenerating into",
+                source.name, scratch
+            );
+            continue;
+        };
+        if !std::path::Path::new(&scratch).exists() {
+            remove_scratch(source, &scratch, false);
+            continue;
+        }
+        if MbtilesStore::open_elsewhere(&scratch) {
+            info!(
+                "Source '{}': leaving {}, which another process has open",
+                source.name, scratch
+            );
+            continue;
+        }
+        info!(
+            "Source '{}': removing {}, left by a regeneration that didn't finish",
+            source.name, scratch
+        );
+        remove_scratch(source, &scratch, false);
+    }
 }
 
 /// Run blocking work in place, letting the runtime move other tasks off
 /// this worker when it can (a multi-threaded runtime, as the binary uses).
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
@@ -412,6 +514,73 @@ mod tests {
         let sig = signature(&paths);
         std::fs::write(&missing, b"5").unwrap();
         assert_ne!(signature(&paths), sig);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A regeneration's scratch files (a catch-up's `.catchup`, a watched
+    /// file's `.regen`) have one stable name per source, and what one left
+    /// when the process died goes at the next start, or before the next
+    /// attempt, except the memory build's crash journal: a build killed
+    /// there (an OOM, say) steps the next attempt down.
+    #[test]
+    fn scratch_files_go_but_their_crash_journals_stay() {
+        let dir = temp_dir("scratch");
+        let source: SourceConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                &format!(
+                    r#"
+name = "fw_scratch"
+mbtiles_path = "{}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+generation_backend = "memory"
+
+[[layers]]
+name = "parks"
+table = "parks"
+"#,
+                    dir.display()
+                ),
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        let catchup = crate::updater::catchup_scratch(&source);
+        assert_eq!(
+            catchup,
+            crate::updater::catchup_scratch(&source),
+            "one name per source"
+        );
+        let leave = |scratch: &str| {
+            MbtilesStore::create(scratch).unwrap();
+            let work = format!("{scratch}.build");
+            std::fs::write(&work, b"work").unwrap();
+            std::fs::write(format!("{work}.json"), b"{}").unwrap();
+        };
+        let left = |scratch: &str| {
+            [
+                scratch.to_string(),
+                format!("{scratch}.build"),
+                format!("{scratch}.build.json"),
+            ]
+            .map(|p| std::path::Path::new(&p).exists())
+        };
+        let regen = format!("{}.regen", source.mbtiles_path);
+        for scratch in [&catchup, &regen] {
+            leave(scratch);
+        }
+        remove_stale_scratch(&source);
+        for scratch in [&catchup, &regen] {
+            assert_eq!(left(scratch), [false, false, true], "{scratch}");
+        }
+        // Before an attempt, as at startup; after a finished one, all of it.
+        leave(&catchup);
+        remove_scratch(&source, &catchup, false);
+        assert_eq!(left(&catchup), [false, false, true]);
+        remove_scratch(&source, &catchup, true);
+        assert_eq!(left(&catchup), [false, false, false]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

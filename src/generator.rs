@@ -313,11 +313,110 @@ async fn export_all_layers(
 }
 
 /// Clean up temp files
-async fn cleanup_temp(geojson_files: &[ExportedLayer], temp_dir: &std::path::Path) {
-    for layer in geojson_files {
-        let _ = tokio::fs::remove_file(&layer.path).await;
+/// A directory of its own for one generation's GeoJSON exports, removed
+/// with everything in it when dropped: after the generation, and also when
+/// it fails or is cancelled. Two generations of one source running at once
+/// (a watched file's and a catch-up's) never share one.
+struct ExportDir(std::path::PathBuf);
+
+impl ExportDir {
+    async fn create(source: &str) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        remove_stale_exports(source);
+        let dir = std::env::temp_dir().join(format!(
+            "tilefeed-export-{source}-{}-{}-{}",
+            std::process::id(),
+            run_token(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        tokio::fs::create_dir_all(&dir).await?;
+        Ok(Self(dir))
     }
-    let _ = tokio::fs::remove_dir(temp_dir).await;
+}
+
+impl Drop for ExportDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// This process's run, fixed once: when it started, in nanoseconds since
+/// the epoch. Export directories carry it beside the pid, since a pid alone
+/// doesn't tell runs apart: in a container tilefeed is PID 1 every time,
+/// and a restarted container keeps its `/tmp`.
+fn run_token() -> u64 {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    })
+}
+
+/// Remove the export directories of `source` (`{pid}-{run}-{n}`) that a
+/// process no longer running left (killed, out of memory: `Drop` never
+/// ran): one whose pid isn't running, or is this process's but whose run
+/// isn't (an earlier run under the same pid, as PID 1 in a restarted
+/// container). This run's own, and those of any other process still
+/// running (another tilefeed on the same machine), are left alone. Called
+/// before each export and at startup.
+pub(crate) fn remove_stale_exports(source: &str) {
+    let prefix = format!("tilefeed-export-{source}-");
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(rest) = file_name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        // `{pid}-{run}-{n}`, three numbers only: a longer source name that
+        // starts with this one (`a` and `a-b`, `a-1`) has more parts.
+        let parts: Vec<&str> = rest.split('-').collect();
+        let [pid, run, n] = parts[..] else {
+            continue;
+        };
+        let (Ok(pid), Ok(run), Ok(_)) = (pid.parse::<u32>(), run.parse::<u64>(), n.parse::<u64>())
+        else {
+            continue;
+        };
+        let stale = if pid == std::process::id() {
+            run != run_token()
+        } else {
+            !process_running(pid)
+        };
+        if !stale {
+            continue;
+        }
+        if std::fs::remove_dir_all(entry.path()).is_ok() {
+            info!(
+                "Removed {}, GeoJSON exports left by a tilefeed process that is gone",
+                entry.path().display()
+            );
+        }
+    }
+}
+
+/// Whether a process `pid` exists (when unsure, yes).
+fn process_running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        if pid <= 0 {
+            return true;
+        }
+        // Signal 0 only checks: EPERM means it exists under another user.
+        // SAFETY: kill(2) with signal 0 sends nothing.
+        let r = unsafe { libc::kill(pid, 0) };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,13 +428,14 @@ pub(crate) async fn generate_with_tippecanoe(
     reader: &PostgisReader,
     tippecanoe_bin: Option<&str>,
 ) -> Result<()> {
-    let temp_dir = std::env::temp_dir().join(format!("tilefeed-export-{}", source.name));
-    tokio::fs::create_dir_all(&temp_dir).await?;
-
-    let geojson_files = export_all_layers(source, reader, &temp_dir, true).await?;
+    let temp_dir = ExportDir::create(&source.name).await?;
+    let geojson_files = export_all_layers(source, reader, &temp_dir.0, true).await?;
 
     let bin = tippecanoe_bin.unwrap_or("tippecanoe");
     let mut cmd = tokio::process::Command::new(bin);
+    // A generation dropped before it finishes (shutdown, a catch-up given
+    // up) must not leave Tippecanoe writing its output.
+    cmd.kill_on_drop(true);
     cmd.arg("-o").arg(&source.mbtiles_path);
     cmd.arg("--force");
     cmd.arg("--minimum-zoom").arg(source.min_zoom.to_string());
@@ -422,7 +522,6 @@ pub(crate) async fn generate_with_tippecanoe(
         source.name, source.mbtiles_path
     );
 
-    cleanup_temp(&geojson_files, &temp_dir).await;
     Ok(())
 }
 
@@ -435,10 +534,8 @@ async fn generate_with_gdal(
     reader: &PostgisReader,
     ogr2ogr_bin: Option<&str>,
 ) -> Result<()> {
-    let temp_dir = std::env::temp_dir().join(format!("tilefeed-export-{}", source.name));
-    tokio::fs::create_dir_all(&temp_dir).await?;
-
-    let geojson_files = export_all_layers(source, reader, &temp_dir, false).await?;
+    let temp_dir = ExportDir::create(&source.name).await?;
+    let geojson_files = export_all_layers(source, reader, &temp_dir.0, false).await?;
 
     // GDAL's ogr2ogr can write MBTiles directly from GeoJSON inputs
     // We merge all layers into a single MBTiles using ogr2ogr
@@ -451,6 +548,7 @@ async fn generate_with_gdal(
         let layer_name = &exported.name;
         let bin = ogr2ogr_bin.unwrap_or("ogr2ogr");
         let mut cmd = tokio::process::Command::new(bin);
+        cmd.kill_on_drop(true);
 
         if i == 0 {
             // First layer: create the MBTiles
@@ -502,7 +600,6 @@ async fn generate_with_gdal(
         source.name, source.mbtiles_path
     );
 
-    cleanup_temp(&geojson_files, &temp_dir).await;
     Ok(())
 }
 
@@ -691,6 +788,64 @@ pub(crate) async fn any_layer_has_features(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Export directories a killed process left go before the next export
+    /// (and at startup); a live process's, this one's, and another
+    /// source's stay.
+    #[cfg(unix)]
+    #[test]
+    fn exports_left_by_a_dead_process_are_removed() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let tmp = std::env::temp_dir();
+        let dir = |name: String| {
+            let d = tmp.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("parks.geojson"), b"{}").unwrap();
+            d
+        };
+        let me = std::process::id();
+        let run = run_token();
+        let gone = dir(format!("tilefeed-export-gen_stale-{dead}-{run}-0"));
+        let mine = dir(format!("tilefeed-export-gen_stale-{me}-{run}-7"));
+        // This pid, an earlier run (PID 1 in a restarted container).
+        let earlier = dir(format!("tilefeed-export-gen_stale-{me}-{}-7", run - 1));
+        // pid 1 always runs (and belongs to another user)
+        let live = dir("tilefeed-export-gen_stale-1-5-0".to_string());
+        let other = dir(format!("tilefeed-export-gen_stale-b-{dead}-{run}-0"));
+        let numbered = dir(format!("tilefeed-export-gen_stale-2-{dead}-{run}-0"));
+        remove_stale_exports("gen_stale");
+        assert!(!gone.exists(), "a dead process's exports stay");
+        assert!(
+            !earlier.exists(),
+            "an earlier run under this pid kept its exports"
+        );
+        assert!(mine.exists(), "this run's exports removed");
+        assert!(live.exists(), "a running process's exports removed");
+        assert!(
+            other.exists() && numbered.exists(),
+            "another source's removed"
+        );
+        for d in [mine, live, other, numbered] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    /// An export directory carries this process's pid and run, so a later
+    /// run under the same pid takes it for an earlier one's.
+    #[tokio::test]
+    async fn an_export_dir_names_this_run() {
+        let dir = ExportDir::create("gen_run").await.unwrap();
+        let name = dir.0.file_name().unwrap().to_str().unwrap().to_string();
+        let rest = name.strip_prefix("tilefeed-export-gen_run-").unwrap();
+        let parts: Vec<&str> = rest.split('-').collect();
+        assert_eq!(parts.len(), 3, "{name}");
+        assert_eq!(parts[0], std::process::id().to_string(), "{name}");
+        assert_eq!(parts[1], run_token().to_string(), "{name}");
+        remove_stale_exports("gen_run");
+        assert!(dir.0.exists(), "this run's own export removed");
+    }
+
     use crate::config::*;
 
     fn sample_source(backend: GenerationBackend) -> SourceConfig {

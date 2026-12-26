@@ -534,7 +534,11 @@ One connection, to `[updates] listen_database` (keys default to
 source's `channel` (default `[updates] channel`, itself `tile_update` by
 default). It LISTENs on a channel when the first source using it appears and
 UNLISTENs when the last one goes; after a lost connection it reconnects with
-backoff and LISTENs on all of them again.
+backoff, LISTENs on all of them again, and then brings every source up to
+date, since what was written meanwhile was never announced: on-demand sources
+drop their rendered tiles (and widen `bounds` to the data), sources serving a
+file have their stored tiles redrawn. That includes sources PUT while it was
+down. See [After a lost connection](configuration.md#after-a-lost-connection).
 
 A notification goes to every source on its channel that has its layer name
 (the trigger's first argument), so tenants can use the same layer names as

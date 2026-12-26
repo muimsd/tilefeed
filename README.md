@@ -60,7 +60,7 @@ Full generation exports PostGIS layers through one of four backends (Tippecanoe,
 - CLI tools: `inspect`, `validate`, `diff` for MBTiles diagnostics
 - Docker support with multi-stage build
 - `--skip-generate` for fast restarts: serve an existing MBTiles without rebuilding, PostGIS, or Tippecanoe
-- Auto-reconnect on PostgreSQL connection loss with exponential backoff
+- Auto-reconnect on PostgreSQL connection loss with exponential backoff, then a catch-up of every source for the changes no notification announced meanwhile
 - WAL mode for concurrent MBTiles reads during writes
 
 ## Installation
@@ -313,6 +313,8 @@ codes and errors.
 5. Tiles are regenerated and written into the source's MBTiles, and exactly those tiles are dropped from the server's tile cache
 6. MBTiles artifact is published if `publish_on_update = true`
 7. Webhook and SSE consumers are notified with affected zooms, tile counts, `max_zoom` for overzoom awareness, and the changed `areas`; SSE clients that subscribed with a viewport only hear about changes inside it
+
+Notifications sent while the LISTEN connection is down are lost, so after reconnecting tilefeed brings every source up to date: on-demand sources drop what they rendered, generated sources are regenerated and swapped in while their current tiles are served (updates made meanwhile held and applied on top), and admin sources serving a file have their stored tiles redrawn. No restart needed; see [After a lost connection](docs/configuration.md#after-a-lost-connection).
 
 ## Support
 

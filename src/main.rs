@@ -240,6 +240,8 @@ async fn main() -> Result<()> {
             if cli.command.generates() || cli.command.watches() {
                 for source in &app_config.sources {
                     memory::remove_stale_work(source, resume);
+                    filewatch::remove_stale_scratch(source);
+                    generator::remove_stale_exports(&source.name);
                 }
             }
             let start = memory::Start {
@@ -447,6 +449,9 @@ async fn generate_all_sources(
 
         generator::record_generation(&source.name, start, &result);
         result?;
+        // Generated from the database as it is now: a catch-up an earlier
+        // run left unfinished is done.
+        updater::clear_pending_catchup(source);
 
         let duration_ms = start.elapsed().as_millis() as u64;
         let _ = event_tx.send(events::TileEvent::GenerateComplete {

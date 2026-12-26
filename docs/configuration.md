@@ -202,6 +202,87 @@ sslrootcert = "/etc/ssl/certs/provider-ca.pem"
 | `low_zoom_max` | int | 4 | [`memory`](memory-backend.md#live-updates) sources re-render zooms up to this one at most once per `low_zoom_debounce_ms` |
 | `low_zoom_debounce_ms` | int | 2000 | How long those low-zoom re-renders collect changes before they run. `0` re-renders them with every batch. |
 
+#### After a lost connection
+
+PostgreSQL doesn't keep notifications for a listener that isn't connected, so
+whatever is written while the LISTEN connection is down (a database restart, a
+failover, a dropped network) is announced to nobody. The listener reconnects
+with backoff, and once it LISTENs on every channel again it brings each source
+up to date, since nothing says what changed in the gap:
+
+- **On-demand sources** drop every tile they rendered, from the render cache
+  file and the [tile cache](serving.md#tile-cache), at once and without a
+  query, so it works against a database that has only just come back. Tiles
+  render afresh on their next request. A running
+  [pre-build](memory-backend.md) writes nothing more and starts over. Then
+  `bounds` widens to the data's current extent (rows added outside it would
+  otherwise never render) in the background, two sources at a time and once
+  per source (a newer reconnect replaces a widening still running), tried 5
+  times with backoff; if it grew, the tile cache is cleared again and
+  clients get another `update_complete` without `areas`.
+- **Sources tilefeed generates** (the config file's) are generated again with
+  their own backend into a scratch file beside the MBTiles
+  (`<mbtiles_path>.catchup`) and swapped into the open file in one
+  transaction, as a [`watch_files`](#watching-source-files) change does.
+  Tiles are served from the current file meanwhile, unchanged: the source's
+  notifications wait until the new tiles are in (each row and old place
+  once), and are then applied over them, 1,000 at a time. A batch of them
+  that still fails after the usual retries isn't dropped: the source catches
+  up again, reading those rows from the database. So a change made during
+  the regeneration is never lost to it. The catch-up is published
+  (`publish_on_generate`) and announced (`generate_complete`) once those
+  updates are in. While updates wait, the log says
+  so every 30 seconds, and `tilefeed_catchup_regenerating` and
+  `tilefeed_catchup_held_updates` show it. Other sources' updates never wait
+  for it. One source regenerates at a time (`memory` and `auto` builds also
+  wait for `[memory]`'s slots and budget); a source waiting for its turn keeps
+  applying its updates, and takes the turn only when it has nothing else to
+  do. If a `watch_files` regeneration replaced the file meanwhile, nothing is
+  swapped in: when that one started reading the database after the
+  reconnect, it already brought the source up to date; otherwise the source
+  regenerates again. Rows let go (below), and a catch-up that starts over
+  (a retry, held updates given up on), move that point to the moment they
+  happened: only a `watch_files` regeneration that started reading after
+  them counts. It also regenerates again, after any source already
+  waiting, if the listener reconnected again, or if more than 10,000 distinct
+  rows changed meanwhile (too many to hold: they are let go, and the next
+  regeneration, which reads them from the database, holds twice as many, up
+  to 160,000). A regeneration that fails is retried with backoff, and after
+  3 failures (Tippecanoe missing under `serve --skip-generate`, say) the
+  source is redrawn as below instead, until the next reconnect tries
+  regenerating again. A shutdown stops a regeneration at once (Tippecanoe and
+  ogr2ogr are killed, a `memory` build is cancelled) and applies the updates
+  it held to the served file; what it left is removed at the next start. A
+  `memory` build killed in the scratch file (out of memory, say) keeps its
+  crash journal, so the next attempt steps down as a startup generation
+  would.
+
+  Two tilefeed processes serving the same config use the same scratch file;
+  a lock beside it (`.catchup.lock`) keeps one from removing or generating
+  into it while the other does, and the second tries again 30 seconds later.
+
+  While a source catches up, `<mbtiles_path>.pending-catchup` is beside its
+  MBTiles, until every held update is applied. A tilefeed stopped or killed before the catch-up ends leaves it,
+  and the next start catches the source up as soon as it LISTENs, also under
+  `serve --skip-generate` and `watch`, which don't generate at startup. A
+  startup generation removes it.
+- **Admin sources serving a file** (which tilefeed never generates) have every
+  stored tile rendered again through the incremental update path, 64 at a time
+  with updates applied in between. A row added during the gap where the file
+  has no tile at all is drawn with that row's next change. Rows of the file
+  that aren't tiles of the source's zooms are passed over (the log counts
+  them), a page that keeps failing is passed over after 3 retries, and a
+  redraw that can't list the stored tiles is started over later. A page
+  rendered for a definition replaced meanwhile is never written: the new
+  definition catches up itself.
+
+The order makes it safe: LISTEN first, then the catch-up, so a change committed
+after the reconnect is either seen by the catch-up or announced and applied
+after it. Sources added through the admin API while nothing listened catch up
+too. When a source is done, `tilefeed_reconnect_refreshes_total` counts it and
+SSE clients and webhooks get an `update_complete` without `areas` (every
+viewport receives it), or a `generate_complete` for a regeneration.
+
 ### `[serve]`
 
 | Field | Type | Default | Description |
@@ -665,4 +746,7 @@ watch_files = ["/data/parcels.gpkg", "/data/roads/"]   # a directory: every file
   for at startup when a source has `watch_files`.
 - An incremental update that lands while a source regenerates would be lost by the
   swap, so the regeneration is redone (up to three times) when one does; an update
-  encoded before a swap and written after it is encoded again.
+  encoded before a swap and written after it is encoded again. The third is
+  swapped in anyway, except over a [catch-up](#after-a-lost-connection) that
+  wrote meanwhile (newer than what it read): then it is retried like a failed
+  one.

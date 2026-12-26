@@ -121,6 +121,26 @@ pub struct MbtilesStore {
     /// incremental update notes it before encoding and doesn't write tiles
     /// encoded before a swap over the regenerated ones.
     replacements: std::cell::Cell<u64>,
+    /// When the generation behind the last swap started reading the
+    /// database, if whoever swapped said ([`Self::note_replacement_read_since`]).
+    replacement_read_since: std::cell::Cell<Option<std::time::Instant>>,
+    /// Writes of a catch-up after a reconnect (a swap, a redraw page, a
+    /// drop), noted before each: a watched file's regeneration that has to
+    /// swap in over commits made meanwhile doesn't, when one of them was a
+    /// catch-up's ([`Self::note_catch_up_write`]).
+    catch_up_writes: std::cell::Cell<u64>,
+}
+
+/// SQL true for a `tiles` row that is a tile of `zooms`: integer
+/// coordinates, in range for its zoom.
+fn listed(zooms: (u8, u8)) -> String {
+    format!(
+        "(typeof(zoom_level) = 'integer' AND typeof(tile_column) = 'integer'
+          AND typeof(tile_row) = 'integer' AND zoom_level BETWEEN {} AND {}
+          AND tile_column BETWEEN 0 AND (1 << zoom_level) - 1
+          AND tile_row BETWEEN 0 AND (1 << zoom_level) - 1)",
+        zooms.0, zooms.1
+    )
 }
 
 impl MbtilesStore {
@@ -205,6 +225,8 @@ impl MbtilesStore {
             conn,
             commits: Default::default(),
             replacements: Default::default(),
+            replacement_read_since: Default::default(),
+            catch_up_writes: Default::default(),
         })
     }
 
@@ -262,6 +284,8 @@ impl MbtilesStore {
             conn,
             commits: Default::default(),
             replacements: Default::default(),
+            replacement_read_since: Default::default(),
+            catch_up_writes: Default::default(),
         })
     }
 
@@ -334,6 +358,8 @@ impl MbtilesStore {
             conn,
             commits: Default::default(),
             replacements: Default::default(),
+            replacement_read_since: Default::default(),
+            catch_up_writes: Default::default(),
         })
     }
 
@@ -681,8 +707,31 @@ impl MbtilesStore {
         let detached = self.conn.execute("DETACH DATABASE regen", []);
         copied?;
         self.replacements.set(self.replacements.get() + 1);
+        self.replacement_read_since.set(None);
         detached?;
         Ok(())
+    }
+
+    /// The contents just swapped in were generated from the database as it
+    /// was at `started` or later.
+    pub fn note_replacement_read_since(&self, started: std::time::Instant) {
+        self.replacement_read_since.set(Some(started));
+    }
+
+    /// When the generation behind the last swap started reading, if known.
+    pub fn replacement_read_since(&self) -> Option<std::time::Instant> {
+        self.replacement_read_since.get()
+    }
+
+    /// A catch-up after a reconnect is about to write: what it writes is
+    /// newer than a regeneration that read the database before it.
+    pub fn note_catch_up_write(&self) {
+        self.catch_up_writes.set(self.catch_up_writes.get() + 1);
+    }
+
+    /// How many catch-up writes were noted ([`Self::note_catch_up_write`]).
+    pub fn catch_up_writes(&self) -> u64 {
+        self.catch_up_writes.get()
     }
 
     /// How many times `replace_contents_from` has swapped in a new file.
@@ -808,6 +857,56 @@ impl MbtilesStore {
         Ok(result)
     }
 
+    /// Up to `limit` stored tiles (XYZ) of zoom `zooms` after `after` (XYZ,
+    /// exclusive; `None` for the first), in a stable order, for walking every
+    /// tile in pages while writes go on. Rows that aren't a tile of those
+    /// zooms (out of range, or not integers: a file written elsewhere) are
+    /// passed over; [`Self::count_tiles_not_listed`] counts them.
+    pub fn tile_coords_after(
+        &self,
+        after: Option<crate::tiles::TileCoord>,
+        zooms: (u8, u8),
+        limit: usize,
+    ) -> Result<Vec<crate::tiles::TileCoord>> {
+        // TMS order: row values compare on the index `(z, column, row)`.
+        let (z, x, tms_y) = match after {
+            Some(t) => (t.z as i64, t.x as i64, (1i64 << t.z) - 1 - t.y as i64),
+            None => (-1, -1, -1),
+        };
+        let sql = format!(
+            "SELECT zoom_level, tile_column, tile_row FROM tiles
+             WHERE (zoom_level, tile_column, tile_row) > (?1, ?2, ?3) AND {}
+             ORDER BY zoom_level, tile_column, tile_row LIMIT ?4",
+            listed(zooms)
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![z, x, tms_y, limit as i64], |row| {
+            let (z, x, tms_y): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            // In range, as the query checked.
+            Ok(crate::tiles::TileCoord {
+                z: z as u8,
+                x: x as u32,
+                y: ((1i64 << z) - 1 - tms_y) as u32,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stored rows [`Self::tile_coords_after`] passes over for `zooms`.
+    pub fn count_tiles_not_listed(&self, zooms: (u8, u8)) -> Result<u64> {
+        let sql = format!(
+            "SELECT count(*) FROM tiles WHERE NOT coalesce({}, 0)",
+            listed(zooms)
+        );
+        let n: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
+        Ok(n as u64)
+    }
+
+    /// Delete every stored tile, returning how many there were.
+    pub fn delete_all_tiles(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM tiles", [])?)
+    }
+
     /// Get raw tile data by TMS coordinates (no y-flip)
     pub fn get_tile_raw_tms(&self, z: u8, x: u32, tms_y: u32) -> Result<Option<Vec<u8>>> {
         // Cached: an export calls this once per tile, and recompiling the SQL
@@ -863,6 +962,43 @@ mod tests {
 
     fn cleanup(path: &str) {
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A file written elsewhere may hold rows that aren't tiles: the listing
+    /// passes over them (decoding one would fail every page after it) and
+    /// counts them, and keeps its order across pages.
+    #[test]
+    fn tile_listing_passes_over_rows_that_are_not_tiles() {
+        let path = temp_mbtiles_path();
+        let store = MbtilesStore::create(&path).unwrap();
+        for (z, x, y) in [(1, 0, 0), (1, 1, 1), (2, 3, 0), (3, 0, 0)] {
+            store.put_tile(z, x, y, b"t").unwrap();
+        }
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO tiles VALUES (300, 0, 0, x'00');
+                 INSERT INTO tiles VALUES (2, 9, 0, x'00');
+                 INSERT INTO tiles VALUES (2, 0, -1, x'00');
+                 INSERT INTO tiles VALUES (2, 0, 99999999999, x'00');
+                 INSERT INTO tiles VALUES ('two', 0, 0, x'00');",
+            )
+            .unwrap();
+        let coord = |z, x, y| crate::tiles::TileCoord { z, x, y };
+        let first = store.tile_coords_after(None, (0, 2), 2).unwrap();
+        assert_eq!(first, [coord(1, 0, 0), coord(1, 1, 1)]);
+        let next = store
+            .tile_coords_after(first.last().copied(), (0, 2), 2)
+            .unwrap();
+        assert_eq!(next, [coord(2, 3, 0)], "zoom 3 is outside the zooms");
+        assert!(store
+            .tile_coords_after(next.last().copied(), (0, 2), 2)
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.count_tiles_not_listed((0, 2)).unwrap(), 6);
+        assert_eq!(store.count_tiles_not_listed((0, 3)).unwrap(), 5);
+        drop(store);
+        MbtilesStore::remove_files(&path);
     }
 
     #[test]
