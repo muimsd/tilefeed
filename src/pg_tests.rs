@@ -2691,6 +2691,70 @@ async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
     assert_eq!(tiles.tiles as usize, native.len());
 }
 
+/// `auto` estimates parts of the data for a Web Mercator column through its
+/// bounding-box test, and for a column without a declared SRID by its share
+/// of the extent.
+#[tokio::test]
+async fn auto_estimates_parts_of_mercator_and_undeclared_columns() {
+    use crate::memory::plan::Estimate;
+    let sql = "CREATE TABLE merc (id int PRIMARY KEY, geom geometry(Point, 3857));
+        INSERT INTO merc SELECT i, ST_Transform(ST_Point((i % 100) * 0.1, 40 + (i / 100) * 0.1, 4326), 3857)
+        FROM generate_series(0, 9999) i;
+        CREATE INDEX ON merc USING gist (geom);
+        CREATE TABLE anysrid (id int PRIMARY KEY, geom geometry);
+        INSERT INTO anysrid SELECT i, ST_Point((i % 100) * 0.1, 40 + (i / 100) * 0.1, 4326)
+        FROM generate_series(0, 9999) i;
+        ANALYZE merc; ANALYZE anysrid;";
+    let sources = r#"
+[[sources]]
+name = "it_au_est"
+mbtiles_path = "{dir}/est.mbtiles"
+min_zoom = 0
+max_zoom = 8
+generation_backend = "auto"
+
+[[sources.layers]]
+name = "merc"
+schema = "it_auto_est"
+table = "merc"
+
+[[sources.layers]]
+name = "anysrid"
+schema = "it_auto_est"
+table = "anysrid"
+"#;
+    let Some(db) = TestDb::new("it_auto_est", sql, sources).await else {
+        return;
+    };
+    let reader = db.reader().await;
+    let source = &db.config.sources[0];
+    let estimate = Estimate::of(source, &reader).await.expect("an estimate");
+    let extent = Bounds {
+        min_lon: 0.0,
+        min_lat: 40.0,
+        max_lon: 9.9,
+        max_lat: 49.9,
+    };
+    let all = estimate
+        .within(source, &reader, extent, &extent)
+        .await
+        .unwrap();
+    let west = Bounds {
+        max_lon: 4.95,
+        ..extent
+    };
+    let half = estimate
+        .within(source, &reader, west, &extent)
+        .await
+        .unwrap();
+    let ratio = half as f64 / all as f64;
+    assert!(
+        all as f64 > estimate.data as f64 * 0.8,
+        "{all} of {estimate:?}"
+    );
+    assert!((0.35..0.65).contains(&ratio), "{half} of {all}");
+}
+
 /// A build that doesn't fit its budget stops loading and fails, leaving the
 /// MBTiles it would have replaced alone; with `fallback = "native"` the
 /// source is generated anyway, with the native backend's tiles.

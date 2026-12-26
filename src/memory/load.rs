@@ -109,7 +109,7 @@ async fn layer_query(
         ));
     }
 
-    let envelope = ENVELOPE;
+    let envelope = "ST_MakeEnvelope($1, $2, $3, $4, 4326)";
     let mut predicate;
     let mut estimate;
     let mut bounds = None;
@@ -198,9 +198,6 @@ async fn layer_query(
         point_keep: point_keep.filter(|_| reads_keep),
     }
 }
-
-/// The bounds of a query, as its parameters.
-const ENVELOPE: &str = "ST_MakeEnvelope($1, $2, $3, $4, 4326)";
 
 fn params(q: &LayerQuery) -> Vec<&(dyn ToSql + Sync)> {
     let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
@@ -456,13 +453,13 @@ async fn planner_estimate(
     // With the bounds as literals: given as parameters, the planner
     // estimates for any bounds at all, a fixed share of the table.
     if let Some(b) = &q.bounds {
-        from_where = from_where.replace(
-            ENVELOPE,
-            &format!(
-                "ST_MakeEnvelope({:?}, {:?}, {:?}, {:?}, 4326)",
-                b.min_lon, b.min_lat, b.max_lon, b.max_lat
-            ),
-        );
+        // $1..$4 only (the keep fraction, $5, isn't in it).
+        for (i, v) in [b.min_lon, b.min_lat, b.max_lon, b.max_lat]
+            .iter()
+            .enumerate()
+        {
+            from_where = from_where.replace(&format!("${}", i + 1), &format!("({v:?})::float8"));
+        }
     }
     let row = client
         .query_one(&format!("EXPLAIN (FORMAT JSON) SELECT 1 {from_where}"), &[])
