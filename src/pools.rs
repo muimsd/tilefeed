@@ -224,7 +224,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&plain, &timed));
         assert!(!Arc::ptr_eq(&named, &timed));
         // Without a password (trust authentication), as JIT is the point.
-        let trusted = || db("carol", &String::new());
+        let trusted = || db("carol", "");
         let off = pools.get(&trusted()).unwrap();
         let kept = pools
             .get(&DatabaseConfig {
