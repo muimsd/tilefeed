@@ -721,10 +721,6 @@ async fn drive(
         // Holding the lock: no attempt of this file records itself after.
         crash::reset(&work);
     }
-    // How the layers' ids are drawn, which their column types decide: a
-    // work file drawn under another scheme (a column changed from integer
-    // to uuid) is never resumed, or one file would mix two kinds of ids.
-    let ids = reader.id_schemes(&source.layers).await?;
     let mut fresh = !start.resume;
     let mut retries = 0;
     loop {
@@ -765,6 +761,25 @@ async fn drive(
         let running = Running::new();
         let limit = plan::limit_bytes(source).min(scheduler().limit());
         journal.begin(step.max_jobs(scheduler().threads()), limit, status);
+        // How the layers' ids are drawn, which their column types decide: a
+        // work file drawn under another scheme (a column changed from
+        // integer to uuid) is never resumed, or one file would mix two
+        // kinds of ids.
+        let ids = tokio::select! {
+            ids = reader.id_schemes(&source.layers) => ids,
+            _ = wait_cancelled(status) => Err(Cancelled.into()),
+        };
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(e) => {
+                if is_cancelled(&e) {
+                    journal.finish(State::Interrupted, None);
+                } else {
+                    journal.finish(State::Failed, Some(format!("{e:#}")));
+                }
+                return Err(e);
+            }
+        };
         let opened = {
             let (work, fingerprint, ids, name) = (
                 work.clone(),
