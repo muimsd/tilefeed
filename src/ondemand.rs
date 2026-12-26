@@ -136,6 +136,7 @@ impl Renderer {
             metrics().tiles_rendered.with(&[name, "empty"]).inc();
             return Ok(None);
         }
+        source.store.lock().await.note_render();
 
         let started = std::time::Instant::now();
         let rendered = {
@@ -187,10 +188,13 @@ impl Renderer {
         // An update committed while we queried may have dropped this tile
         // after we read older rows, and a replaced source's renders were
         // drawn from the old definition: serve what we have, but don't keep it.
+        #[cfg(test)]
+        crate::updater::test::at_render_store(name).await;
         let result = {
             let store = source.store.lock().await;
             if store.commit_count() == commits && !source.is_retired() {
                 store.put_tile(tile.z, tile.x, tile.y, &data)?;
+                store.note_unheard(tile.z, tile.x, tile.y);
                 "stored"
             } else {
                 "discarded"
