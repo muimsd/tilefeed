@@ -19,6 +19,14 @@ env:
   # Ubuntu 20.04, Amazon Linux 2023. cargo-zigbuild links against this
   # version's symbols whatever the runner's glibc is.
   GLIBC_FLOOR: "2.28"
+  # Zig is the linker of every Linux binary: its wheel is pinned by hash per
+  # architecture (zig_wheel_sha256 in build-linux's matrix). To bump it, set
+  # the version here and both hashes from
+  # https://pypi.org/pypi/ziglang/<version>/json (the "sha256" digest of the
+  # manylinux x86_64 and aarch64 wheels), and check that each wheel's
+  # ziglang/zig is the zig of the release tarball from
+  # https://ziglang.org/download/, after `minisign -V` with the key published
+  # there. Then dry-run this workflow.
   ZIG_VERSION: "0.15.2"
 
 jobs:
@@ -89,9 +97,13 @@ jobs:
             target: x86_64-unknown-linux-gnu
             deb_arch: amd64
             rpm: tilefeed-x86_64.rpm
+            # ziglang-0.15.2-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl
+            zig_wheel_sha256: 806316453d1ede7174ed3fefb8e5348154629089c3bb5fe812dfd0e172fac130
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             deb_arch: arm64
+            # ziglang-0.15.2-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl
+            zig_wheel_sha256: edc0aa60ec964a4cf462d40f68d7de242ddf37fd9a80f2afaee6397059463230
     env:
       ARCHIVE: tilefeed-${{ matrix.target }}.tar.gz
       DEB: tilefeed_${{ matrix.deb_arch }}.deb
@@ -103,20 +115,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Zig
         # From PyPI: mlugg/setup-zig's community mirrors timed out for 7
-        # minutes on a cold cache, and a tag's run always starts cold.
+        # minutes on a cold cache, and a tag's run always starts cold. The
+        # wheel must match its pinned hash (see ZIG_VERSION above for bumps).
+        env:
+          ZIG_WHEEL_SHA256: ${{ matrix.zig_wheel_sha256 }}
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install --quiet "ziglang==$ZIG_VERSION"
+          echo "ziglang==$ZIG_VERSION --hash=sha256:$ZIG_WHEEL_SHA256" > "$RUNNER_TEMP/zig-requirements.txt"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --require-hashes --only-binary=:all: --no-deps \
+            -r "$RUNNER_TEMP/zig-requirements.txt"
           ZIG_DIR=$("$RUNNER_TEMP/zig/bin/python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')
           echo "$ZIG_DIR" >> "$GITHUB_PATH"
           "$ZIG_DIR/zig" version
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild@0.25.1
-      - name: Install protoc and packaging tools
+      - name: Install protoc, cargo-zigbuild and packaging tools
+        # Pinned versions, built from crates.io with their own lockfiles
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler rpm
+          cargo install --locked cargo-zigbuild@0.25.1
           cargo install --locked cargo-deb@3.8.0
           if [ -n "${{ matrix.rpm }}" ]; then cargo install --locked cargo-generate-rpm@0.21.1; fi
       - name: Unit tests on the glibc floor
