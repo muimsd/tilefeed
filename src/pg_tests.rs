@@ -2529,10 +2529,89 @@ async fn memory_matches_native_tile_for_tile() {
     assert_eq!(raw, stored);
 }
 
+/// Remove `id` from `layer` in every tile, and layers and tiles left empty.
+fn without(tiles: &TileFeatures, layer: &str, id: u64) -> TileFeatures {
+    tiles
+        .iter()
+        .filter_map(|(t, layers)| {
+            let layers: BTreeMap<_, _> = layers
+                .iter()
+                .filter_map(|(name, f)| {
+                    let f: Vec<_> = f
+                        .iter()
+                        .filter(|(i, _)| name != layer || *i != id)
+                        .cloned()
+                        .collect();
+                    (!f.is_empty()).then(|| (name.clone(), f))
+                })
+                .collect();
+            (!layers.is_empty()).then_some((*t, layers))
+        })
+        .collect()
+}
+
+/// Tiles by TMS coordinates.
+type TileSet = BTreeSet<(u8, u32, u32)>;
+
+/// The tiles (TMS) holding `id` in `layer`.
+fn tiles_with(tiles: &TileFeatures, layer: &str, id: u64) -> TileSet {
+    tiles
+        .iter()
+        .filter(|(_, l)| {
+            l.get(layer)
+                .is_some_and(|f| f.iter().any(|(i, _)| *i == id))
+        })
+        .map(|(t, _)| *t)
+        .collect()
+}
+
+/// The tiles (TMS) of zooms `zooms` a straight segment from `a` to `b`
+/// (longitude, latitude) crosses, drawn straight in Web Mercator or, with
+/// `degrees`, straight in degrees (as PostGIS tests it), with the tiles it
+/// comes within `eps` of an edge of in `doubtful`.
+fn crossed(
+    a: (f64, f64),
+    b: (f64, f64),
+    zooms: std::ops::RangeInclusive<u8>,
+    degrees: bool,
+) -> (TileSet, TileSet) {
+    let (mut sure, mut doubtful) = (BTreeSet::new(), BTreeSet::new());
+    // Sampled finely: a tile is crossed when a sample is inside it.
+    let steps = 400_000;
+    for z in zooms {
+        let n = (1u64 << z) as f64;
+        let eps = 1e-6;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let (wx, wy) = if degrees {
+                crate::tiles::lonlat_to_world(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            } else {
+                let (ax, ay) = crate::tiles::lonlat_to_world(a.0, a.1);
+                let (bx, by) = crate::tiles::lonlat_to_world(b.0, b.1);
+                (ax + (bx - ax) * t, ay + (by - ay) * t)
+            };
+            let (fx, fy) = (wx * n, wy * n);
+            let (x, y) = (fx.floor() as u32, fy.floor() as u32);
+            let tms = (n as u32) - 1 - y;
+            let near = |f: f64| f - f.floor() < eps || f.ceil() - f < eps;
+            if near(fx) || near(fy) {
+                doubtful.insert((z, x, tms));
+            } else {
+                sure.insert((z, x, tms));
+            }
+        }
+    }
+    let doubtful = doubtful.difference(&sure).cloned().collect();
+    (sure, doubtful)
+}
+
 /// `generation_backend = "auto"` draws the native backend's tiles whichever
 /// way it builds: in memory, by chunks (features crossing chunks drawn once
 /// in every tile, on chunk edges too), tile by tile, and when loads outgrow
-/// their estimates mid-build (freed, re-planned, nothing redone).
+/// their estimates mid-build (freed, re-planned, nothing redone). And all
+/// ways draw the same tiles as each other, a long, sparse segment too: in
+/// every tile it crosses as drawn (in Web Mercator), where its line in
+/// degrees passes far from some of the chunks it crosses.
 #[tokio::test]
 async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
     use crate::memory::plan::{test::set, test::Override, Estimate};
@@ -2552,18 +2631,35 @@ async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
             } else {
                 "auto"
             };
-            mixed_source(n, "it_auto", backend, "")
+            let long = format!(
+                r#"
+[[sources.layers]]
+name = "{n}_long"
+schema = "it_auto"
+table = "long_lines"
+"#
+            );
+            mixed_source(n, "it_auto", backend, "") + &long
         })
         .collect::<Vec<_>>()
         .join("\n");
     // More points, over every chunk, so the data outweighs a store's fixed
-    // overhead and chunks hold less than all of it.
+    // overhead and chunks hold less than all of it. And one long segment
+    // through them: drawn straight in Mercator, it passes about 0.09° north
+    // of its line in degrees there, more than a chunk's clip buffer.
+    let (a, b) = ((-1.0, 45.5), (5.0, 51.5));
     let sql = format!(
         "{MIXED_DATA}
         INSERT INTO pois SELECT i, 'more ' || i, 'shop', i % 7, i * 0.5, i % 3 = 0, NULL,
             ST_Point(2.0 + (i % 397) * 0.0015, 48.6 + ((i / 397) % 101) * 0.004, 4326)
         FROM generate_series(2000, 41999) i;
-        ANALYZE pois; ANALYZE roads; ANALYZE parks; ANALYZE places;"
+        CREATE TABLE long_lines (id int PRIMARY KEY, geom geometry(LineString, 4326));
+        INSERT INTO long_lines VALUES (1, ST_MakeLine(ST_Point({}, {}, 4326), ST_Point({}, {}, 4326)));
+        -- Tile by tile, each tile is a query.
+        CREATE INDEX ON pois USING gist (geom); CREATE INDEX ON roads USING gist (geom);
+        CREATE INDEX ON parks USING gist (geom); CREATE INDEX ON places USING gist (geom);
+        ANALYZE pois; ANALYZE roads; ANALYZE parks; ANALYZE places; ANALYZE long_lines;",
+        a.0, a.1, b.0, b.1
     );
     let Some(db) = TestDb::new("it_auto", &sql, &sources).await else {
         return;
@@ -2614,11 +2710,39 @@ async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
             .unwrap_or_else(|e| panic!("{}: {e:#}", source.name));
         views.push(Some(status.view()));
     }
-    let native = renamed(all_features(&db.store(0)), "it_au_native");
+    let native_all = renamed(all_features(&db.store(0)), "it_au_native");
+    let native = without(&native_all, "it_meq_long", 1);
     assert!(native.len() > 50, "{} tiles", native.len());
+    let memory_all = renamed(all_features(&db.store(1)), "it_au_memory");
+    // The segment: in the tiles it crosses as drawn, which aren't all those
+    // its line in degrees crosses (the native backend's, which PostGIS tests).
+    let (drawn, doubtful) = crossed(a, b, 8..=13, false);
+    let (in_degrees, _) = crossed(a, b, 8..=13, true);
+    assert_eq!(
+        tiles_with(&native_all, "it_meq_long", 1)
+            .symmetric_difference(&in_degrees)
+            .count(),
+        0
+    );
+    assert!(
+        drawn.difference(&in_degrees).count() > 20,
+        "the segment bows across tiles"
+    );
     for (i, name) in names.iter().enumerate().skip(1) {
-        let tiles = renamed(all_features(&db.store(i)), name);
-        assert_same_features(&native, &tiles, name);
+        let all = renamed(all_features(&db.store(i)), name);
+        assert_same_features(&native, &without(&all, "it_meq_long", 1), name);
+        let long = tiles_with(&all, "it_meq_long", 1);
+        let missing: Vec<_> = drawn.difference(&long).collect();
+        let extra: Vec<_> = long
+            .difference(&drawn)
+            .filter(|t| !doubtful.contains(t))
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{name}: the segment is missing from {missing:?}, extra in {extra:?}"
+        );
+        // The same tiles every way.
+        assert_eq!(all, memory_all, "{name}");
     }
     let view = |i: usize| views[i].clone().unwrap();
     let m = crate::metrics::metrics();
@@ -2653,9 +2777,9 @@ async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
         m.memory_build_chunks.with(&["it_au_chunks"]).get() == chunks.plan.chunks_done
             && m.memory_build_path.with(&["it_au_chunks", "chunked"]).get() == 1
     );
-    // The forest is in more than one chunk, and in each of its tiles once
-    // (the comparison above).
-    let [split, _] = chunks.plan.split_zooms.expect("split zooms");
+    // The forest crosses the deepest chunks' tiles, and is in each of its
+    // tiles once (the comparison above).
+    let [_, split] = chunks.plan.split_zooms.expect("split zooms");
     let forest_chunks: BTreeSet<(u32, u32)> = native
         .iter()
         .filter(|((z, _, _), l)| {
@@ -2689,10 +2813,11 @@ async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
     );
     assert_ne!(switch.mode, Mode::Memory);
     assert_eq!(switch.plan.chunks_done, switch.plan.chunks_planned);
-    // Every tile written once: as many as native drew.
-    assert_eq!(switch.tiles as usize, native.len(), "{switch:?}");
-    assert_eq!(chunks.tiles as usize, native.len());
-    assert_eq!(tiles.tiles as usize, native.len());
+    // Every tile written once: as many as a build in memory drew.
+    assert_eq!(switch.tiles as usize, memory_all.len(), "{switch:?}");
+    assert_eq!(chunks.tiles as usize, memory_all.len());
+    assert_eq!(tiles.tiles as usize, memory_all.len());
+    assert_eq!(memory.tiles as usize, memory_all.len());
 }
 
 /// `auto` estimates parts of the data for a Web Mercator column through its

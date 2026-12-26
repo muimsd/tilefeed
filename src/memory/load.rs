@@ -4,8 +4,15 @@
 //! transaction so every layer sees the same snapshot, through a portal: rows
 //! arrive in batches and go straight into the store, never all at once as
 //! JSON. A per-tile load (on-demand renders and updates of a source drawn by
-//! the memory encoder) reads one tile's rows the way the native backend
-//! does, with PostGIS deciding which rows touch the tile.
+//! the memory encoder) reads one tile's rows, thinned the way the native
+//! backend thins them.
+//!
+//! A chunk or a tile is selected by bounding box (`&&`) and its rows then
+//! tested against the tile in Web Mercator, as every tile is cut: a straight
+//! segment in Mercator isn't one in degrees, so an exact test in degrees
+//! could leave out a long segment that crosses the tile as drawn. Projecting
+//! a bounding box gives the projected geometry's box, so the box test never
+//! does.
 //!
 //! The rows are the native backend's: the same columns, `filter`, property
 //! list, label points and boundaries, and below the base zoom the same point
@@ -18,6 +25,7 @@ use tokio_postgres::Row as PgRow;
 use tracing::warn;
 
 use super::budget::Budget;
+use super::clip::{self, Rect};
 use super::status::BuildStatus;
 use super::store::{Row, Store, HIT_GEOM, HIT_LABEL, NONE};
 use super::wkb;
@@ -32,9 +40,43 @@ const BATCH_ROWS: i32 = 2000;
 pub(crate) enum Area {
     /// Every row of every layer, or those touching the bounds.
     All(Option<Bounds>),
-    /// The rows of the layers drawn at the tile's zoom that touch it, thinned
-    /// as the native backend thins them there.
+    /// A chunk: the rows whose bounding box meets this box (a
+    /// [`mercator_box`]), within the configured `bounds`.
+    Chunk(Bounds),
+    /// The rows of the layers drawn at the tile's zoom that touch it (in Web
+    /// Mercator), thinned as the native backend thins them there.
     Tile(TileCoord),
+}
+
+/// The box in degrees around tile `t`'s Web Mercator square grown by `pad`
+/// (a share of its side) on every side, reaching the pole for the edge
+/// rows, where latitudes past Mercator's limit are drawn. A geometry drawn
+/// across the grown square has a bounding box in degrees meeting this box,
+/// however its segments bend between the two projections: projecting a box
+/// gives the box of the projected geometry, axis by axis.
+pub(crate) fn mercator_box(t: TileCoord, pad: f64) -> Bounds {
+    let n = (1u64 << t.z) as f64;
+    let lon = |x: f64| x / n * 360.0 - 180.0;
+    let lat = |y: f64| {
+        if y <= 0.0 {
+            90.0
+        } else if y >= n {
+            -90.0
+        } else {
+            (std::f64::consts::PI * (1.0 - 2.0 * y / n))
+                .sinh()
+                .atan()
+                .to_degrees()
+        }
+    };
+    let (x, y) = (f64::from(t.x), f64::from(t.y));
+    let m = crate::generator::EXTENT_MARGIN_DEG;
+    Bounds {
+        min_lon: (lon(x - pad) - m).max(-180.0),
+        min_lat: (lat(y + 1.0 + pad) - m).max(-90.0),
+        max_lon: (lon(x + 1.0 + pad) + m).min(180.0),
+        max_lat: (lat(y - pad) + m).min(90.0),
+    }
 }
 
 /// The SQL of one layer and how to read its columns.
@@ -51,8 +93,9 @@ struct LayerQuery {
     label_exprs: Vec<usize>,
     distinct_labels: usize,
     boundary: bool,
-    /// The query reads `hit_g` (and `hit_l` with a label column).
-    hits: bool,
+    /// A tile's load: which rows' geometry (and label column) touch this
+    /// square of the tile, in world coordinates.
+    hit_rect: Option<Rect>,
     label_col: bool,
     /// Bind the tile's or the bounds' `$1..$4`, and `$5` the point keep fraction.
     bounds: Option<Bounds>,
@@ -115,10 +158,21 @@ async fn layer_query(
     let mut bounds = None;
     // Whether the query reads the keep fraction ($5).
     let mut reads_keep = false;
-    let hits = matches!(area, Area::Tile(_));
-    let spatial = match area {
-        Area::All(b) => *b,
-        Area::Tile(t) => Some(t.bounds()),
+    let (spatial, by_box, hit_rect) = match area {
+        Area::All(b) => (*b, false, None),
+        Area::Chunk(b) => (Some(*b), true, None),
+        Area::Tile(t) => (
+            Some(mercator_box(*t, 0.0)),
+            true,
+            Some(super::cut::tile_rect(*t)),
+        ),
+    };
+    let touches = |col: &str| {
+        if by_box {
+            format!("{col} && {envelope}")
+        } else {
+            format!("ST_Intersects({col}, {envelope})")
+        }
     };
     match spatial {
         None => {
@@ -131,9 +185,9 @@ async fn layer_query(
         Some(b) => {
             bounds = Some(b);
             let geom_prefilter = reader.layer_prefilter(client, layer, geom_col).await;
-            let hit_g = format!("({g} IS NOT NULL AND ST_Intersects({geom_4326}, {envelope}))");
             let mut geom_side = format!(
-                "({g} IS NOT NULL AND {geom_prefilter}ST_Intersects({geom_4326}, {envelope}))"
+                "({g} IS NOT NULL AND {geom_prefilter}{})",
+                touches(&geom_4326)
             );
             estimate = (!geom_prefilter.is_empty())
                 .then(|| format!("({g} IS NOT NULL AND {geom_prefilter}TRUE)"));
@@ -151,15 +205,13 @@ async fn layer_query(
                 );
             }
             predicate = geom_side;
-            if hits {
-                select.push(hit_g);
-            }
             if let Some(col) = label_col {
                 let c = quote(col);
                 let label_4326 = layer.col_4326(col);
                 let label_prefilter = reader.layer_prefilter(client, layer, col).await;
                 let mut label_side = format!(
-                    "({c} IS NOT NULL AND {label_prefilter}ST_Intersects({label_4326}, {envelope}))"
+                    "({c} IS NOT NULL AND {label_prefilter}{})",
+                    touches(&label_4326)
                 );
                 if point_keep.is_some() {
                     reads_keep = true;
@@ -169,11 +221,6 @@ async fn layer_query(
                 estimate = estimate
                     .filter(|_| !label_prefilter.is_empty())
                     .map(|e| format!("({e} OR ({c} IS NOT NULL AND {label_prefilter}TRUE))"));
-                if hits {
-                    select.push(format!(
-                        "({c} IS NOT NULL AND ST_Intersects({label_4326}, {envelope}))"
-                    ));
-                }
             }
         }
     }
@@ -192,7 +239,7 @@ async fn layer_query(
         distinct_labels: exprs.len(),
         label_exprs,
         boundary,
-        hits,
+        hit_rect,
         label_col: label_col.is_some(),
         bounds,
         point_keep: point_keep.filter(|_| reads_keep),
@@ -302,20 +349,21 @@ fn add_row(
         start
     };
     let boundary = if q.boundary {
-        let b = read_geom(store, row.try_get::<_, Option<&[u8]>>(col)?, stats);
-        col += 1;
-        b
+        read_geom(store, row.try_get::<_, Option<&[u8]>>(col)?, stats)
     } else {
         NONE
     };
+    // As a cut from a full load tests them (`cut::select_rows`).
     let mut hits = 0;
-    if q.hits {
-        if row.try_get::<_, Option<bool>>(col)?.unwrap_or(false) {
+    if let Some(rect) = &q.hit_rect {
+        if geom != NONE && clip::intersects(store, &store.geom(geom), rect) {
             hits |= HIT_GEOM;
         }
-        col += 1;
-        if q.label_col && row.try_get::<_, Option<bool>>(col)?.unwrap_or(false) {
-            hits |= HIT_LABEL;
+        if q.label_col && labels != NONE {
+            let label = store.labels.get(labels);
+            if label != NONE && clip::intersects(store, &store.geom(label), rect) {
+                hits |= HIT_LABEL;
+            }
         }
     }
     let (props, nprops) = match &props {
@@ -390,10 +438,21 @@ pub(crate) async fn load(
                 report(source, layer, &stats);
             }
         }
-        Area::All(_) => {
+        Area::All(_) | Area::Chunk(_) => {
+            let limit = match area {
+                Area::Chunk(_) => super::plan::configured_bounds(source),
+                _ => None,
+            };
             let mut queries = Vec::new();
             for layer in &source.layers {
-                queries.push(layer_query(reader, &client, layer, &area, None).await);
+                let mut q = layer_query(reader, &client, layer, &area, None).await;
+                if let Some(b) = &limit {
+                    // As a full load within `bounds` reads them.
+                    let within = format!(" AND {}", within_bounds(layer, b));
+                    q.sql.push_str(&within);
+                    q.from_where.push_str(&within);
+                }
+                queries.push(q);
             }
             let txn = client
                 .build_transaction()

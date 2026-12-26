@@ -272,6 +272,17 @@ impl Cut {
     }
 }
 
+/// The square a row must touch to be in `tile`, in world coordinates.
+pub(crate) fn tile_rect(tile: TileCoord) -> Rect {
+    let n = (1u64 << tile.z) as f64;
+    [
+        f64::from(tile.x) / n - EDGE_EPS,
+        f64::from(tile.y) / n - EDGE_EPS,
+        f64::from(tile.x + 1) / n + EDGE_EPS,
+        f64::from(tile.y + 1) / n + EDGE_EPS,
+    ]
+}
+
 /// The rows of each loaded layer that touch the tile, in load order.
 fn select_rows(store: &Store, plan: &ZoomPlan, tile: TileCoord, select: Select) -> Vec<Vec<Hit>> {
     let mut hits: Vec<Vec<Hit>> = store.layers.iter().map(|_| Vec::new()).collect();
@@ -293,13 +304,7 @@ fn select_rows(store: &Store, plan: &ZoomPlan, tile: TileCoord, select: Select) 
             let Some(index) = &store.index else {
                 return hits;
             };
-            let n = (1u64 << tile.z) as f64;
-            let rect: Rect = [
-                f64::from(tile.x) / n - EDGE_EPS,
-                f64::from(tile.y) / n - EDGE_EPS,
-                f64::from(tile.x + 1) / n + EDGE_EPS,
-                f64::from(tile.y + 1) / n + EDGE_EPS,
-            ];
+            let rect = tile_rect(tile);
             let envelope = rstar::AABB::from_corners([rect[0], rect[1]], [rect[2], rect[3]]);
             let mut found: Vec<(u16, u32, u8)> = Vec::new();
             for e in index.locate_in_envelope_intersecting(&envelope) {

@@ -81,9 +81,9 @@ fn path_hits(points: &[[f64; 2]], r: &Rect) -> bool {
 
 /// Whether geometry `g` of `store` intersects `r` (world coordinates).
 ///
-/// Straight edges are straight in Web Mercator here, where PostGIS draws
-/// them straight in longitude and latitude, so an edge passing within a
-/// hair of a tile's corner can be judged differently; nothing else can.
+/// Straight edges are straight in Web Mercator here, as the tiles draw
+/// them; PostGIS draws them straight in longitude and latitude, so a long
+/// edge can cross a tile here and not there, or the other way round.
 pub(crate) fn intersects(store: &Store, g: &GeomRec, r: &Rect) -> bool {
     let b = g.bbox;
     if b[2] < r[0] || b[0] > r[2] || b[3] < r[1] || b[1] > r[3] {

@@ -538,7 +538,10 @@ async fn load_within(
     status: &BuildStatus,
 ) -> Result<Store> {
     let started = Instant::now();
-    let area = Area::All(bounds.or_else(|| plan::configured_bounds(source)));
+    let area = match bounds {
+        Some(b) => Area::Chunk(b),
+        None => Area::All(plan::configured_bounds(source)),
+    };
     let loaded = load(source, reader, area, Some(budget), Some(status)).await;
     publish_reserved();
     let m = metrics();
@@ -1318,16 +1321,12 @@ async fn auto_build(
             .await?;
         status.set_phase(Phase::Loading);
         let bounds = chunk_bounds(chunk, buffer);
-        let bounds = match plan::configured_bounds(source) {
-            Some(b) => match intersect(&bounds, &b) {
-                Some(i) => i,
-                None => {
-                    status.chunk_done(chunk.z);
-                    continue;
-                }
-            },
-            None => bounds,
-        };
+        if let Some(b) = plan::configured_bounds(source) {
+            if intersect(&bounds, &b).is_none() {
+                status.chunk_done(chunk.z);
+                continue;
+            }
+        }
         match load_within(source, reader, Some(bounds), &mut budget, &status).await {
             Ok(data) => {
                 status.set_phase(Phase::Cutting);
@@ -1442,18 +1441,13 @@ fn intersect(a: &Bounds, b: &Bounds) -> Option<Bounds> {
     (i.min_lon <= i.max_lon && i.min_lat <= i.max_lat).then_some(i)
 }
 
-/// What a chunk loads: the rows touching its tile, with the clip buffer
-/// around it (`buffer` tile units of 4096 at the chunk's zoom).
+/// What a chunk loads: the rows drawn across its tile with the clip buffer
+/// around it (`buffer` tile units of 4096 at the chunk's zoom), which holds
+/// every tile below with its own buffer. By bounding box (see
+/// [`super::load::mercator_box`]), so a long segment crossing the chunk is
+/// loaded however far its line in degrees passes from it.
 fn chunk_bounds(t: TileCoord, buffer: f64) -> Bounds {
-    let b = t.bounds();
-    let margin = (b.max_lon - b.min_lon) * buffer / f64::from(crate::mvt::EXTENT);
-    let e = expand_bounds(&b, margin + crate::generator::EXTENT_MARGIN_DEG);
-    Bounds {
-        min_lon: e.min_lon.max(-180.0),
-        min_lat: e.min_lat.max(-90.0),
-        max_lon: e.max_lon.min(180.0),
-        max_lat: e.max_lat.min(90.0),
-    }
+    super::load::mercator_box(t, buffer / f64::from(crate::mvt::EXTENT))
 }
 
 /// What rendering a tile from PostGIS gave: the tile, whether any row
@@ -1715,7 +1709,12 @@ async fn render(
         }
     }
     let store = load(source, reader, Area::Tile(tile), None, None).await?;
-    if store.rows == 0 {
+    // Rows come by bounding box: those touching the tile have hits.
+    let touched = store
+        .layers
+        .iter()
+        .any(|l| l.rows.iter().any(|r| r.hits != 0));
+    if !touched {
         return Ok((None, false, 0, store.bytes()));
     }
     let plan = ZoomPlan::new(source, &store, tile.z);
@@ -1813,9 +1812,20 @@ mod tests {
         let c = chunk_bounds(t, 80.0);
         let margin = (b.max_lon - b.min_lon) * 80.0 / 4096.0;
         assert!((b.min_lon - c.min_lon - margin).abs() < 1e-5);
-        assert!(c.max_lat > b.max_lat && c.min_lat < b.min_lat);
+        // The buffer in Mercator, in tile rows.
+        let row = |lat: f64| crate::tiles::lonlat_to_world(0.0, lat).1 * 16.0;
+        let pad = 80.0 / 4096.0;
+        assert!((row(c.max_lat) - (5.0 - pad)).abs() < 1e-6);
+        assert!((row(c.min_lat) - (6.0 + pad)).abs() < 1e-6);
         let world = chunk_bounds(TileCoord { z: 0, x: 0, y: 0 }, 80.0);
-        assert_eq!((world.min_lon, world.max_lon), (-180.0, 180.0));
+        assert_eq!(
+            (world.min_lon, world.min_lat, world.max_lon, world.max_lat),
+            (-180.0, -90.0, 180.0, 90.0)
+        );
+        // Edge rows reach the pole: latitudes past Mercator's are drawn there.
+        let south = chunk_bounds(TileCoord { z: 3, x: 2, y: 7 }, 0.0);
+        let north = chunk_bounds(TileCoord { z: 3, x: 2, y: 0 }, 0.0);
+        assert_eq!((south.min_lat, north.max_lat), (-90.0, 90.0));
     }
 
     #[test]

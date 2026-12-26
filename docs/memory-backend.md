@@ -121,12 +121,13 @@ native backend does. The budget decides how many run at once, but a single
 low-zoom tile over dense data holds most of it, budget or not: give `auto` a
 budget its low zooms fit in, or start the source at a deeper `min_zoom`.
 
-A chunk loads its rows by a test in degrees, while tiles are cut by a test in
-Web Mercator (see [the differences](#differences-from-the-native-backend)). A
-long, sparse segment near a chunk's edge can therefore count as touching a
-tile there and not be in the chunk, and then that tile lacks it. Segments
-whose two lines (in degrees and in Mercator) stay within the chunk's clip
-buffer of each other, as short ones do, are always in it.
+A chunk loads the rows whose bounding box meets its tile and clip buffer
+(in Web Mercator, as a box in degrees reaching the pole for the edge rows),
+so every row drawn across any tile below it is loaded, however long its
+segments: a straight segment in Mercator bends away from its line in
+degrees, but never out of its bounding box. A tile rendered on its own is
+selected the same way, and its rows tested in Mercator as a build in memory
+tests them, so every path draws a feature in the same tiles.
 
 Which way a build went, and why, is logged (`Source 'parcels': building by
 chunks (zoom 0-14): estimated 58 MB, over the 18 MB data may take of its
@@ -478,9 +479,13 @@ data with both and compares every tile's features. Where the tiles differ:
 - **Coordinates come from WKB**, at full precision; the native backend reads
   GeoJSON rounded to 9 decimal places. A point exactly on a tile edge can land
   one tile unit apart.
-- **Intersection is tested in Web Mercator.** A long, sparse segment passing
-  near a tile corner can count as touching the tile in one backend and not the
-  other, since a straight line in degrees isn't one in Mercator.
+- **Intersection is tested in Web Mercator**, where the tiles are drawn. The
+  native backend has PostGIS test it in degrees, where a straight segment
+  runs elsewhere: between two points 6° of longitude and latitude apart
+  around 48° N, the two lines are about 0.09° apart at the middle. A long,
+  sparse segment is in the tiles it is drawn across here; natively, in those
+  its line in degrees crosses, which leaves it out of some tiles it is drawn
+  across (and in some it isn't).
 - **Feature and layer order** within a tile can differ; polygon rings are
   always written with the winding the MVT specification requires.
 - **`bounds` metadata** comes from the loaded coordinates rather than
