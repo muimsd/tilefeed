@@ -97,7 +97,9 @@ impl Pools {
     }
 
     /// The pool for these settings: the one sources with the same settings
-    /// already use, or a new one. Connects to nothing.
+    /// already use, or a new one. Connects to nothing. A source's settings
+    /// come from `SourceDatabaseConfig::resolve_for_pool`, so that only its
+    /// own `statement_timeout_ms` replaces `query_timeout_secs`.
     pub fn get(&self, db: &DatabaseConfig) -> Result<Arc<SharedPool>> {
         let key = PoolKey::new(db);
         let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());

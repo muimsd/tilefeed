@@ -128,7 +128,12 @@ opens (`statement_timeout` as the startup option `-c statement_timeout=…`,
 which some poolers such as PgBouncer reject unless configured to ignore it), on
 every connection the process makes to that database: generation, updates,
 on-demand renders and the LISTEN connection. A [source's
-`database`](#sourcesdatabase) inherits them unless it sets its own. libpq's own
+`database`](#sourcesdatabase) inherits them unless it sets its own, except
+that `[database]`'s `statement_timeout_ms` never reaches [`[source_pools]`](#source_pools)
+pools (renders and updates of sources with a `database`, and of admin
+sources): only a source's own replaces their `query_timeout_secs`. Neither
+key is part of what a build's work file and crash journal are matched by, so
+`generate --resume` resumes after a change of either. libpq's own
 `options` key is not read: these two keys are how to set them. For example, a
 `generate` whose role's default timeout is too short for its large reads:
 
@@ -248,8 +253,9 @@ A source's own connection settings. Every key left out comes from `[database]`.
 With neither `password` nor `password_env`, `[database]`'s password is used only
 when `host`, `port`, `user`, `sslmode` and `sslrootcert` are all `[database]`'s; otherwise none is sent
 (trust, peer or certificate authentication). Sources with identical settings share
-one connection pool, sized and timed by `[source_pools]` (a `statement_timeout_ms`
-replaces its `query_timeout_secs` as the statement timeout). Passwords are never
+one connection pool, sized and timed by `[source_pools]` (the source's own
+`statement_timeout_ms`, not one inherited from `[database]`, replaces its
+`query_timeout_secs` as the statement timeout). Passwords are never
 logged or shown.
 
 ```toml
@@ -270,7 +276,7 @@ Connection pools of sources that have a `database` (from the config file or the 
 | `max_size` | int | 2 | Connections per pool. Pools open no connection until first used. |
 | `idle_timeout_secs` | int | 300 | Close connections unused for this long |
 | `connect_timeout_secs` | int | 5 | Give up connecting after this long |
-| `query_timeout_secs` | int | 30 | `statement_timeout` of every statement (unless the database sets `statement_timeout_ms`), the longest wait for a free connection, and the longest on-demand render. A config source's full generation uses a pool of its own without it. |
+| `query_timeout_secs` | int | 30 | `statement_timeout` of every statement (unless the source's own `database` sets `statement_timeout_ms`), the longest wait for a free connection, and the longest on-demand render. A config source's full generation uses a pool of its own without it. |
 
 ### `[admin]`
 

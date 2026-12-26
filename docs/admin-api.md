@@ -508,11 +508,16 @@ out comes from `[database]`:
   connection after `query_timeout_secs`; and every statement runs with
   `statement_timeout = query_timeout_secs` (sent as a startup option, which
   some poolers such as PgBouncer reject unless configured to ignore it), or
-  the definition's `database.statement_timeout_ms` when it sets one.
+  the definition's own `database.statement_timeout_ms` when it sets one.
+  `[database] statement_timeout_ms` never reaches these pools, so a render
+  abandoned after `query_timeout_secs` doesn't leave its statement holding one
+  of the pool's connections.
 - `database.application_name` names the pool's connections in
-  `pg_stat_activity`. Both keys default to `[database]`'s (see the
-  [configuration reference](configuration.md#database)); sources that differ in
-  them don't share a pool.
+  `pg_stat_activity`; it defaults to `[database]`'s (see the
+  [configuration reference](configuration.md#database)). Sources that differ in
+  either key don't share a pool. Neither changes a source's pre-build
+  fingerprint (nor do `password`, `password_env`, `sslmode` and
+  `sslrootcert`), so changing them keeps its crash journal and work file.
 - Passwords never appear in logs, errors, the admin API, metrics or TileJSON.
 
 Config file sources may have a `database` too; they then use a pool from

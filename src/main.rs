@@ -516,7 +516,7 @@ pub(crate) fn source_pool(
         return Ok(None);
     };
     let db = db
-        .resolve(&config.database)
+        .resolve_for_pool(&config.database)
         .with_context(|| format!("source '{}': database", source.name))?;
     Ok(Some(pools.get(&db)?))
 }

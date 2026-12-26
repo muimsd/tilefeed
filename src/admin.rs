@@ -871,7 +871,7 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
         .database
         .clone()
         .unwrap_or_default()
-        .resolve(&admin.config.database)
+        .resolve_for_pool(&admin.config.database)
         .map_err(|e| ApiError::bad_request("invalid_definition", format!("database: {e:#}")))?;
     let pool = admin
         .pools

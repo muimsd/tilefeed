@@ -293,6 +293,18 @@ impl SourceDatabaseConfig {
         })
     }
 
+    /// [`resolve`](Self::resolve), for a `[source_pools]` pool: the same, but
+    /// `statement_timeout_ms` only when this source sets it. `[database]`'s
+    /// (often raised for long generations) doesn't reach source pools, whose
+    /// statement timeout is `query_timeout_secs` unless the source sets its
+    /// own: a render abandoned after `query_timeout_secs` must not leave its
+    /// statement holding one of the pool's few connections.
+    pub fn resolve_for_pool(&self, default: &DatabaseConfig) -> anyhow::Result<DatabaseConfig> {
+        let mut db = self.resolve(default)?;
+        db.statement_timeout_ms = self.statement_timeout_ms;
+        Ok(db)
+    }
+
     /// Whether `other` reads the same data: the same server, database and
     /// role (with row-level security or per-role grants another role sees
     /// other rows). A change of password or TLS settings alone leaves
@@ -2280,6 +2292,28 @@ mod tests {
         let own = resolve(r#"{"statement_timeout_ms": 0, "application_name": "own"}"#);
         assert_eq!(own.statement_timeout_ms, Some(0), "0 turns it off");
         assert_eq!(own.application_name.as_deref(), Some("own"));
+    }
+
+    #[test]
+    fn a_source_pool_takes_only_the_sources_own_statement_timeout() {
+        let default =
+            parse_database("statement_timeout_ms = 600000\napplication_name = \"base\"").unwrap();
+        let pooled = |json: &str| {
+            serde_json::from_str::<SourceDatabaseConfig>(json)
+                .unwrap()
+                .resolve_for_pool(&default)
+                .unwrap()
+        };
+        let inherited = pooled("{}");
+        assert_eq!(
+            inherited.statement_timeout_ms, None,
+            "query_timeout_secs applies"
+        );
+        assert_eq!(inherited.application_name.as_deref(), Some("base"));
+        assert_eq!(
+            pooled(r#"{"statement_timeout_ms": 5000}"#).statement_timeout_ms,
+            Some(5000)
+        );
     }
 
     #[test]

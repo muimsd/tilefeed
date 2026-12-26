@@ -154,8 +154,10 @@ fn unix_now() -> u64 {
 
 /// The fingerprint of what a build of `source` draws, zooms `zooms`, of
 /// kind `kind` ("generate" or "prebuild"): the definition without what
-/// only changes how it runs (its budget, fallback) or where it is stored,
-/// and tilefeed's version (whose encoder drew the work file's tiles).
+/// only changes how it runs (its budget, fallback, how it connects) or where
+/// it is stored, and tilefeed's version (whose encoder drew the work file's
+/// tiles). Of the database settings only what decides which rows it reads
+/// stays: host, port, dbname and user (as `SourceDatabaseConfig::same_data`).
 pub(crate) fn fingerprint(source: &SourceConfig, kind: &str, zooms: (u8, u8)) -> String {
     let mut s = source.clone();
     s.mbtiles_path.clear();
@@ -165,6 +167,14 @@ pub(crate) fn fingerprint(source: &SourceConfig, kind: &str, zooms: (u8, u8)) ->
     s.max_concurrent_renders = None;
     s.memory.memory_limit_mb = None;
     s.memory.fallback = None;
+    if let Some(db) = &mut s.database {
+        db.password = None;
+        db.password_env = None;
+        db.sslmode = None;
+        db.sslrootcert = None;
+        db.statement_timeout_ms = None;
+        db.application_name = None;
+    }
     let definition = serde_json::to_string(&s).unwrap_or_default();
     let mut h = Sha256::new();
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -747,5 +757,40 @@ mod tests {
             fingerprint(&b, "prebuild", (0, 4))
         );
         assert_eq!(fingerprint(&a, "generate", (0, 4)).len(), 16);
+    }
+
+    #[test]
+    fn fingerprints_ignore_how_a_build_connects() {
+        let with_db = |database: serde_json::Value| -> SourceConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "s",
+                "mbtiles_path": "/a/x.mbtiles",
+                "min_zoom": 0,
+                "max_zoom": 4,
+                "database": database,
+                "layers": [{ "name": "l", "table": "t" }],
+            }))
+            .unwrap()
+        };
+        let fp = |s: &SourceConfig| fingerprint(s, "generate", (0, 4));
+        let a = with_db(serde_json::json!({
+            "host": "db", "user": "reader", "password_env": "PG_A",
+            "statement_timeout_ms": 600000, "application_name": "tile-build-1",
+        }));
+        let b = with_db(serde_json::json!({
+            "host": "db", "user": "reader", "password": "other",
+            "sslmode": "verify-full", "sslrootcert": "/ca.pem",
+            "application_name": "tile-build-2",
+        }));
+        assert_eq!(fp(&a), fp(&b), "the same rows, connected otherwise");
+        // Another server, database or role may read other rows
+        for other in [
+            serde_json::json!({ "host": "db2", "user": "reader" }),
+            serde_json::json!({ "host": "db", "user": "owner" }),
+            serde_json::json!({ "host": "db", "user": "reader", "port": 5433 }),
+            serde_json::json!({ "host": "db", "user": "reader", "dbname": "other" }),
+        ] {
+            assert_ne!(fp(&a), fp(&with_db(other.clone())), "{other}");
+        }
     }
 }

@@ -3732,6 +3732,92 @@ table = "parks"
     );
 }
 
+/// A `generate --resume` whose source changed only how it connects
+/// (`application_name`, `statement_timeout_ms`, the password's variable: a
+/// builder names each attempt's connections) resumes the work file the
+/// failed attempt left, rather than cut every tile again.
+#[tokio::test]
+async fn a_resume_with_other_connection_settings_resumes() {
+    use crate::memory::status::{BuildStatus, Phase};
+    let Some(db) = TestDb::new(
+        "it_gen_conn",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_gen_conn"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "memory"
+
+[sources.database]
+statement_timeout_ms = 600000
+application_name = "tile-build-1"
+
+[[sources.layers]]
+name = "it_gc_parks"
+schema = "it_gen_conn"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let build = |source: crate::config::SourceConfig, resume: bool| {
+        let config = db.config.clone();
+        async move {
+            let reader = crate::generation_reader(&config, &source).unwrap().unwrap();
+            let status = Arc::new(BuildStatus::new(10, 12));
+            let result = crate::memory::build::generate_auto_into(
+                &source,
+                &reader,
+                status.clone(),
+                crate::memory::Start {
+                    resume,
+                    ..Default::default()
+                },
+            )
+            .await;
+            (result, status.view())
+        }
+    };
+    let first = db.config.sources[0].clone();
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    // The output held by another process: the attempt fails, its work file
+    // finished.
+    let holder = rusqlite::Connection::open(&first.mbtiles_path).unwrap();
+    holder
+        .execute_batch("BEGIN IMMEDIATE; UPDATE tiles SET tile_data = tile_data;")
+        .unwrap();
+    let (result, _) = build(first.clone(), false).await;
+    assert!(crate::mbtiles::is_busy(&result.unwrap_err()));
+    holder.execute_batch("ROLLBACK").unwrap();
+    drop(holder);
+
+    let mut next = first;
+    let database = next.database.as_mut().unwrap();
+    database.application_name = Some("tile-build-2".into());
+    database.statement_timeout_ms = Some(900_000);
+    let (result, view) = build(next, true).await;
+    result.unwrap();
+    assert_eq!(view.state, Phase::Done);
+    assert_eq!(
+        view.recovery.resumed_units, 3,
+        "nothing cut again: {view:?}"
+    );
+    assert_eq!(
+        layers_at(&db.store(0), PARIS.0, PARIS.1, 12)["it_gc_parks"][0]["name"],
+        "Jardin"
+    );
+}
+
 /// A `generate` of an `auto` source while a `serve` has its MBTiles open:
 /// the open connection sees the new tiles, in the file it serves.
 #[tokio::test]
@@ -5252,6 +5338,36 @@ async fn statement_timeout_and_application_name_reach_the_server() {
     assert_eq!(
         session_settings(&db, &pool.reader.client().await.unwrap()).await,
         settings("5s", "tenant-7")
+    );
+    // [database]'s timeout (raised for long generations) doesn't reach source
+    // pools: a config source's, and an admin source's without a `database`.
+    let pool = crate::source_pool(&config, &pools, &inherits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session_settings(&db, &pool.reader.client().await.unwrap()).await,
+        settings("30s", "it-session-default")
+    );
+    let h = crate::admin::tests::Harness::new(config.clone());
+    let (status, body) = h
+        .put(
+            "it-session-plain",
+            on_demand_source(
+                "it_session",
+                &[("it_session_parks", "parks")],
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let live = h.registry.get("it-session-plain").unwrap();
+    assert_eq!(
+        session_settings(
+            &db,
+            &live.pool.as_ref().unwrap().reader.client().await.unwrap()
+        )
+        .await,
+        settings("30s", "it-session-default")
     );
 
     // An admin source's pool, from its definition
