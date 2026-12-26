@@ -210,7 +210,8 @@ impl LiveSource {
 
     /// Start its pre-build once the listener LISTENs on its channel, not
     /// now: a build reading the tables before would miss the changes made
-    /// until then, which nobody announces.
+    /// until then, which nobody announces. Set too when one ran before
+    /// (`updater::drop_unheard`).
     pub fn prebuild_when_heard(&self) {
         self.prebuild_when_heard.store(true, Ordering::Release);
     }

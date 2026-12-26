@@ -285,7 +285,7 @@ async fn run_listener(
     sync_channels(&client, registry, &mut listening).await?;
     registry.listener.set_connected(true);
     *connected_at = Some(Instant::now());
-    workers.hear(registry, &listening).await;
+    workers.hear(registry, &listening, &BTreeSet::new()).await;
     if catch_up {
         // In this order: with LISTEN in place first, a change committed from
         // here on is announced, and its notification reaches the source's
@@ -308,9 +308,10 @@ async fn run_listener(
                 if changed.is_err() {
                     return Ok(());
                 }
+                let already = listening.clone();
                 sync_channels(&client, registry, &mut listening).await?;
                 workers.prune(registry);
-                workers.hear(registry, &listening).await;
+                workers.hear(registry, &listening, &already).await;
             }
         }
     }
@@ -544,7 +545,15 @@ impl Workers {
     /// Drop the tiles each on-demand source on a channel in `listening`
     /// rendered before it was LISTENed on ([`drop_unheard`]), once per
     /// definition, and tell its worker ([`hear`]).
-    async fn hear(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
+    /// A definition on a channel in `already` (LISTENed on before this
+    /// sync, on this connection) was heard from its start: nothing to drop,
+    /// it only stops listing its renders.
+    async fn hear(
+        &self,
+        registry: &Arc<Registry>,
+        listening: &BTreeSet<String>,
+        already: &BTreeSet<String>,
+    ) {
         for source in registry.list() {
             if !source.config.renders_on_demand() || !listening.contains(&source.channel) {
                 continue;
@@ -554,7 +563,9 @@ impl Workers {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert((source.name().to_string(), source.version));
-            if new {
+            if new && already.contains(&source.channel) {
+                source.store.lock().await.heard();
+            } else if new {
                 let heard = drop_unheard(&self.shared, &source).await;
                 self.send(registry, source.name(), Job::Heard(heard));
             }
@@ -1447,6 +1458,22 @@ impl Heard {
 /// reads nothing stale.
 async fn drop_unheard(shared: &WorkerShared, source: &LiveSource) -> Heard {
     let store = source.store.lock().await;
+    // A pre-build from before (a watched file's regeneration, an admin
+    // reset or definition, while the startup one waits) read the tables
+    // before LISTEN: the tiles it copied are listed and dropped below, and
+    // one still running is stopped here, under the store lock its copies
+    // take, so none lands after. The worker starts it afresh (`hear`).
+    if let Some(build) = source.build_status() {
+        use crate::memory::status::Phase;
+        match build.phase() {
+            Phase::Queued | Phase::Loading | Phase::Cutting => {
+                stop_build(source);
+                source.prebuild_when_heard();
+            }
+            Phase::Done => source.prebuild_when_heard(),
+            Phase::Failed | Phase::Cancelled | Phase::Disabled => {}
+        }
+    }
     let Some(unheard) = store.heard() else {
         return Heard::Before;
     };
@@ -1896,6 +1923,20 @@ async fn catch_up_step(
     }
 }
 
+/// Stop `source`'s pre-build, if any, so it writes nothing more: copies into
+/// the store skip dirty tiles, checked under its lock.
+fn stop_build(source: &LiveSource) {
+    if let Some(build) = source.build_status() {
+        build.mark_dirty(&[Bounds {
+            min_lon: -180.0,
+            min_lat: -90.0,
+            max_lon: 180.0,
+            max_lat: 90.0,
+        }]);
+        build.cancel();
+    }
+}
+
 /// Drop every tile an on-demand source rendered, in its store and in the
 /// tile cache; they are rendered afresh when next requested. No query: a
 /// running pre-build read an older snapshot, so it is stopped (writing
@@ -1909,16 +1950,7 @@ async fn drop_rendered(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let name = source.name();
-    if let Some(build) = source.build_status() {
-        // Copies into the store skip dirty tiles, checked under its lock.
-        build.mark_dirty(&[Bounds {
-            min_lon: -180.0,
-            min_lat: -90.0,
-            max_lon: 180.0,
-            max_lat: 90.0,
-        }]);
-        build.cancel();
-    }
+    stop_build(source);
     let deleted = {
         let store = source.store.lock().await;
         store.note_catch_up_write();

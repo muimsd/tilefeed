@@ -759,8 +759,9 @@ impl MbtilesStore {
         }
     }
 
-    /// An on-demand render stored tile `(z, x, y)`: listed until the
-    /// listener LISTENs on the source's channel ([`Self::heard`]).
+    /// An on-demand render, or a pre-build's copy, stored tile `(z, x, y)`:
+    /// listed until the listener LISTENs on the source's channel
+    /// ([`Self::heard`]).
     pub fn note_unheard(&self, z: u8, x: u32, y: u32) {
         if let Some(unheard) = self.unheard.borrow_mut().as_mut() {
             if unheard.tiles.len() < UNHEARD_MAX {
