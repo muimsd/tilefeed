@@ -409,6 +409,8 @@ pub mod tests {
             pool_size: Some(2),
             sslmode: crate::config::SslMode::Disable,
             sslrootcert: None,
+            statement_timeout_ms: None,
+            application_name: None,
         };
         LiveSource::new(SourceParts {
             config,

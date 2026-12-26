@@ -1682,7 +1682,22 @@ struct Dynamic {
 
 impl Dynamic {
     fn start(db: &TestDb) -> Self {
-        let h = crate::admin::tests::Harness::new(db.config.clone());
+        Self::with_harness(crate::admin::tests::Harness::new(db.config.clone()))
+    }
+
+    /// `start`, with `[admin] files_dir` set to `files` (created here), the
+    /// cache directory beside it.
+    fn with_files_dir(db: &TestDb, files: &std::path::Path) -> Self {
+        std::fs::create_dir_all(files).unwrap();
+        Self::with_harness(crate::admin::tests::Harness::with_files_dir(
+            db.config.clone(),
+            db.dir.join("admin"),
+            false,
+            Some(files),
+        ))
+    }
+
+    fn with_harness(h: crate::admin::tests::Harness) -> Self {
         let bus = create_event_bus();
         let rx = bus.subscribe();
         let listener = tokio::spawn(start_listener(
@@ -1874,8 +1889,8 @@ async fn admin_sources_on_their_own_roles_and_channels() {
         "it_dyn2",
         &format!(
             "{roles}
-             CREATE ROLE it_dyn_role_a LOGIN PASSWORD 'tenant-a-pw';
-             CREATE ROLE it_dyn_role_b LOGIN PASSWORD 'tenant-b-pw';
+             CREATE ROLE it_dyn_role_a LOGIN PASSWORD 'it_dyn_role_a-pw';
+             CREATE ROLE it_dyn_role_b LOGIN PASSWORD 'it_dyn_role_b-pw';
              GRANT USAGE ON SCHEMA it_dyn2 TO it_dyn_role_a, it_dyn_role_b;
              CREATE TABLE a_parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
              INSERT INTO a_parks VALUES (1, 'A park', {sq});
@@ -3717,6 +3732,92 @@ table = "parks"
     );
 }
 
+/// A `generate --resume` whose source changed only how it connects
+/// (`application_name`, `statement_timeout_ms`, the password's variable: a
+/// builder names each attempt's connections) resumes the work file the
+/// failed attempt left, rather than cut every tile again.
+#[tokio::test]
+async fn a_resume_with_other_connection_settings_resumes() {
+    use crate::memory::status::{BuildStatus, Phase};
+    let Some(db) = TestDb::new(
+        "it_gen_conn",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_gen_conn"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "memory"
+
+[sources.database]
+statement_timeout_ms = 600000
+application_name = "tile-build-1"
+
+[[sources.layers]]
+name = "it_gc_parks"
+schema = "it_gen_conn"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let build = |source: crate::config::SourceConfig, resume: bool| {
+        let config = db.config.clone();
+        async move {
+            let reader = crate::generation_reader(&config, &source).unwrap().unwrap();
+            let status = Arc::new(BuildStatus::new(10, 12));
+            let result = crate::memory::build::generate_auto_into(
+                &source,
+                &reader,
+                status.clone(),
+                crate::memory::Start {
+                    resume,
+                    ..Default::default()
+                },
+            )
+            .await;
+            (result, status.view())
+        }
+    };
+    let first = db.config.sources[0].clone();
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    // The output held by another process: the attempt fails, its work file
+    // finished.
+    let holder = rusqlite::Connection::open(&first.mbtiles_path).unwrap();
+    holder
+        .execute_batch("BEGIN IMMEDIATE; UPDATE tiles SET tile_data = tile_data;")
+        .unwrap();
+    let (result, _) = build(first.clone(), false).await;
+    assert!(crate::mbtiles::is_busy(&result.unwrap_err()));
+    holder.execute_batch("ROLLBACK").unwrap();
+    drop(holder);
+
+    let mut next = first;
+    let database = next.database.as_mut().unwrap();
+    database.application_name = Some("tile-build-2".into());
+    database.statement_timeout_ms = Some(900_000);
+    let (result, view) = build(next, true).await;
+    result.unwrap();
+    assert_eq!(view.state, Phase::Done);
+    assert_eq!(
+        view.recovery.resumed_units, 3,
+        "nothing cut again: {view:?}"
+    );
+    assert_eq!(
+        layers_at(&db.store(0), PARIS.0, PARIS.1, 12)["it_gc_parks"][0]["name"],
+        "Jardin"
+    );
+}
+
 /// A `generate` of an `auto` source while a `serve` has its MBTiles open:
 /// the open connection sees the new tiles, in the file it serves.
 #[tokio::test]
@@ -4765,4 +4866,533 @@ properties = ["name", "area"]
     assert_eq!(view["tiles"].as_u64().unwrap() as usize, served.len());
     assert!(!work.exists());
     assert!(!crate::memory::crash::journal_path(&work).exists());
+}
+
+// --- Files built elsewhere, served by admin sources --------------------------
+
+/// What a builder process separate from `serve` does: a config of its own
+/// with one `auto` source on its own `database` settings, `tilefeed
+/// generate`'s path (`generate_all_sources`) into `work/out.mbtiles`, then the
+/// finished file moved to `to`. Zooms 10–12, as `on_demand_source`.
+async fn build_elsewhere(db: &TestDb, schema: &str, layers: &[(&str, &str)], to: &std::path::Path) {
+    let work = db.dir.join(format!(
+        "build-{}",
+        to.file_stem().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(&work).unwrap();
+    let out = work.join("out.mbtiles");
+    let mut toml = format!(
+        "{}\n[[sources]]\nname = \"build\"\nmbtiles_path = {:?}\nmin_zoom = 10\nmax_zoom = 12\n\
+         generation_backend = \"auto\"\n\n[sources.database]\nstatement_timeout_ms = 600000\n\
+         application_name = \"tile-build-test\"\n",
+        database_toml().unwrap(),
+        out.to_str().unwrap()
+    );
+    for (name, table) in layers {
+        toml.push_str(&format!(
+            "\n[[sources.layers]]\nname = {name:?}\nschema = {schema:?}\ntable = {table:?}\n"
+        ));
+    }
+    let path = work.join("job.toml");
+    std::fs::write(&path, toml).unwrap();
+    let job = load_config(path.to_str().unwrap()).expect("builder config");
+    let reader = PostgisReader::connect(&job.database).await.unwrap();
+    crate::generate_all_sources(&job, &reader, &create_event_bus(), true, Default::default())
+        .await
+        .expect("generate");
+    // Finished and closed: moving the file alone moves every tile.
+    for companion in ["-wal", "-shm", "-journal"] {
+        let path = format!("{}{companion}", out.display());
+        assert!(!std::path::Path::new(&path).exists(), "{path} left behind");
+    }
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::rename(&out, to).unwrap();
+}
+
+/// The admin definition serving a file `build_elsewhere` built: the same
+/// layers and zooms, `auto`, `mbtiles_path` relative to `files_dir`.
+fn built_source(
+    schema: &str,
+    layers: &[(&str, &str)],
+    mbtiles_path: &str,
+    channel: &str,
+) -> serde_json::Value {
+    let mut definition = on_demand_source(
+        schema,
+        layers,
+        serde_json::json!({ "channel": channel, "mbtiles_path": mbtiles_path }),
+    );
+    definition["generation_backend"] = serde_json::json!("auto");
+    definition
+}
+
+/// Every tile of an MBTiles (raw, by TMS row) and some of its metadata.
+type FileContents = (BTreeMap<(u8, u32, u32), Vec<u8>>, Vec<Option<String>>);
+
+/// Every tile of the MBTiles at `path` and its metadata, read through a
+/// connection of its own.
+fn file_contents(path: &std::path::Path) -> FileContents {
+    let store = MbtilesStore::open(path.to_str().unwrap()).unwrap();
+    let tiles = store
+        .all_tile_coords()
+        .unwrap()
+        .into_iter()
+        .map(|(z, x, y)| ((z, x, y), store.get_tile_raw_tms(z, x, y).unwrap().unwrap()))
+        .collect();
+    let metadata = ["name", "format", "minzoom", "maxzoom", "bounds", "json"]
+        .iter()
+        .map(|k| store.get_metadata(k).unwrap())
+        .collect();
+    (tiles, metadata)
+}
+
+/// The `name` of the first `layer` feature at `at`, z12, in the MBTiles at
+/// `path` (read through a connection of its own, so from the file itself).
+fn name_in_file(path: &std::path::Path, layer: &str, at: (f64, f64)) -> Option<String> {
+    let store = MbtilesStore::open(path.to_str().unwrap()).unwrap();
+    layers_at(&store, at.0, at.1, 12)
+        .get(layer)
+        .and_then(|f| f.first())
+        .map(|p| p["name"].clone())
+}
+
+/// Wait until the file at `path` has `want` at `at`.
+async fn file_reaches(path: &std::path::Path, layer: &str, at: (f64, f64), want: &str) {
+    let reached = tokio::time::timeout(Duration::from_secs(20), async {
+        while name_in_file(path, layer, at).as_deref() != Some(want) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the file never had {want:?}: {:?}",
+        name_in_file(path, layer, at)
+    );
+}
+
+/// A file `generate` built in a separate step, moved into `files_dir`, is
+/// served by an admin source PUT with a file-backed backend: the PUT opens it
+/// as it is (it neither regenerates nor rewrites it), and a NOTIFY then
+/// updates its tiles, in the file.
+#[tokio::test]
+async fn an_admin_source_serves_a_file_built_elsewhere_and_takes_its_updates() {
+    let Some(db) = TestDb::new(
+        "it_built",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_built_parks', '', 'it_built');",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let layers = [("it_built_parks", "parks")];
+    let files = db.dir.join("files");
+    let file = files.join("tiles/it-built-1.mbtiles");
+    build_elsewhere(&db, "it_built", &layers, &file).await;
+    // A row added after the build, without a notification: a PUT that
+    // regenerated the file would draw it.
+    db.exec(&format!(
+        "SET session_replication_role = replica;
+         INSERT INTO parks VALUES (2, 'Unheard', {});
+         SET session_replication_role = DEFAULT;",
+        square(WEST.0, WEST.1, 0.002)
+    ))
+    .await;
+    let built = file_contents(&file);
+    assert!(!built.0.is_empty(), "the build wrote tiles");
+
+    let mut d = Dynamic::with_files_dir(&db, &files);
+    let (status, body) =
+        d.h.put(
+            "it-built",
+            built_source("it_built", &layers, "tiles/it-built-1.mbtiles", "it_built"),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["source"]["definition"]["mbtiles_path"],
+        "tiles/it-built-1.mbtiles"
+    );
+    assert_eq!(
+        std::path::PathBuf::from(&d.h.registry.get("it-built").unwrap().config.mbtiles_path),
+        std::fs::canonicalize(&file).unwrap()
+    );
+    // Opened as it was: not regenerated, not rewritten
+    assert!(file_contents(&file) == built, "the PUT changed the file");
+    assert_eq!(
+        d.name_at("it-built", "it_built_parks", PARIS).await,
+        "Luxembourg"
+    );
+    assert_eq!(d.tile("it-built", WEST, 12).await, None, "never drawn");
+
+    d.listening(&["it_built"]).await;
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "it-built").await;
+    assert_eq!(
+        name_in_file(&file, "it_built_parks", PARIS).as_deref(),
+        Some("Jardin"),
+        "the update is in the file"
+    );
+    assert_eq!(
+        d.name_at("it-built", "it_built_parks", PARIS).await,
+        "Jardin"
+    );
+
+    // Removed, the source leaves its file
+    assert_eq!(
+        d.h.delete("it-built").await,
+        axum::http::StatusCode::NO_CONTENT
+    );
+    assert!(file.exists());
+}
+
+/// An on-demand source replaced by the file built for it (the swap of a tile
+/// build): once the PUT has returned and the new definition shows, a NOTIFY
+/// sent at once reaches the file. The on-demand render cache stays in the
+/// cache directory with `files_dir` set.
+#[tokio::test]
+async fn a_notify_right_after_an_on_demand_source_is_replaced_by_its_file_reaches_the_file() {
+    let Some(db) = TestDb::new(
+        "it_swap",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_swap_parks', '', 'it_swap');",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let layers = [("it_swap_parks", "parks")];
+    let files = db.dir.join("files");
+    let mut d = Dynamic::with_files_dir(&db, &files);
+    let channel = serde_json::json!({ "channel": "it_swap" });
+    let (status, body) =
+        d.h.put("it-swap", on_demand_source("it_swap", &layers, channel))
+            .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    assert_eq!(
+        d.name_at("it-swap", "it_swap_parks", PARIS).await,
+        "Luxembourg"
+    );
+    let render_cache =
+        std::path::PathBuf::from(&d.h.registry.get("it-swap").unwrap().config.mbtiles_path);
+    assert!(render_cache.starts_with(d.h.dir.join("on_demand")));
+    // On demand, it takes edits (its update worker is running from here on)
+    d.listening(&["it_swap"]).await;
+    db.exec("UPDATE parks SET name = 'On demand' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "it-swap").await;
+    assert_eq!(
+        d.name_at("it-swap", "it_swap_parks", PARIS).await,
+        "On demand"
+    );
+
+    let file = files.join("it-swap-1.mbtiles");
+    build_elsewhere(&db, "it_swap", &layers, &file).await;
+    let (status, body) =
+        d.h.put(
+            "it-swap",
+            built_source("it_swap", &layers, "it-swap-1.mbtiles", "it_swap"),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["result"], "replaced");
+    // The confirmation a builder waits for: the new definition is live
+    let (_, view) = d.h.get("/admin/sources/it-swap").await;
+    assert_eq!(view["definition"]["generation_backend"], "auto");
+    assert_eq!(view["definition"]["mbtiles_path"], "it-swap-1.mbtiles");
+
+    db.exec("UPDATE parks SET name = 'Right after' WHERE id = 1")
+        .await;
+    file_reaches(&file, "it_swap_parks", PARIS, "Right after").await;
+    assert_eq!(
+        d.name_at("it-swap", "it_swap_parks", PARIS).await,
+        "Right after"
+    );
+    assert!(!render_cache.exists(), "the render cache went with it");
+}
+
+/// An update batch running on the on-demand definition while the built file
+/// replaces it is applied again to the file: the batch is held inside its
+/// first query (the table locked) across the PUT.
+#[tokio::test]
+async fn an_update_in_flight_while_on_demand_is_replaced_by_its_file_reaches_the_file() {
+    let Some(db) = TestDb::new(
+        "it_inflight",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let layers = [("it_inflight_parks", "parks")];
+    let files = db.dir.join("files");
+    let d = Dynamic::with_files_dir(&db, &files);
+    let channel = serde_json::json!({ "channel": "it_inflight" });
+    let (status, body) =
+        d.h.put(
+            "it-inflight",
+            on_demand_source("it_inflight", &layers, channel),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    d.listening(&["it_inflight"]).await;
+    let file = files.join("it-inflight-1.mbtiles");
+    build_elsewhere(&db, "it_inflight", &layers, &file).await;
+    let on_demand = d.h.registry.get("it-inflight").unwrap();
+
+    // A transaction that holds the table, with the change in it.
+    let tls = crate::pgtls::make_tls_connector(&db.config.database).unwrap();
+    let (holder, connection) = db.config.database.pg_config().connect(tls).await.unwrap();
+    tokio::spawn(connection);
+    holder
+        .batch_execute(
+            "BEGIN;
+             LOCK TABLE it_inflight.parks IN ACCESS EXCLUSIVE MODE;
+             SET LOCAL session_replication_role = replica;
+             UPDATE it_inflight.parks SET name = 'In flight' WHERE id = 1;",
+        )
+        .await
+        .unwrap();
+    // Its notification, sent now (no trigger: the only one there is).
+    db.exec(r#"SELECT pg_notify('it_inflight', '{"layer": "it_inflight_parks", "id": 1}')"#)
+        .await;
+    // The batch is in its first query, on the on-demand definition.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let waiting: i64 = db
+                .client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND query LIKE '%it_inflight%'
+                       AND pid <> pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the update batch never queried");
+
+    let (status, body) =
+        d.h.put(
+            "it-inflight",
+            built_source(
+                "it_inflight",
+                &layers,
+                "it-inflight-1.mbtiles",
+                "it_inflight",
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert!(on_demand.is_retired());
+    drop(on_demand);
+    assert_eq!(
+        name_in_file(&file, "it_inflight_parks", PARIS).as_deref(),
+        Some("Luxembourg")
+    );
+    holder.batch_execute("COMMIT").await.unwrap();
+
+    file_reaches(&file, "it_inflight_parks", PARIS, "In flight").await;
+    assert_eq!(
+        d.name_at("it-inflight", "it_inflight_parks", PARIS).await,
+        "In flight"
+    );
+}
+
+// --- statement_timeout and application_name ---------------------------------
+
+/// `statement_timeout` (as `SHOW` gives it) and `application_name` (as
+/// `pg_stat_activity` shows it to another session) of `client`'s connection.
+async fn session_settings(db: &TestDb, client: &deadpool_postgres::Object) -> (String, String) {
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let timeout: String = client
+        .query_one("SHOW statement_timeout", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let name: String = db
+        .client
+        .query_one(
+            "SELECT application_name FROM pg_stat_activity WHERE pid = $1",
+            &[&pid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    (timeout, name)
+}
+
+fn settings(timeout: &str, name: &str) -> (String, String) {
+    (timeout.to_string(), name.to_string())
+}
+
+/// `statement_timeout_ms` and `application_name` reach the server on every
+/// connection tilefeed opens: `[database]`'s (generate's reader), a config
+/// source's own database (its generation reader, inheriting what it leaves
+/// out), a source pool (where an explicit timeout replaces
+/// `query_timeout_secs`), and an admin source's pool.
+#[tokio::test]
+async fn statement_timeout_and_application_name_reach_the_server() {
+    let Some(db) = TestDb::new(
+        "it_session",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut config = db.config.clone();
+    config.database.statement_timeout_ms = Some(600_000);
+    config.database.application_name = Some("it-session-default".into());
+    config.validate().unwrap();
+
+    // `generate`'s reader on [database]
+    let reader = PostgisReader::connect(&config.database).await.unwrap();
+    assert_eq!(
+        session_settings(&db, &reader.client().await.unwrap()).await,
+        settings("10min", "it-session-default")
+    );
+
+    // A config source's own database, through its generation reader
+    let source = |database: serde_json::Value| -> crate::config::SourceConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "it_session_own",
+            "mbtiles_path": db.dir.join("own.mbtiles"),
+            "min_zoom": 0,
+            "max_zoom": 1,
+            "database": database,
+            "layers": [{ "name": "it_session_parks", "schema": "it_session", "table": "parks" }],
+        }))
+        .unwrap()
+    };
+    let own = source(serde_json::json!({
+        "statement_timeout_ms": 90_000,
+        "application_name": "tile-build-7",
+    }));
+    own.validate().unwrap();
+    let reader = crate::generation_reader(&config, &own).unwrap().unwrap();
+    assert_eq!(
+        session_settings(&db, &reader.client().await.unwrap()).await,
+        settings("90s", "tile-build-7")
+    );
+    let inherits = source(serde_json::json!({}));
+    let reader = crate::generation_reader(&config, &inherits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session_settings(&db, &reader.client().await.unwrap()).await,
+        settings("10min", "it-session-default")
+    );
+
+    // Source pools: query_timeout_secs unless the database sets its own
+    let pools = crate::pools::Pools::new(&config.source_pools);
+    let plain = pools.get(&db.config.database).unwrap();
+    assert_eq!(
+        session_settings(&db, &plain.reader.client().await.unwrap()).await,
+        settings("30s", "")
+    );
+    let tenant = crate::config::SourceDatabaseConfig {
+        statement_timeout_ms: Some(5_000),
+        application_name: Some("tenant-7".into()),
+        ..Default::default()
+    }
+    .resolve(&db.config.database)
+    .unwrap();
+    let pool = pools.get(&tenant).unwrap();
+    assert!(!Arc::ptr_eq(&pool, &plain), "other settings, another pool");
+    assert_eq!(
+        session_settings(&db, &pool.reader.client().await.unwrap()).await,
+        settings("5s", "tenant-7")
+    );
+    // [database]'s timeout (raised for long generations) doesn't reach source
+    // pools: a config source's, and an admin source's without a `database`.
+    let pool = crate::source_pool(&config, &pools, &inherits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session_settings(&db, &pool.reader.client().await.unwrap()).await,
+        settings("30s", "it-session-default")
+    );
+    let h = crate::admin::tests::Harness::new(config.clone());
+    let (status, body) = h
+        .put(
+            "it-session-plain",
+            on_demand_source(
+                "it_session",
+                &[("it_session_parks", "parks")],
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let live = h.registry.get("it-session-plain").unwrap();
+    assert_eq!(
+        session_settings(
+            &db,
+            &live.pool.as_ref().unwrap().reader.client().await.unwrap()
+        )
+        .await,
+        settings("30s", "it-session-default")
+    );
+
+    // An admin source's pool, from its definition
+    let d = Dynamic::start(&db);
+    let (status, body) =
+        d.h.put(
+            "it-session",
+            on_demand_source(
+                "it_session",
+                &[("it_session_parks", "parks")],
+                serde_json::json!({
+                    "database": { "statement_timeout_ms": 45_000, "application_name": "it-session-admin" },
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["source"]["definition"]["database"]["application_name"],
+        "it-session-admin"
+    );
+    let live = d.h.registry.get("it-session").unwrap();
+    let pool = live.pool.as_ref().unwrap();
+    assert_eq!(
+        session_settings(&db, &pool.reader.client().await.unwrap()).await,
+        settings("45s", "it-session-admin")
+    );
 }

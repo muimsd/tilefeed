@@ -120,6 +120,29 @@ min_zoom = 6   # only in tiles at zoom 6-14 (the source's max_zoom)
 | `pool_size` | int | no | Connection pool size |
 | `sslmode` | string | no | TLS mode, libpq semantics: `"disable"`, `"prefer"` (default), `"require"`, `"verify-ca"`, `"verify-full"` |
 | `sslrootcert` | string | no | PEM file with the CA certificate(s) to verify the server against. Required for `verify-ca`; for `verify-full` defaults to the bundled Mozilla (webpki) roots |
+| `statement_timeout_ms` | int | no | `statement_timeout` of every connection, in milliseconds; `0` turns it off. Unset: the server's default (a role's `ALTER ROLE … SET statement_timeout`, say), except in [`[source_pools]`](#source_pools) pools, which use `query_timeout_secs`. |
+| `application_name` | string | no | `application_name` of every connection (1–63 printable ASCII characters), as `pg_stat_activity` shows it |
+
+`statement_timeout_ms` and `application_name` are sent when each connection
+opens (`statement_timeout` as the startup option `-c statement_timeout=…`,
+which some poolers such as PgBouncer reject unless configured to ignore it), on
+every connection the process makes to that database: generation, updates,
+on-demand renders and the LISTEN connection. A [source's
+`database`](#sourcesdatabase) inherits them unless it sets its own, except
+that `[database]`'s `statement_timeout_ms` never reaches [`[source_pools]`](#source_pools)
+pools (renders and updates of sources with a `database`, and of admin
+sources): only a source's own replaces their `query_timeout_secs`. Neither
+key is part of what a build's work file and crash journal are matched by, so
+`generate --resume` resumes after a change of either. libpq's own
+`options` key is not read: these two keys are how to set them. For example, a
+`generate` whose role's default timeout is too short for its large reads:
+
+```toml
+[database]
+# ...
+statement_timeout_ms = 600000          # 10 minutes, this process only
+application_name = "tile-build-42"     # find its backends in pg_stat_activity
+```
 
 `sslmode` applies to both the connection pool and the LISTEN/NOTIFY connection:
 
@@ -223,14 +246,16 @@ A source's own connection settings. Every key left out comes from `[database]`.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `host`, `port`, `dbname`, `user`, `sslmode`, `sslrootcert` | | As in `[database]` |
+| `host`, `port`, `dbname`, `user`, `sslmode`, `sslrootcert`, `statement_timeout_ms`, `application_name` | | As in `[database]` |
 | `password` | string | The password. Not with `password_env`. |
 | `password_env` | string | Read the password from this environment variable instead (for admin API definitions it must start with `[admin] password_env_prefix`) |
 
 With neither `password` nor `password_env`, `[database]`'s password is used only
 when `host`, `port`, `user`, `sslmode` and `sslrootcert` are all `[database]`'s; otherwise none is sent
 (trust, peer or certificate authentication). Sources with identical settings share
-one connection pool, sized and timed by `[source_pools]`. Passwords are never
+one connection pool, sized and timed by `[source_pools]` (the source's own
+`statement_timeout_ms`, not one inherited from `[database]`, replaces its
+`query_timeout_secs` as the statement timeout). Passwords are never
 logged or shown.
 
 ```toml
@@ -251,7 +276,7 @@ Connection pools of sources that have a `database` (from the config file or the 
 | `max_size` | int | 2 | Connections per pool. Pools open no connection until first used. |
 | `idle_timeout_secs` | int | 300 | Close connections unused for this long |
 | `connect_timeout_secs` | int | 5 | Give up connecting after this long |
-| `query_timeout_secs` | int | 30 | `statement_timeout` of every statement, the longest wait for a free connection, and the longest on-demand render. A config source's full generation uses a pool of its own without it. |
+| `query_timeout_secs` | int | 30 | `statement_timeout` of every statement (unless the source's own `database` sets `statement_timeout_ms`), the longest wait for a free connection, and the longest on-demand render. A config source's full generation uses a pool of its own without it. |
 
 ### `[admin]`
 
@@ -261,7 +286,8 @@ Turns on the [admin API](admin-api.md) of `serve`, which adds, replaces and remo
 |-------|------|---------|-------------|
 | `bind` | string | required | `host:port`, or a Unix socket path (`/run/tilefeed/admin.sock`, or `unix:` followed by a path) |
 | `token_env` | string | `TILEFEED_ADMIN_TOKEN` | Environment variable holding the bearer token (16 characters or more). `serve` won't start without it. |
-| `cache_dir` | string | required | Directory for admin sources' MBTiles files. Not to be shared by two running processes. |
+| `cache_dir` | string | required | Directory for admin sources' MBTiles files: on-demand render caches and pre-build work files, and without `files_dir` the files sources serve. Not to be shared by two running processes. |
+| `files_dir` | string | none | Directory of the MBTiles files that admin sources serving a file (any backend but `on_demand`) name in `mbtiles_path`, which is then relative to it instead of `cache_dir`. Must exist when `serve` starts (it isn't created). tilefeed never deletes or empties anything in it, so it can outlive the process and be shared with another process serving the same files. |
 | `password_env_prefix` | string | `TILEFEED_PG_` | Required prefix of `password_env` in admin API definitions |
 
 ### `[[sources.layers]]`

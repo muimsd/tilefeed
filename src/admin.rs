@@ -17,8 +17,8 @@
 //!
 //! Rules for admin sources on top of the config file's:
 //! - the id is `[a-z0-9][a-z0-9_-]{0,63}`, and `name` (when given) matches it;
-//! - `mbtiles_path` is relative to `[admin] cache_dir` (default
-//!   `{id}.mbtiles`) and can't leave it;
+//! - `mbtiles_path` is relative to `[admin] files_dir` when set, else to
+//!   `[admin] cache_dir` (default `{id}.mbtiles`), and can't leave it;
 //! - unknown keys are an error, so a typo doesn't fall back to a default;
 //! - no `watch_files`, and `database.password_env` must start with
 //!   `[admin] password_env_prefix`.
@@ -72,10 +72,11 @@ pub fn valid_source_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// `mbtiles_path` of an admin source, relative to the cache directory:
+/// `mbtiles_path` of an admin source, relative to `dir` (the files
+/// directory, else the cache directory; `what` names it in the error):
 /// segments of `[a-z0-9_.-]` not starting with `.` (so never `.` or `..`),
-/// ending in `.mbtiles`. Returns the path under `cache_dir`.
-pub fn cache_path(cache_dir: &Path, relative: &str) -> Result<PathBuf, String> {
+/// ending in `.mbtiles`. Returns the path under `dir`.
+pub fn cache_path(dir: &Path, relative: &str, what: &str) -> Result<PathBuf, String> {
     let plain_segment = |s: &str| {
         !s.is_empty()
             && !s.starts_with('.')
@@ -88,11 +89,11 @@ pub fn cache_path(cache_dir: &Path, relative: &str) -> Result<PathBuf, String> {
         && relative.split('/').all(plain_segment);
     if !ok {
         return Err(format!(
-            "mbtiles_path {relative:?} must be a relative path inside the cache directory: \
+            "mbtiles_path {relative:?} must be a relative path inside {what}: \
              lowercase letters, digits, _, - and . (no segment starting with .), ending in .mbtiles"
         ));
     }
-    Ok(cache_dir.join(relative))
+    Ok(dir.join(relative))
 }
 
 /// Constant-time comparison of a presented token with the expected one's
@@ -215,6 +216,8 @@ struct Admin {
     cache: Option<Arc<TileCache>>,
     /// `[admin] cache_dir`, canonical.
     cache_dir: PathBuf,
+    /// `[admin] files_dir`, canonical, when set.
+    files_dir: Option<PathBuf>,
     token: [u8; 32],
     locks: KeyedLocks,
     /// MBTiles paths claimed by PUTs in progress, with the id claiming each.
@@ -266,6 +269,25 @@ pub fn build_admin(
     build_admin_with_token(config, registry, pools, cache, &token)
 }
 
+/// `[admin] files_dir`, canonical: an existing directory, never created
+/// (a typo would otherwise serve from an empty directory), and not one of
+/// the directories tilefeed empties under `cache_dir`.
+fn files_dir(dir: &str, cache_dir: &Path) -> Result<PathBuf> {
+    let canonical = std::fs::canonicalize(dir)
+        .with_context(|| format!("[admin] files_dir {dir} must be an existing directory"))?;
+    if !canonical.is_dir() {
+        bail!("[admin] files_dir {dir} is not a directory");
+    }
+    for owned in [ON_DEMAND_DIR, BUILDS_DIR] {
+        if canonical.starts_with(cache_dir.join(owned)) {
+            bail!(
+                "[admin] files_dir {dir} can't be inside cache_dir/{owned}, which tilefeed empties"
+            );
+        }
+    }
+    Ok(canonical)
+}
+
 /// [`build_admin`] with the token given rather than read from the environment.
 fn build_admin_with_token(
     config: Arc<AppConfig>,
@@ -282,6 +304,11 @@ fn build_admin_with_token(
         .with_context(|| format!("[admin] cache_dir {} can't be created", admin.cache_dir))?;
     let cache_dir = std::fs::canonicalize(&admin.cache_dir)
         .with_context(|| format!("[admin] cache_dir {}", admin.cache_dir))?;
+    let files_dir = admin
+        .files_dir
+        .as_deref()
+        .map(|dir| files_dir(dir, &cache_dir))
+        .transpose()?;
     // Render caches of a previous run: nothing is persisted, and their data
     // may have changed while nothing was listening.
     let renders = cache_dir.join(ON_DEMAND_DIR);
@@ -345,6 +372,7 @@ fn build_admin_with_token(
         pools,
         cache,
         cache_dir,
+        files_dir,
         token: Sha256::digest(token.trim().as_bytes()).into(),
         locks: KeyedLocks::default(),
         claims: Default::default(),
@@ -479,12 +507,19 @@ fn unix_secs(t: SystemTime) -> u64 {
 impl Admin {
     /// A source as the admin API shows it. The definition is serialized with
     /// its password redacted; an admin source's `mbtiles_path` is shown
-    /// relative to the cache directory, as it was given.
+    /// relative to its directory (the files directory or the cache
+    /// directory), as it was given.
     fn view(&self, source: &LiveSource) -> Value {
         let mut definition = serde_json::to_value(&source.config).unwrap_or(Value::Null);
         strip_nulls(&mut definition);
         if source.origin == Origin::Admin {
-            if let Ok(rel) = Path::new(&source.config.mbtiles_path).strip_prefix(&self.cache_dir) {
+            let path = Path::new(&source.config.mbtiles_path);
+            let dir = if source.config.renders_on_demand() {
+                &self.cache_dir
+            } else {
+                self.files_base()
+            };
+            if let Ok(rel) = path.strip_prefix(dir) {
                 definition["mbtiles_path"] = Value::String(rel.to_string_lossy().to_string());
             }
         }
@@ -520,9 +555,16 @@ impl Admin {
         })
     }
 
+    /// Where the files of sources serving a file are: `files_dir`, else
+    /// `cache_dir`.
+    fn files_base(&self) -> &Path {
+        self.files_dir.as_deref().unwrap_or(&self.cache_dir)
+    }
+
     /// Parse and check a PUT body: the definition the source would get. A
-    /// source serving a file gets its `mbtiles_path` resolved under the cache
-    /// directory; an on-demand source's is left empty, for `put` to pick.
+    /// source serving a file gets its `mbtiles_path` resolved under the files
+    /// directory (else the cache directory); an on-demand source's is left
+    /// empty, for `put` to pick.
     fn parse_definition(&self, id: &str, body: &[u8]) -> Result<SourceConfig, ApiError> {
         let invalid = |message: String| ApiError::bad_request("invalid_definition", message);
         let mut input: Value = serde_json::from_slice(body)
@@ -593,25 +635,31 @@ impl Admin {
             return Ok(definition);
         }
         let relative = relative.unwrap_or_else(|| format!("{id}.mbtiles"));
-        if Path::new(&relative).starts_with(ON_DEMAND_DIR) {
+        let base = self.files_base();
+        let what = if self.files_dir.is_some() {
+            "[admin] files_dir"
+        } else {
+            "the cache directory"
+        };
+        if base == self.cache_dir && Path::new(&relative).starts_with(ON_DEMAND_DIR) {
             return Err(invalid(format!(
                 "mbtiles_path can't be in {ON_DEMAND_DIR}/, where tilefeed keeps render caches"
             )));
         }
-        let path = cache_path(&self.cache_dir, &relative).map_err(invalid)?;
-        // A symlink inside the cache directory, the file's or a directory's,
-        // must not lead out of it.
+        let path = cache_path(base, &relative, what).map_err(invalid)?;
+        // A symlink inside the directory, the file's or a directory's, must
+        // not lead out of it, nor into the render caches.
         let resolved = if std::fs::symlink_metadata(&path).is_ok() {
             std::fs::canonicalize(&path).ok()
         } else {
             path.parent().and_then(|p| std::fs::canonicalize(p).ok())
         };
         let inside = resolved.is_some_and(|p| {
-            p.starts_with(&self.cache_dir) && !p.starts_with(self.cache_dir.join(ON_DEMAND_DIR))
+            p.starts_with(base) && !p.starts_with(self.cache_dir.join(ON_DEMAND_DIR))
         });
         if !inside {
             return Err(invalid(format!(
-                "mbtiles_path {relative:?} is not a file in an existing directory inside the cache directory"
+                "mbtiles_path {relative:?} is not a file in an existing directory inside {what}"
             )));
         }
         definition.mbtiles_path = path.to_string_lossy().to_string();
@@ -823,7 +871,7 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
         .database
         .clone()
         .unwrap_or_default()
-        .resolve(&admin.config.database)
+        .resolve_for_pool(&admin.config.database)
         .map_err(|e| ApiError::bad_request("invalid_definition", format!("database: {e:#}")))?;
     let pool = admin
         .pools

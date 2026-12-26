@@ -1988,6 +1988,8 @@ mod tests {
             pool_size: Some(1),
             sslmode: crate::config::SslMode::Disable,
             sslrootcert: None,
+            statement_timeout_ms: None,
+            application_name: None,
         };
         (source, PostgisReader::lazy(&db).unwrap())
     }

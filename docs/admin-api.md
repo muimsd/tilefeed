@@ -35,6 +35,7 @@ dbname = "tenants"
 bind = "127.0.0.1:3001"    # or a Unix socket: "/run/tilefeed/admin.sock" (or "unix:/run/…")
 token_env = "TILEFEED_ADMIN_TOKEN"   # default
 cache_dir = "/var/lib/tilefeed/sources"
+# files_dir = "/var/lib/tilefeed/tiles"  # files sources serve (default: cache_dir)
 # password_env_prefix = "TILEFEED_PG_"   # default
 
 [source_pools]             # pools of admin sources (all defaults shown)
@@ -58,7 +59,8 @@ the API can't change or remove the config file's.
 |---|---|---|
 | `bind` | required | `host:port`, or a Unix socket path (`/…` or `unix:/…`, created with mode `0600`; a stale socket file is replaced). Keep a TCP address private: a non-loopback address is logged as a warning. The admin API never shares the tile port. |
 | `token_env` | `TILEFEED_ADMIN_TOKEN` | Environment variable holding the bearer token. **`serve` refuses to start** when it is unset or shorter than 16 characters. |
-| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup, and its `builds/` subdirectory (pre-build work files, removed at startup unless another process is building into one, and crash journals, kept across restarts), so **two running processes must not share a `cache_dir`** (in a rolling restart, give each its own). |
+| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup, and its `builds/` subdirectory (pre-build work files, removed at startup unless another process is building into one, and crash journals, kept across restarts), so **two running processes must not share a `cache_dir`** (in a rolling restart, give each its own). Without `files_dir`, the files sources serve are here too. |
+| `files_dir` | none | Directory of the files that sources serving a file name in `mbtiles_path` (see [Backends and `mbtiles_path`](#backends-and-mbtiles_path)), instead of `cache_dir`. It must exist when `serve` starts (it isn't created: a typo would otherwise serve from an empty directory), and can't be inside `cache_dir/on_demand/` or `cache_dir/builds/`. tilefeed never creates, deletes or empties anything in it, so it can outlive a process whose `cache_dir` is thrown away, and two processes (a rolling restart) may serve the same files from it. |
 | `password_env_prefix` | `TILEFEED_PG_` | A definition's `database.password_env` must start with this, so a definition can't read any other environment variable. |
 
 The admin API only runs under `serve`; `watch` and `run` ignore `[admin]`
@@ -177,7 +179,8 @@ settings, the `memory` settings that shape tiles (`bounds`, `buffer`,
 the memory encoder, or another database host, port, `dbname` or `user`
 (another role may see other rows). A change of `password`, TLS settings, `channel` or
 `max_concurrent_renders` keeps them (the tiles are still right), and reads
-nothing from the database.
+nothing from the database. So does a change of `database.statement_timeout_ms`
+or `database.application_name`.
 
 The listener starts LISTENing on a channel no other source used moments after
 the response; `GET /admin/health` lists the channels it LISTENs on.
@@ -297,7 +300,7 @@ One [source view](#source-view), or `404` (`not_found`).
 | `origin` | `"admin"` or `"config"` (a config file source: read-only here). |
 | `version` | Increases with every definition (PUT) within one process run (config sources take the first numbers) and starts again after a restart. Opaque otherwise. |
 | `updated_at` | Unix time (seconds) of the PUT that made this definition. |
-| `definition` | The definition as stored, with unset keys left out and defaults filled in. It is not meant to be sent back as a PUT: keep your own copy of what you PUT. **Passwords are always `"[redacted]"`**; `password_env` shows the variable's name. An admin source's `mbtiles_path` is relative to `cache_dir`; an on-demand source's is the render cache tilefeed chose (informational). A config source's is as in the config file. |
+| `definition` | The definition as stored, with unset keys left out and defaults filled in. It is not meant to be sent back as a PUT: keep your own copy of what you PUT. **Passwords are always `"[redacted]"`**; `password_env` shows the variable's name. An admin source's `mbtiles_path` is relative to `files_dir` (else `cache_dir`), as it was PUT; an on-demand source's is the render cache tilefeed chose, relative to `cache_dir` (informational). A config source's is as in the config file. |
 | `state.channel` | The NOTIFY channel the source's updates are heard on (its `channel`, else `[updates] channel`). |
 | `state.max_concurrent_renders` | The source's cap on concurrent on-demand renders. |
 | `state.renders_in_flight` | On-demand renders running now. |
@@ -452,12 +455,31 @@ tilefeed never *generates* an admin source:
   under `cache_dir/on_demand/`. Don't send `mbtiles_path` (`400`).
 - **Any other backend** serves an MBTiles file you built (for example with
   `tilefeed generate`) and applies incremental updates to it. `mbtiles_path` is
-  relative to `cache_dir` (default `{id}.mbtiles`): segments of `a-z`, `0-9`,
-  `_`, `-` and `.`, none starting with `.`, ending in `.mbtiles`, not under
-  `on_demand/`, in a directory that exists. Neither the file nor a directory
-  may lead out of `cache_dir` through a symlink. The file must exist
+  relative to `files_dir` when it is set, else to `cache_dir` (default
+  `{id}.mbtiles`): segments of `a-z`, `0-9`, `_`, `-` and `.`, none starting
+  with `.` (so no `..`, and no absolute path), ending in `.mbtiles`, in a
+  directory that exists (without `files_dir`, not under `on_demand/`).
+  Neither the file nor a directory may lead out of that directory, or into
+  `cache_dir/on_demand/`, through a symlink. The file must exist
   (`422 mbtiles_error`), and only one source may serve it (`409 path_in_use`,
   whatever name it goes by). tilefeed never deletes it.
+
+  The PUT opens the file as it is: nothing is generated or rewritten (whatever
+  the backend says), and updates heard from then on are applied to it. The
+  backend only says how those updates draw tiles, so give the one the file was
+  built with, with the same layers, zooms and settings. Replacing an on-demand
+  source with its built file this way is safe at any moment: a NOTIFY sent once
+  the PUT has returned reaches the file, and an update that was being applied
+  to the on-demand definition during the PUT is applied to the file too.
+
+  ```sh
+  # A builder, separately: generate into a work location, then move the
+  # finished file into files_dir.
+  tilefeed generate -c job.toml        # [[sources]] mbtiles_path = "/builds/42/out.mbtiles"
+  mv /builds/42/out.mbtiles /var/lib/tilefeed/tiles/parks-42.mbtiles
+  curl -X PUT …/admin/sources/parks -d '{"generation_backend": "auto",
+    "mbtiles_path": "parks-42.mbtiles", "channel": "tenant_42", "layers": […]}'
+  ```
 
 ## Databases and pools
 
@@ -485,14 +507,24 @@ out comes from `[database]`:
 - Connecting gives up after `connect_timeout_secs`; waiting for a free
   connection after `query_timeout_secs`; and every statement runs with
   `statement_timeout = query_timeout_secs` (sent as a startup option, which
-  some poolers such as PgBouncer reject unless configured to ignore it).
+  some poolers such as PgBouncer reject unless configured to ignore it), or
+  the definition's own `database.statement_timeout_ms` when it sets one.
+  `[database] statement_timeout_ms` never reaches these pools, so a render
+  abandoned after `query_timeout_secs` doesn't leave its statement holding one
+  of the pool's connections.
+- `database.application_name` names the pool's connections in
+  `pg_stat_activity`; it defaults to `[database]`'s (see the
+  [configuration reference](configuration.md#database)). Sources that differ in
+  either key don't share a pool. Neither changes a source's pre-build
+  fingerprint (nor do `password`, `password_env`, `sslmode` and
+  `sslrootcert`), so changing them keeps its crash journal and work file.
 - Passwords never appear in logs, errors, the admin API, metrics or TileJSON.
 
 Config file sources may have a `database` too; they then use a pool from
 `[source_pools]` as well for renders and updates. Their full generation (at
 startup, or for `watch_files`) runs through a pool of its own, sized like
-`[database]`'s and without the statement timeout, since an export is one long
-query. Config sources without a `database` keep using `[database]` exactly as
+`[database]`'s and without the `query_timeout_secs` statement timeout, since an
+export is one long query (a `statement_timeout_ms` of theirs still applies). Config sources without a `database` keep using `[database]` exactly as
 before.
 
 ## Updates (LISTEN/NOTIFY)

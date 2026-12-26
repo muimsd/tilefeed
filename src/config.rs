@@ -104,6 +104,15 @@ pub struct DatabaseConfig {
     /// Mozilla (webpki) roots are used when unset.
     #[serde(default)]
     pub sslrootcert: Option<String>,
+    /// `statement_timeout` of every connection, in milliseconds (0: none),
+    /// sent as a startup option. Unset: the server's (or role's) default,
+    /// except in `[source_pools]` pools, which use `query_timeout_secs`.
+    #[serde(default)]
+    pub statement_timeout_ms: Option<u64>,
+    /// `application_name` of every connection, as `pg_stat_activity` shows
+    /// it.
+    #[serde(default)]
+    pub application_name: Option<String>,
 }
 
 /// Written by hand so the password never reaches a log line or error message.
@@ -118,6 +127,8 @@ impl std::fmt::Debug for DatabaseConfig {
             .field("pool_size", &self.pool_size)
             .field("sslmode", &self.sslmode)
             .field("sslrootcert", &self.sslrootcert)
+            .field("statement_timeout_ms", &self.statement_timeout_ms)
+            .field("application_name", &self.application_name)
             .finish()
     }
 }
@@ -155,6 +166,8 @@ pub struct SourceDatabaseConfig {
     pub dbname: Option<String>,
     pub sslmode: Option<SslMode>,
     pub sslrootcert: Option<String>,
+    pub statement_timeout_ms: Option<u64>,
+    pub application_name: Option<String>,
 }
 
 impl std::fmt::Debug for SourceDatabaseConfig {
@@ -168,8 +181,38 @@ impl std::fmt::Debug for SourceDatabaseConfig {
             .field("dbname", &self.dbname)
             .field("sslmode", &self.sslmode)
             .field("sslrootcert", &self.sslrootcert)
+            .field("statement_timeout_ms", &self.statement_timeout_ms)
+            .field("application_name", &self.application_name)
             .finish()
     }
+}
+
+/// Longest `application_name` PostgreSQL keeps (it truncates longer ones).
+const MAX_APPLICATION_NAME: usize = 63;
+
+/// Checks of `statement_timeout_ms` and `application_name`, wherever a
+/// database is configured: values the server would reject at connect time
+/// (or silently change) are refused when the config is loaded instead.
+pub fn check_session_settings(
+    statement_timeout_ms: Option<u64>,
+    application_name: Option<&str>,
+    what: &str,
+) -> anyhow::Result<()> {
+    if statement_timeout_ms.is_some_and(|ms| ms > i32::MAX as u64) {
+        anyhow::bail!("{what}: statement_timeout_ms must be at most {}", i32::MAX);
+    }
+    if let Some(name) = application_name {
+        // The server replaces anything but printable ASCII with `?`.
+        let ok = !name.is_empty()
+            && name.len() <= MAX_APPLICATION_NAME
+            && name.chars().all(|c| c.is_ascii() && !c.is_ascii_control());
+        if !ok {
+            anyhow::bail!(
+                "{what}: application_name must be 1-{MAX_APPLICATION_NAME} printable ASCII characters"
+            );
+        }
+    }
+    Ok(())
 }
 
 impl SourceDatabaseConfig {
@@ -195,7 +238,11 @@ impl SourceDatabaseConfig {
         if self.user.as_deref().is_some_and(|u| u.is_empty()) {
             anyhow::bail!("{what}: user is empty");
         }
-        Ok(())
+        check_session_settings(
+            self.statement_timeout_ms,
+            self.application_name.as_deref(),
+            what,
+        )
     }
 
     /// The full connection settings: these, with `default`'s filling the gaps.
@@ -238,7 +285,24 @@ impl SourceDatabaseConfig {
             pool_size: None,
             sslmode,
             sslrootcert,
+            statement_timeout_ms: self.statement_timeout_ms.or(default.statement_timeout_ms),
+            application_name: self
+                .application_name
+                .clone()
+                .or_else(|| default.application_name.clone()),
         })
+    }
+
+    /// [`resolve`](Self::resolve), for a `[source_pools]` pool: the same, but
+    /// `statement_timeout_ms` only when this source sets it. `[database]`'s
+    /// (often raised for long generations) doesn't reach source pools, whose
+    /// statement timeout is `query_timeout_secs` unless the source sets its
+    /// own: a render abandoned after `query_timeout_secs` must not leave its
+    /// statement holding one of the pool's few connections.
+    pub fn resolve_for_pool(&self, default: &DatabaseConfig) -> anyhow::Result<DatabaseConfig> {
+        let mut db = self.resolve(default)?;
+        db.statement_timeout_ms = self.statement_timeout_ms;
+        Ok(db)
     }
 
     /// Whether `other` reads the same data: the same server, database and
@@ -267,9 +331,17 @@ pub struct AdminConfig {
     /// (default `TILEFEED_ADMIN_TOKEN`). The admin API refuses to start
     /// without it.
     pub token_env: Option<String>,
-    /// Directory holding admin sources' MBTiles files. A source's
-    /// `mbtiles_path`, when given, is relative to it and can't leave it.
+    /// Directory holding admin sources' MBTiles files (render caches,
+    /// pre-build work files). Without `files_dir`, a source serving a file
+    /// has its `mbtiles_path` relative to it too.
     pub cache_dir: String,
+    /// Directory of the MBTiles files that admin sources serving a file
+    /// (any backend but `on_demand`) name in `mbtiles_path`, which is then
+    /// relative to it and can't leave it. Must exist. tilefeed never deletes
+    /// or empties anything in it, so unlike `cache_dir` it may outlive the
+    /// process and be shared with one serving the same files.
+    #[serde(default)]
+    pub files_dir: Option<String>,
     /// Prefix an admin source's `database.password_env` must start with
     /// (default `TILEFEED_PG_`), so a definition can't read any variable of
     /// the process environment.
@@ -1055,6 +1127,11 @@ impl AppConfig {
     }
 }
 
+/// The startup `options` setting `statement_timeout` to `ms` milliseconds.
+pub fn statement_timeout_option(ms: u64) -> String {
+    format!("-c statement_timeout={ms}")
+}
+
 impl DatabaseConfig {
     /// Build a tokio-postgres config. Values are set field by field, so
     /// passwords containing spaces or quotes need no escaping.
@@ -1066,6 +1143,12 @@ impl DatabaseConfig {
             .password(&self.password)
             .dbname(&self.dbname)
             .ssl_mode(self.effective_ssl_mode());
+        if let Some(name) = &self.application_name {
+            cfg.application_name(name);
+        }
+        if let Some(ms) = self.statement_timeout_ms {
+            cfg.options(statement_timeout_option(ms));
+        }
         cfg
     }
 
@@ -1396,6 +1479,11 @@ impl AppConfig {
         if let Some(ch) = &self.updates.channel {
             check_channel(ch, "[updates] channel")?;
         }
+        check_session_settings(
+            self.database.statement_timeout_ms,
+            self.database.application_name.as_deref(),
+            "[database]",
+        )?;
         if let Some(db) = &self.updates.listen_database {
             db.validate("[updates] listen_database")?;
         }
@@ -1430,6 +1518,13 @@ impl AppConfig {
             }
             if admin.cache_dir.trim().is_empty() {
                 anyhow::bail!("[admin] cache_dir must name a directory");
+            }
+            if admin
+                .files_dir
+                .as_deref()
+                .is_some_and(|d| d.trim().is_empty())
+            {
+                anyhow::bail!("[admin] files_dir must name a directory");
             }
             if admin.token_env().is_empty() {
                 anyhow::bail!("[admin] token_env must name an environment variable");
@@ -1692,6 +1787,8 @@ mod tests {
             pool_size: Some(4),
             sslmode: SslMode::VerifyFull,
             sslrootcert: Some("/ca.pem".into()),
+            statement_timeout_ms: None,
+            application_name: None,
         };
         let with = |json: &str| -> String {
             let db: SourceDatabaseConfig = serde_json::from_str(json).unwrap();
@@ -1769,6 +1866,8 @@ mod tests {
                 pool_size: None,
                 sslmode: SslMode::default(),
                 sslrootcert: None,
+                statement_timeout_ms: None,
+                application_name: None,
             },
             sources,
             updates: UpdateConfig::default(),
@@ -2146,12 +2245,126 @@ mod tests {
             pool_size: None,
             sslmode: SslMode::Require,
             sslrootcert: None,
+            statement_timeout_ms: None,
+            application_name: None,
         };
         let cfg = db.pg_config();
         assert_eq!(cfg.get_ssl_mode(), tokio_postgres::config::SslMode::Require);
         assert_eq!(cfg.get_password(), Some(&b"has space'quote"[..]));
         assert_eq!(cfg.get_ports(), &[6543]);
         assert_eq!(cfg.get_dbname(), Some("d"));
+    }
+
+    #[test]
+    fn session_settings_reach_the_connection_config() {
+        let db = parse_database("").unwrap();
+        let cfg = db.pg_config();
+        assert_eq!(cfg.get_application_name(), None, "unset: as before");
+        assert_eq!(cfg.get_options(), None);
+
+        let db =
+            parse_database("statement_timeout_ms = 600000\napplication_name = \"tile-build-7\"")
+                .unwrap();
+        assert_eq!(db.statement_timeout_ms, Some(600_000));
+        let cfg = db.pg_config();
+        assert_eq!(cfg.get_application_name(), Some("tile-build-7"));
+        assert_eq!(cfg.get_options(), Some("-c statement_timeout=600000"));
+        let shown = format!("{db:?}");
+        assert!(
+            shown.contains("tile-build-7") && !shown.contains("\"p\""),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_source_database_inherits_session_settings_it_leaves_out() {
+        let default =
+            parse_database("statement_timeout_ms = 1000\napplication_name = \"base\"").unwrap();
+        let resolve = |json: &str| {
+            serde_json::from_str::<SourceDatabaseConfig>(json)
+                .unwrap()
+                .resolve(&default)
+                .unwrap()
+        };
+        let inherited = resolve("{}");
+        assert_eq!(inherited.statement_timeout_ms, Some(1000));
+        assert_eq!(inherited.application_name.as_deref(), Some("base"));
+        let own = resolve(r#"{"statement_timeout_ms": 0, "application_name": "own"}"#);
+        assert_eq!(own.statement_timeout_ms, Some(0), "0 turns it off");
+        assert_eq!(own.application_name.as_deref(), Some("own"));
+    }
+
+    #[test]
+    fn a_source_pool_takes_only_the_sources_own_statement_timeout() {
+        let default =
+            parse_database("statement_timeout_ms = 600000\napplication_name = \"base\"").unwrap();
+        let pooled = |json: &str| {
+            serde_json::from_str::<SourceDatabaseConfig>(json)
+                .unwrap()
+                .resolve_for_pool(&default)
+                .unwrap()
+        };
+        let inherited = pooled("{}");
+        assert_eq!(
+            inherited.statement_timeout_ms, None,
+            "query_timeout_secs applies"
+        );
+        assert_eq!(inherited.application_name.as_deref(), Some("base"));
+        assert_eq!(
+            pooled(r#"{"statement_timeout_ms": 5000}"#).statement_timeout_ms,
+            Some(5000)
+        );
+    }
+
+    #[test]
+    fn session_settings_the_server_would_refuse_or_change_are_refused() {
+        let check = |json: &str| {
+            serde_json::from_str::<SourceDatabaseConfig>(json)
+                .unwrap()
+                .validate("source \"s\": database")
+        };
+        assert!(check(
+            r#"{"statement_timeout_ms": 2147483647, "application_name": "tile-build-1"}"#
+        )
+        .is_ok());
+        for bad in [
+            r#"{"statement_timeout_ms": 2147483648}"#,
+            r#"{"application_name": ""}"#,
+            r#"{"application_name": "caf\u00e9"}"#,
+            r#"{"application_name": "a\nb"}"#,
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+        let long = format!(r#"{{"application_name": "{}"}}"#, "a".repeat(64));
+        let err = check(&long).unwrap_err().to_string();
+        assert!(err.contains("1-63 printable ASCII"), "{err}");
+        // [database] too
+        let mut config = sample_config(vec![]);
+        config.admin = Some(AdminConfig {
+            bind: "127.0.0.1:0".into(),
+            token_env: None,
+            cache_dir: "/tmp/x".into(),
+            files_dir: None,
+            password_env_prefix: None,
+        });
+        config.validate().unwrap();
+        config.database.application_name = Some("x".repeat(64));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("[database]"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_files_dir_is_refused() {
+        let mut config = sample_config(vec![]);
+        config.admin = Some(AdminConfig {
+            bind: "127.0.0.1:0".into(),
+            token_env: None,
+            cache_dir: "/tmp/x".into(),
+            files_dir: Some(" ".into()),
+            password_env_prefix: None,
+        });
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("files_dir"), "{err}");
     }
 
     // --- ServeConfig defaults ---

@@ -33,6 +33,8 @@ pub struct PoolKey {
     dbname: String,
     sslmode: SslMode,
     sslrootcert: Option<String>,
+    statement_timeout_ms: Option<u64>,
+    application_name: Option<String>,
     /// SHA-256 of the password: a changed password is a new pool, and the
     /// key holds no copy of it.
     password: [u8; 32],
@@ -47,6 +49,8 @@ impl PoolKey {
             dbname: db.dbname.clone(),
             sslmode: db.sslmode,
             sslrootcert: db.sslrootcert.clone(),
+            statement_timeout_ms: db.statement_timeout_ms,
+            application_name: db.application_name.clone(),
             password: Sha256::digest(db.password.as_bytes()).into(),
         }
     }
@@ -93,7 +97,9 @@ impl Pools {
     }
 
     /// The pool for these settings: the one sources with the same settings
-    /// already use, or a new one. Connects to nothing.
+    /// already use, or a new one. Connects to nothing. A source's settings
+    /// come from `SourceDatabaseConfig::resolve_for_pool`, so that only its
+    /// own `statement_timeout_ms` replaces `query_timeout_secs`.
     pub fn get(&self, db: &DatabaseConfig) -> Result<Arc<SharedPool>> {
         let key = PoolKey::new(db);
         let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,6 +174,8 @@ mod tests {
             pool_size: None,
             sslmode: SslMode::Disable,
             sslrootcert: None,
+            statement_timeout_ms: None,
+            application_name: None,
         }
     }
 
@@ -190,6 +198,27 @@ mod tests {
         assert!(!Arc::ptr_eq(&alice, &bob));
         assert!(!Arc::ptr_eq(&alice, &rotated));
         assert_eq!(pools.live().len(), 3);
+    }
+
+    #[test]
+    fn other_session_settings_are_another_pool() {
+        let pools = Pools::new(&SourcePoolsConfig::default());
+        let plain = pools.get(&db("alice", "pw")).unwrap();
+        let named = pools
+            .get(&DatabaseConfig {
+                application_name: Some("tile-build-1".into()),
+                ..db("alice", "pw")
+            })
+            .unwrap();
+        let timed = pools
+            .get(&DatabaseConfig {
+                statement_timeout_ms: Some(600_000),
+                ..db("alice", "pw")
+            })
+            .unwrap();
+        assert!(!Arc::ptr_eq(&plain, &named));
+        assert!(!Arc::ptr_eq(&plain, &timed));
+        assert!(!Arc::ptr_eq(&named, &timed));
     }
 
     #[test]
