@@ -520,7 +520,10 @@ impl Admin {
                 self.files_base()
             };
             if let Ok(rel) = path.strip_prefix(dir) {
-                definition["mbtiles_path"] = Value::String(rel.to_string_lossy().to_string());
+                // Joined with `/` as it was given (and as a PUT takes it), not
+                // the platform's separator: `\` on Windows
+                let rel: Vec<_> = rel.iter().map(|s| s.to_string_lossy()).collect();
+                definition["mbtiles_path"] = Value::String(rel.join("/"));
             }
         }
         let pool = source.pool.as_ref().map(|p| {

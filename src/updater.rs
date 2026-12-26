@@ -2491,6 +2491,16 @@ mod tests {
 
     // --- catch-ups ---
 
+    /// A reader of `config`'s unreachable database whose connects give up
+    /// after `[source_pools] connect_timeout_secs`, for tests on a paused
+    /// clock: a refused connect fails at once on Linux and macOS, but takes
+    /// about two seconds of real time on Windows, which a paused clock (with
+    /// nothing else to do) runs ahead of.
+    fn offline_reader(config: &crate::config::AppConfig) -> PostgisReader {
+        let limits = crate::pools::Pools::new(&config.source_pools).limits();
+        PostgisReader::lazy_with_limits(&config.database, limits).unwrap()
+    }
+
     fn event(layer: &str, id: i64, old: Option<f64>) -> UpdateEvent {
         UpdateEvent {
             layer_name: layer.to_string(),
@@ -2649,7 +2659,7 @@ mod tests {
             &["parks"],
         ));
         let config = Arc::new(crate::admin::tests::offline_config());
-        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let reader = offline_reader(&config);
         let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
             .shared
             .clone();
@@ -2881,7 +2891,7 @@ mod tests {
         let registry = Arc::new(Registry::new());
         registry.insert(config_source(&base));
         let config = Arc::new(crate::admin::tests::offline_config());
-        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let reader = offline_reader(&config);
         let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
             .shared
             .clone();

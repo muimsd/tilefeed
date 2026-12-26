@@ -235,11 +235,12 @@ pub(crate) fn work_lock(work: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// `flock` on `<work>.lock`, held for the life of a build, so another
 /// tilefeed process neither builds into the same work file nor deletes it
 /// (or reads its running attempt as a crash). The lock file goes when the
-/// lock does. Unix only; elsewhere it always succeeds.
+/// lock does. On Windows the lock is the file opened with no sharing (and
+/// deleted when it is closed); on other platforms it always succeeds.
 pub(crate) struct OsLock {
     #[cfg(unix)]
     path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _file: std::fs::File,
 }
 
@@ -284,7 +285,35 @@ impl OsLock {
         }
     }
 
-    #[cfg(not(unix))]
+    /// The lock of `work`, or `None` while another process holds it: the
+    /// lock file opened with no sharing, which no other handle (in any
+    /// process, as with `flock`) can open until this one closes, and which
+    /// Windows deletes when it does, also when the process dies.
+    #[cfg(windows)]
+    pub fn try_acquire(work: &Path) -> std::io::Result<Option<OsLock>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(lock_path(work))
+        {
+            Ok(file) => Ok(Some(OsLock { _file: file })),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn try_acquire(_: &Path) -> std::io::Result<Option<OsLock>> {
         Ok(Some(OsLock {}))
     }
