@@ -10222,3 +10222,159 @@ table = "bare"
     }
     assert!(found > 50, "{found} first points");
 }
+
+/// A tile of more than [`crate::postgis::WALK_ABOVE`] rows walks, in the
+/// native query and in a memory per-tile load: the layer's filter, which
+/// counts its calls, runs about once per row (the query's own pass), not
+/// twice as when the first point is scanned. And under a parallel plan,
+/// only the branch taken runs (a parallel plan computes its subqueries
+/// before it starts: the walk and the scan are inside one).
+#[tokio::test]
+async fn big_tiles_walk_and_run_one_branch() {
+    use crate::postgis::{first_point_sql, point_keep_position_sql, WALK_ABOVE};
+    let n = WALK_ABOVE as i64 + 1000;
+    let layer = |source: &str, backend: &str| {
+        format!(
+            r#"
+[[sources]]
+name = "{source}"
+mbtiles_path = "{{dir}}/{source}.mbtiles"
+min_zoom = 0
+max_zoom = 14
+generation_backend = "{backend}"
+
+[[sources.layers]]
+name = "{source}_pts"
+schema = "it_walk_branch"
+table = "pts"
+properties = []
+filter = "it_walk_branch.tick()"
+"#
+        )
+    };
+    let Some(db) = TestDb::new(
+        "it_walk_branch",
+        &format!(
+            "CREATE TABLE pts (id int PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO pts SELECT i, ST_SetSRID(ST_MakePoint(12.34 + (i % 61) * 1e-3, 45.67 + (i / 61) * 1e-3), 4326)
+                 FROM generate_series(1, {n}) i;
+             CREATE INDEX ON pts USING gist (geom);
+             ANALYZE pts;
+             CREATE SEQUENCE calls;
+             CREATE FUNCTION tick() RETURNS bool LANGUAGE sql VOLATILE
+                 AS 'SELECT nextval(''it_walk_branch.calls'') > 0';"
+        ),
+        &(layer("it_wb_native", "native") + &layer("it_wb_memory", "memory")),
+    )
+    .await
+    else {
+        return;
+    };
+    let calls = || async {
+        db.client
+            .query_one("SELECT last_value FROM it_walk_branch.calls", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    let world = TileCoord { z: 0, x: 0, y: 0 };
+    let (native, memory) = (&db.config.sources[0], &db.config.sources[1]);
+    let keep = native.point_keep_fraction(&native.layers[0], 0);
+    assert!(keep.is_some());
+    let mut scan = db.reader().await;
+    scan.walk_above = u32::MAX;
+    for (name, reader, walks) in [
+        ("as it comes", db.reader().await, true),
+        ("scan", scan, false),
+    ] {
+        let before = calls().await;
+        let got = reader
+            .get_features_in_bounds(&native.layers[0], &world.bounds(), keep)
+            .await
+            .unwrap();
+        assert!(!got.is_empty());
+        let native_calls = calls().await - before;
+        let before = calls().await;
+        crate::memory::load::load(
+            memory,
+            &reader,
+            crate::memory::load::Area::Tile(world),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let memory_calls = calls().await - before;
+        for (path, c) in [("native", native_calls), ("memory", memory_calls)] {
+            assert!(c >= n, "{name} {path}: {c} calls of {n} rows");
+            if walks {
+                assert!(
+                    c < n * 3 / 2,
+                    "{name} {path}: {c} calls of {n} rows: not walked"
+                );
+            } else {
+                assert!(c >= 2 * n, "{name} {path}: {c} calls of {n} rows");
+            }
+        }
+    }
+
+    // A parallel plan of a query that keeps a tile's first point.
+    db.client
+        .batch_execute(
+            "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
+             SET min_parallel_table_scan_size = 0; SET max_parallel_workers_per_gather = 2;",
+        )
+        .await
+        .unwrap();
+    let client = db.reader().await.client().await.unwrap();
+    let mut walk = db
+        .reader()
+        .await
+        .point_walk(&client, &native.layers[0], "geom")
+        .await
+        .expect("an indexed table walks");
+    let key = r#""id""#;
+    let pos = point_keep_position_sql(key);
+    let b = world.bounds();
+    for (above, walked) in [(WALK_ABOVE, true), (u32::MAX, false)] {
+        walk.set_above(above);
+        let first = first_point_sql(
+            key,
+            "geom",
+            "FROM it_walk_branch.pts WHERE geom && ST_MakeEnvelope($1, $2, $3, $4, 4326)",
+            false,
+            Some(&walk),
+        );
+        let mut sql = format!("SELECT count(*) FROM it_walk_branch.pts WHERE {pos} = {first}");
+        for (i, v) in [b.min_lon, b.min_lat, b.max_lon, b.max_lat]
+            .iter()
+            .enumerate()
+        {
+            sql = sql.replace(&format!("${}", i + 1), &format!("({v:?})::float8"));
+        }
+        let plan: serde_json::Value = db
+            .client
+            .query_one(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), &[])
+            .await
+            .unwrap()
+            .get(0);
+        // Loops of each node of a kind, through the plan.
+        fn loops(node: &serde_json::Value, kind: &str, out: &mut Vec<i64>) {
+            if node["Node Type"] == kind {
+                out.push(node["Actual Loops"].as_i64().unwrap());
+            }
+            for child in node["Plans"].as_array().into_iter().flatten() {
+                loops(child, kind, out);
+            }
+        }
+        let root = &plan[0]["Plan"];
+        let (mut gathers, mut walks, mut sorts) = (vec![], vec![], vec![]);
+        loops(root, "Gather", &mut gathers);
+        loops(root, "CTE Scan", &mut walks);
+        loops(root, "Sort", &mut sorts);
+        assert!(!gathers.is_empty(), "not a parallel plan: {plan}");
+        let ran = |l: &[i64]| l.iter().any(|&l| l > 0);
+        assert_eq!(ran(&walks), walked, "the walk ran: {walks:?}");
+        assert_eq!(ran(&sorts), !walked, "the scan ran: {sorts:?}");
+    }
+}

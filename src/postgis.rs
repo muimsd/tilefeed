@@ -253,6 +253,12 @@ pub(crate) struct PointWalk {
 }
 
 impl PointWalk {
+    /// Walk tiles of more than `above` rows (tests force either way).
+    #[cfg(test)]
+    pub(crate) fn set_above(&mut self, above: u32) {
+        self.above = above;
+    }
+
     /// SQL: whether the column's box meets `env`, an EPSG:4326 envelope, as
     /// an `&&` the index answers. In 3857, `env` is cut to the Mercator
     /// square first, and the rows past its edges are let through too (the
@@ -466,13 +472,16 @@ pub(crate) fn first_point_sql(
          SELECT 0, 0::int8, 0::int8 \
          UNION ALL \
          SELECT tilefeed_walk.lvl + 1, tilefeed_walk.cx * 2 + (tilefeed_child.o >> 1), tilefeed_walk.cy * 2 + (tilefeed_child.o & 1) \
-         FROM tilefeed_walk, LATERAL (SELECT CASE {} END AS o) tilefeed_child \
+         FROM tilefeed_walk, LATERAL (SELECT CASE {} END AS o OFFSET 0) tilefeed_child \
          WHERE tilefeed_walk.lvl < 31 AND tilefeed_child.o IS NOT NULL) \
          SELECT {lowest} FROM tilefeed_walk WHERE tilefeed_walk.lvl = 31)",
         children.join(" "),
     );
+    // One scalar subquery: a parallel plan computes every subquery of the
+    // query's own before it starts, both branches of a bare CASE included;
+    // inside one, only the branch taken runs.
     format!(
-        "(CASE WHEN {} THEN {walked} ELSE {scan} END)",
+        "(SELECT CASE WHEN {} THEN {walked} ELSE {scan} END)",
         walk.big_tile_sql()
     )
 }
@@ -1376,6 +1385,16 @@ impl PostgisReader {
             query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
         }
 
+        if layer.schema.as_deref() == Some("bench2") {
+            std::fs::write(
+                format!(
+                    "/private/tmp/claude-501/s/411518033562/scratchpad/qdump/bench_{}_{}.sql",
+                    bounds.max_lon, self.walk_above
+                ),
+                &query,
+            )
+            .ok();
+        }
         let rows = query_tile(&client, &query, bounds, point_keep).await?;
 
         let mut features = Vec::with_capacity(rows.len());
