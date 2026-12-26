@@ -195,14 +195,33 @@ async fn layer_query(
             estimate = (!geom_prefilter.is_empty())
                 .then(|| format!("({g} IS NOT NULL AND {geom_prefilter}TRUE)"));
             // Thinning as the native queries do it: the layer's points and its
-            // label points below the keep fraction (and those without an id);
-            // a boundary needs every row the geometry selects.
-            let kept = format!(
-                "COALESCE({} < $5::float8, true)",
-                point_keep_position_sql(&id_key)
-            );
+            // label points below the keep fraction (and those without an id),
+            // and the tile's first of each; a boundary needs every row the
+            // geometry selects. Label points computed from a geometry come
+            // with their rows, which are all loaded: polygons aren't thinned,
+            // and the first label point of a point is its first point.
+            let id = id_key.clone();
+            let pos = point_keep_position_sql(&id);
+            let filter = layer
+                .filter
+                .as_ref()
+                .map_or(String::new(), |f| format!(" AND ({f})"));
+            let table = format!("{}.{}", quote(schema), quote(&layer.table));
+            let kept = |side: &str, point: &str| {
+                let first = crate::postgis::first_point_sql(
+                    &id,
+                    point,
+                    &format!("FROM {table} WHERE {side}{filter}"),
+                    false,
+                );
+                format!("(COALESCE({pos} < $5::float8, true) OR {pos} = {first})")
+            };
             if point_keep.is_some() && !boundary {
                 reads_keep = true;
+                let kept = kept(
+                    &format!("{geom_side} AND GeometryType({g}) IN ('POINT', 'MULTIPOINT')"),
+                    &geom_4326,
+                );
                 geom_side = format!(
                     "({geom_side} AND (GeometryType({g}) NOT IN ('POINT', 'MULTIPOINT') OR {kept}))"
                 );
@@ -218,7 +237,7 @@ async fn layer_query(
                 );
                 if point_keep.is_some() {
                     reads_keep = true;
-                    label_side = format!("({label_side} AND {kept})");
+                    label_side = format!("({label_side} AND {})", kept(&label_side, &label_4326));
                 }
                 predicate = format!("({predicate} OR {label_side})");
                 estimate = estimate

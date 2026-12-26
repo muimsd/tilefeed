@@ -1659,13 +1659,12 @@ async fn render_tiles(
             .min(at + n * RENDERS_PER_JOB);
         let slice = &tiles[at..end];
         at = end;
-        let active = source.tile_layers_at_zoom(z);
         let pending: Vec<&LayerConfig> = source
             .layers
             .iter()
             .filter(|l| source.layer_zoom_range(l).0 > z)
             .collect();
-        let (active, pending) = (&active, &pending);
+        let pending = &pending;
         let mut results = stream::iter(slice.iter().copied().map(|tile| {
             let (shared, status) = (shared.clone(), status.clone());
             async move {
@@ -1679,8 +1678,9 @@ async fn render_tiles(
                     // Left out after panics: go on below it.
                     return Ok((tile, None, true, 0, 0, false));
                 };
+                // Thinning loads a tile's first point: a tile with points
+                // always has rows.
                 let deeper = rows
-                    || crate::generator::has_unthinned_features(reader, active, &tile).await?
                     || crate::generator::any_layer_has_features(reader, pending, &tile).await?;
                 Ok((tile, data, deeper, dropped, work, false))
             }

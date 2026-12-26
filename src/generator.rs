@@ -153,22 +153,6 @@ fn reduced_layers(tile_layers: &[TileLayer<'_>]) -> HashSet<String> {
         .collect()
 }
 
-/// Whether any of the tile's layers has a row in it before point thinning.
-/// Thinning can empty a tile whose children still hold points, so the walk
-/// must not decide where to descend from the thinned rows alone.
-pub(crate) async fn has_unthinned_features(
-    reader: &PostgisReader,
-    tile_layers: &[TileLayer<'_>],
-    tile: &TileCoord,
-) -> Result<bool> {
-    let thinned: Vec<&LayerConfig> = tile_layers
-        .iter()
-        .filter(|tl| tl.derived.is_none() && tl.point_keep.is_some())
-        .map(|tl| tl.layer)
-        .collect();
-    any_layer_has_features(reader, &thinned, tile).await
-}
-
 /// Record a source's full generation (at startup or after a watched file
 /// changed) in the generation metrics.
 pub fn record_generation(source: &str, started: std::time::Instant, result: &Result<()>) {
@@ -691,12 +675,12 @@ pub(crate) async fn generate_with_native(
             } else {
                 mvt::encode_tile_layers(&tile, &features, layer_configs, reduced)?
             };
-            // Descend wherever there is data, whether or not thinning left
-            // any of it in this tile: rows came back (even if every one was
-            // reduced away), thinned points exist, or a deeper layer starts.
-            let expand = !features.is_empty()
-                || has_unthinned_features(reader, active, &tile).await?
-                || any_layer_has_features(reader, pending, &tile).await?;
+            // Descend wherever there is data, whether or not any of it is
+            // drawn in this tile: rows came back (even if every one was
+            // reduced away; thinning keeps a tile's first point, so a tile
+            // with points always returns some), or a deeper layer starts.
+            let expand =
+                !features.is_empty() || any_layer_has_features(reader, pending, &tile).await?;
             Ok::<_, anyhow::Error>((tile, encoded, expand))
         }))
         .buffer_unordered(concurrency);

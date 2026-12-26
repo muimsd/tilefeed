@@ -115,6 +115,33 @@ pub fn tiles_for_bounds(bounds: &Bounds, min_zoom: u8, max_zoom: u8) -> Vec<Tile
     tiles
 }
 
+/// [`tiles_for_bounds`], with `bounds` grown at each zoom by `buffer` (a
+/// share of a tile at that zoom) on every side: the tiles that draw a
+/// feature in `bounds` within their buffer too.
+pub fn tiles_for_buffered_bounds(
+    bounds: &Bounds,
+    min_zoom: u8,
+    max_zoom: u8,
+    buffer: f64,
+) -> Vec<TileCoord> {
+    let (west, north) = lonlat_to_world(bounds.min_lon, bounds.max_lat);
+    let (east, south) = lonlat_to_world(bounds.max_lon, bounds.min_lat);
+    let mut tiles = Vec::new();
+    for z in min_zoom..=max_zoom {
+        let n = (1u64 << z) as f64;
+        let max_tile = (1u32 << z) - 1;
+        // Saturating casts: past the square's edges is its edge tiles.
+        let cell = |w: f64| ((w * n).floor() as u32).min(max_tile);
+        let m = buffer / n;
+        for x in cell(west - m)..=cell(east + m) {
+            for y in cell(north - m)..=cell(south + m) {
+                tiles.push(TileCoord { z, x, y });
+            }
+        }
+    }
+    tiles
+}
+
 /// Smallest bounds containing both `a` and `b`.
 pub fn union_bounds(a: &Bounds, b: &Bounds) -> Bounds {
     Bounds {
@@ -173,6 +200,29 @@ pub fn lonlat_to_world(lon: f64, lat: f64) -> (f64, f64) {
     let lat = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT).to_radians();
     let y = (1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0;
     (x, y)
+}
+
+/// Where a point at world coordinates `(x, y)` (see [`lonlat_to_world`])
+/// comes in the order Tippecanoe reads features: the quadkey of its cell,
+/// 31 bits of each axis, longitude bit before latitude bit. The first point
+/// of a tile in this order is never thinned away
+/// ([`crate::postgis::first_point_sql`] is the same in SQL).
+pub fn tile_order(x: f64, y: f64) -> u64 {
+    let cell = |v: f64| (v * WORLD_CELLS).floor().clamp(0.0, WORLD_CELLS - 1.0) as u64;
+    (spread_bits(cell(x)) << 1) | spread_bits(cell(y))
+}
+
+/// Cells along each axis of the world square in [`tile_order`].
+const WORLD_CELLS: f64 = 2_147_483_648.0;
+
+/// `v` (up to 32 bits) with a zero bit between each of its bits.
+pub fn spread_bits(v: u64) -> u64 {
+    let mut v = v & 0xffff_ffff;
+    v = (v | (v << 16)) & 0x0000_ffff_0000_ffff;
+    v = (v | (v << 8)) & 0x00ff_00ff_00ff_00ff;
+    v = (v | (v << 4)) & 0x0f0f_0f0f_0f0f_0f0f;
+    v = (v | (v << 2)) & 0x3333_3333_3333_3333;
+    (v | (v << 1)) & 0x5555_5555_5555_5555
 }
 
 /// World coordinates (see [`lonlat_to_world`]) in the units of `tile`:
@@ -396,6 +446,76 @@ mod tests {
         assert!(tiles.iter().any(|t| t.z == 0));
         assert!(tiles.iter().any(|t| t.z == 1));
         assert!(tiles.iter().any(|t| t.z == 2));
+    }
+
+    #[test]
+    fn test_tile_order_is_tippecanoes_quadkey() {
+        assert_eq!(spread_bits(0b1011), 0b100_0101);
+        assert_eq!(spread_bits(0xffff_ffff), 0x5555_5555_5555_5555);
+        // Longitude bit before latitude bit: west before east, then north
+        // before south, at every level.
+        let nw = tile_order(0.1, 0.1);
+        let sw = tile_order(0.1, 0.9);
+        let ne = tile_order(0.9, 0.1);
+        let se = tile_order(0.9, 0.9);
+        assert!(nw < sw && sw < ne && ne < se);
+        assert!(tile_order(0.4, 0.9) < tile_order(0.6, 0.0));
+        // Within a quadrant the same, one level down.
+        assert!(tile_order(0.1, 0.4) < tile_order(0.3, 0.1));
+        // Past the square: its edge cells.
+        assert_eq!(tile_order(-1.0, -1.0), 0);
+        assert_eq!(tile_order(2.0, 2.0), tile_order(1.0, 1.0));
+        assert_eq!(tile_order(1.0, 1.0), (1 << 62) - 1);
+    }
+
+    #[test]
+    fn test_tiles_for_buffered_bounds() {
+        let point = |lon: f64, lat: f64| Bounds {
+            min_lon: lon,
+            min_lat: lat,
+            max_lon: lon,
+            max_lat: lat,
+        };
+        // In the middle of its tile: the buffer reaches no neighbour.
+        let mid = tile_at_test(11.25, 0.0, 3);
+        let b = mid.bounds();
+        let centre = point((b.min_lon + b.max_lon) / 2.0, (b.min_lat + b.max_lat) / 2.0);
+        assert_eq!(tiles_for_buffered_bounds(&centre, 3, 3, 0.02), vec![mid]);
+        assert_eq!(
+            tiles_for_buffered_bounds(&centre, 0, 6, 0.0),
+            tiles_for_bounds(&centre, 0, 6)
+        );
+        // 1% of a tile from its west edge: the tile west of it too, within
+        // a 2% buffer, not 0.5%.
+        let near = point(b.min_lon + (b.max_lon - b.min_lon) * 0.01, centre.min_lat);
+        let west = TileCoord {
+            x: mid.x - 1,
+            ..mid
+        };
+        assert_eq!(
+            tiles_for_buffered_bounds(&near, 3, 3, 0.02),
+            vec![west, mid]
+        );
+        assert_eq!(tiles_for_buffered_bounds(&near, 3, 3, 0.005), vec![mid]);
+        // The square's edges hold.
+        let corner = point(-180.0, 85.0511);
+        assert_eq!(
+            tiles_for_buffered_bounds(&corner, 2, 2, 0.5),
+            vec![TileCoord { z: 2, x: 0, y: 0 }]
+        );
+    }
+
+    fn tile_at_test(lon: f64, lat: f64, z: u8) -> TileCoord {
+        tiles_for_bounds(
+            &Bounds {
+                min_lon: lon,
+                min_lat: lat,
+                max_lon: lon,
+                max_lat: lat,
+            },
+            z,
+            z,
+        )[0]
     }
 
     #[test]
