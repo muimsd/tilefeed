@@ -266,6 +266,8 @@ mod tests {
             pool_size: None,
             sslmode,
             sslrootcert: sslrootcert.map(String::from),
+            statement_timeout_ms: None,
+            application_name: None,
         }
     }
 

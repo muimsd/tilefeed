@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`[admin] files_dir`.** When set, the `mbtiles_path` of an admin source serving a file (any backend but `on_demand`) is relative to it instead of `cache_dir`, with the same rules: a relative path (no `..`, nothing absolute), no symlink leading out of it (or into the render caches), one source per file. It must be an existing directory when `serve` starts, and tilefeed never creates, deletes or empties anything in it, so files built by a separate `tilefeed generate` can outlive a process whose `cache_dir` is thrown away. `cache_dir` keeps the render caches and pre-build work files. Unset, nothing changes.
+- **`statement_timeout_ms` and `application_name`** in `[database]` and in a source's `database` (config file or admin definition, inheriting `[database]`'s), sent on every connection the process opens to that database: `generate`, updates, renders, the listener. In `[source_pools]` pools an explicit `statement_timeout_ms` replaces `query_timeout_secs` as the statement timeout. libpq's `options` key was never read, so there was no way to set either before. Values the server would refuse or alter (a timeout over 2147483647 ms, a name that isn't 1–63 printable ASCII characters) are refused when the config is loaded.
+- **Tests that an admin source serving a file `generate` built elsewhere takes NOTIFY updates**: after a plain PUT (the file opened as it is, not regenerated), right after a PUT that replaced an on-demand definition, and for an update in flight during that replace.
+
 ## [0.17.0] - 2026-12-26
 
 ### Added

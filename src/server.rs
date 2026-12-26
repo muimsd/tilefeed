@@ -872,6 +872,8 @@ mod tests {
                 pool_size: None,
                 sslmode: SslMode::default(),
                 sslrootcert: None,
+                statement_timeout_ms: None,
+                application_name: None,
             },
             sources: vec![SourceConfig {
                 name: "test_source".to_string(),

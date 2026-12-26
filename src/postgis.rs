@@ -264,12 +264,16 @@ impl PostgisReader {
     /// connections, connecting and waiting for a free connection give up
     /// after their timeouts, and the server cancels any statement running
     /// longer than `limits.query_timeout` (`statement_timeout`), so a slow
-    /// database fails its own queries instead of holding connections.
+    /// database fails its own queries instead of holding connections. A
+    /// `statement_timeout_ms` of the database's own replaces that one.
     pub fn lazy_with_limits(config: &DatabaseConfig, limits: PoolLimits) -> Result<Self> {
         let tls = crate::pgtls::make_tls_connector(config)?;
         let mut pg = config.pg_config();
-        let options = format!("-c statement_timeout={}", limits.query_timeout.as_millis());
-        pg.connect_timeout(limits.connect_timeout).options(&options);
+        pg.connect_timeout(limits.connect_timeout);
+        if config.statement_timeout_ms.is_none() {
+            let ms = limits.query_timeout.as_millis() as u64;
+            pg.options(crate::config::statement_timeout_option(ms));
+        }
         let manager = Manager::from_config(
             pg,
             tls,

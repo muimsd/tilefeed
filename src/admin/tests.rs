@@ -60,11 +60,22 @@ impl Harness {
 
     /// The admin API with `dir` as its cache directory, as a restarted
     /// process finds it; kept when dropped, if `keep`.
-    pub fn at(mut config: AppConfig, dir: PathBuf, keep: bool) -> Self {
+    pub fn at(config: AppConfig, dir: PathBuf, keep: bool) -> Self {
+        Self::with_files_dir(config, dir, keep, None)
+    }
+
+    /// [`at`](Self::at), with `[admin] files_dir` (an existing directory).
+    pub fn with_files_dir(
+        mut config: AppConfig,
+        dir: PathBuf,
+        keep: bool,
+        files_dir: Option<&Path>,
+    ) -> Self {
         config.admin = Some(AdminConfig {
             bind: "127.0.0.1:0".into(),
             token_env: None,
             cache_dir: dir.to_string_lossy().to_string(),
+            files_dir: files_dir.map(|d| d.to_string_lossy().to_string()),
             password_env_prefix: None,
         });
         config.validate().unwrap();
@@ -224,7 +235,7 @@ fn source_ids_are_plain_names() {
 fn cache_paths_stay_in_the_cache_directory() {
     let dir = Path::new("/var/cache/tilefeed");
     assert_eq!(
-        cache_path(dir, "tenant/parks.mbtiles").unwrap(),
+        cache_path(dir, "tenant/parks.mbtiles", "the cache directory").unwrap(),
         dir.join("tenant/parks.mbtiles")
     );
     for bad in [
@@ -243,7 +254,10 @@ fn cache_paths_stay_in_the_cache_directory() {
         "",
         "C:/x.mbtiles",
     ] {
-        assert!(cache_path(dir, bad).is_err(), "{bad:?}");
+        assert!(
+            cache_path(dir, bad, "the cache directory").is_err(),
+            "{bad:?}"
+        );
     }
 }
 
@@ -266,6 +280,7 @@ fn the_admin_api_refuses_to_start_without_a_token() {
             .join("tilefeed-admin-no-token")
             .to_string_lossy()
             .to_string(),
+        files_dir: None,
         password_env_prefix: None,
     });
     let config = Arc::new(config);
@@ -908,4 +923,212 @@ async fn unused_work_files_go_after_their_grace() {
     assert!(used.exists() && crate::memory::crash::journal_path(&used).exists());
     assert!(!unused.exists() && !crate::memory::crash::journal_path(&unused).exists());
     assert!(!lone.exists());
+}
+
+/// A scratch directory of its own, for `files_dir` tests: `files/` (the
+/// files directory) and `cache/` (the cache directory) side by side.
+struct FilesDirs {
+    root: PathBuf,
+    files: PathBuf,
+}
+
+impl FilesDirs {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "tilefeed-files-{name}-{}-{}",
+            std::process::id(),
+            HARNESS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = root.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        Self {
+            files: std::fs::canonicalize(&files).unwrap(),
+            root: std::fs::canonicalize(&root).unwrap(),
+        }
+    }
+
+    fn harness(&self) -> Harness {
+        Harness::with_files_dir(
+            offline_config(),
+            self.root.join("cache"),
+            false,
+            Some(&self.files),
+        )
+    }
+
+    /// An MBTiles at `relative` under `files/`, holding one z0 tile.
+    fn mbtiles(&self, relative: &str, data: &[u8]) -> PathBuf {
+        let path = self.files.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = MbtilesStore::create(&path.to_string_lossy()).unwrap();
+        store.put_tile(0, 0, 0, data).unwrap();
+        path
+    }
+}
+
+impl Drop for FilesDirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// With `files_dir`, a source serving a file names it relative to the files
+/// directory, not the cache directory; the file is served, shown as it was
+/// given, and left in place when the source goes.
+#[tokio::test]
+async fn files_dir_holds_the_files_sources_serve() {
+    let dirs = FilesDirs::new("serve");
+    let h = dirs.harness();
+    let file = dirs.mbtiles("tiles/parks-1.mbtiles", b"built");
+    // The same name under the cache directory is not what it means
+    h.mbtiles("cached.mbtiles", b"cached");
+
+    let (status, body) = h.put("parks", file_source("tiles/parks-1.mbtiles")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["source"]["definition"]["mbtiles_path"],
+        "tiles/parks-1.mbtiles"
+    );
+    assert_eq!(
+        h.registry.get("parks").unwrap().config.mbtiles_path,
+        file.to_string_lossy()
+    );
+    assert_eq!(
+        h.fetch("/parks/0/0/0.pbf").await,
+        (StatusCode::OK, b"built".to_vec())
+    );
+    let (status, body) = h.put("other", file_source("cached.mbtiles")).await;
+    assert_eq!(
+        (status, error_code(&body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "mbtiles_error"),
+        "{body}"
+    );
+
+    // The default name follows the id, in the files directory
+    dirs.mbtiles("tenant-2.mbtiles", b"t");
+    let mut definition = file_source("x");
+    definition.as_object_mut().unwrap().remove("mbtiles_path");
+    let (status, body) = h.put("tenant-2", definition).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        h.registry.get("tenant-2").unwrap().config.mbtiles_path,
+        dirs.files.join("tenant-2.mbtiles").to_string_lossy()
+    );
+
+    assert_eq!(h.delete("parks").await, StatusCode::NO_CONTENT);
+    assert!(file.exists(), "a served file is never tilefeed's to delete");
+}
+
+/// The files directory has the cache directory's rules: no `..`, no absolute
+/// path, no symlink out of it (nor into the render caches), one source per
+/// file whatever name it goes by.
+#[cfg(unix)]
+#[tokio::test]
+async fn files_dir_paths_stay_inside_it() {
+    let dirs = FilesDirs::new("paths");
+    let h = dirs.harness();
+    // Real MBTiles outside the files directory: in the cache directory, and
+    // elsewhere.
+    h.mbtiles("in-cache.mbtiles", b"c");
+    let outside = dirs.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    MbtilesStore::create(&outside.join("x.mbtiles").to_string_lossy()).unwrap();
+    let render_cache = h.dir.join("on_demand").join("r-0.mbtiles");
+    MbtilesStore::create(&render_cache.to_string_lossy()).unwrap();
+
+    std::os::unix::fs::symlink(&outside, dirs.files.join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("x.mbtiles"), dirs.files.join("y.mbtiles")).unwrap();
+    std::os::unix::fs::symlink(&render_cache, dirs.files.join("r.mbtiles")).unwrap();
+    let absolute = outside.join("x.mbtiles").to_string_lossy().to_string();
+    // Refused by name even where they would land inside it
+    let inside = dirs.mbtiles("in-files.mbtiles", b"i");
+    std::fs::create_dir_all(dirs.files.join("tiles")).unwrap();
+    let absolute_inside = inside.to_string_lossy().to_string();
+    for path in [
+        "../cache/in-cache.mbtiles",
+        "../outside/x.mbtiles",
+        "a/../../outside/x.mbtiles",
+        "tiles/../in-files.mbtiles",
+        absolute.as_str(),
+        absolute_inside.as_str(),
+        "link/x.mbtiles",
+        "y.mbtiles",
+        "r.mbtiles",
+    ] {
+        let (status, body) = h.put("a", file_source(path)).await;
+        assert_eq!(
+            (status, error_code(&body)),
+            (StatusCode::BAD_REQUEST, "invalid_definition"),
+            "{path}: {body}"
+        );
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("inside [admin] files_dir"),
+            "{path}: {message}"
+        );
+        assert!(h.registry.get("a").is_none());
+    }
+
+    // One source per file
+    dirs.mbtiles("shared.mbtiles", b"s");
+    std::os::unix::fs::symlink(
+        dirs.files.join("shared.mbtiles"),
+        dirs.files.join("alias.mbtiles"),
+    )
+    .unwrap();
+    assert_eq!(
+        h.put("a", file_source("shared.mbtiles")).await.0,
+        StatusCode::CREATED
+    );
+    for path in ["shared.mbtiles", "alias.mbtiles"] {
+        let (status, body) = h.put("b", file_source(path)).await;
+        assert_eq!(
+            (status, error_code(&body)),
+            (StatusCode::CONFLICT, "path_in_use"),
+            "{path}: {body}"
+        );
+    }
+    assert!(h.registry.get("b").is_none());
+}
+
+/// `files_dir` is checked when the admin API starts: it must be an existing
+/// directory (never created), outside what tilefeed empties.
+#[test]
+fn files_dir_must_be_an_existing_directory() {
+    let dirs = FilesDirs::new("startup");
+    let cache = dirs.root.join("cache");
+    let build = |files_dir: &Path| {
+        let mut config = offline_config();
+        config.admin = Some(AdminConfig {
+            bind: "127.0.0.1:0".into(),
+            token_env: None,
+            cache_dir: cache.to_string_lossy().to_string(),
+            files_dir: Some(files_dir.to_string_lossy().to_string()),
+            password_env_prefix: None,
+        });
+        config.validate().unwrap();
+        let config = Arc::new(config);
+        build_admin_with_token(
+            config.clone(),
+            Arc::new(Registry::new()),
+            Arc::new(Pools::new(&config.source_pools)),
+            None,
+            TOKEN,
+        )
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+    };
+    let missing = dirs.root.join("missing");
+    let err = build(&missing).unwrap_err();
+    assert!(err.contains("must be an existing directory"), "{err}");
+    assert!(!missing.exists(), "never created");
+    let file = dirs.root.join("a-file");
+    std::fs::write(&file, b"x").unwrap();
+    let err = build(&file).unwrap_err();
+    assert!(err.contains("is not a directory"), "{err}");
+    std::fs::create_dir_all(cache.join("on_demand/sub")).unwrap();
+    let err = build(&cache.join("on_demand/sub")).unwrap_err();
+    assert!(err.contains("which tilefeed empties"), "{err}");
+    build(&dirs.files).unwrap();
 }
