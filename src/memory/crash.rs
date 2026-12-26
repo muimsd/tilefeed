@@ -317,7 +317,7 @@ impl OsLock {
             };
             // A file being deleted is still there; with none at all, access
             // is denied to the directory.
-            let absent = matches!(std::fs::try_exists(&path), Ok(false));
+            let absent = matches!(path.try_exists(), Ok(false));
             match windows_lock_open_error(e.raw_os_error(), absent) {
                 LockOpenError::Fatal => return Err(e),
                 LockOpenError::Busy if tries < WINDOWS_LOCK_RETRIES => {
