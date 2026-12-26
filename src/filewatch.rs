@@ -281,12 +281,15 @@ async fn regenerate(
     store: &Mutex<MbtilesStore>,
 ) -> Result<()> {
     let scratch = format!("{}.regen", source.mbtiles_path);
+    let Some(lock) = lock_scratch(&scratch)? else {
+        anyhow::bail!("another tilefeed process is regenerating into {scratch}");
+    };
 
     let mut attempt = 1;
     let result = loop {
         let before = store.lock().await.commit_count();
         let started = std::time::Instant::now();
-        if let Err(e) = generate_into(config, reader, source, &scratch).await {
+        if let Err(e) = generate_into(config, reader, source, &scratch, &lock).await {
             break Err(e);
         }
         let store = store.lock().await;
@@ -333,6 +336,7 @@ pub(crate) async fn generate_into(
     reader: &PostgisReader,
     source: &SourceConfig,
     scratch: &str,
+    _lock: &ScratchLock,
 ) -> Result<()> {
     remove_scratch(source, scratch, false);
     let mut target = source.clone();
@@ -344,6 +348,21 @@ pub(crate) async fn generate_into(
         config.ogr2ogr_bin.as_deref(),
     )
     .await
+}
+
+/// A regeneration's hold on its scratch file (an flock on `<scratch>.lock`),
+/// for its whole generate-and-swap: another tilefeed process serving the
+/// same config uses the same stable name, and must neither remove nor
+/// generate into it meanwhile. Only a holder removes or writes the scratch.
+pub(crate) struct ScratchLock(#[allow(dead_code)] crate::memory::crash::OsLock);
+
+/// The hold on `scratch`, `None` while another process has it.
+pub(crate) fn lock_scratch(scratch: &str) -> Result<Option<ScratchLock>> {
+    Ok(
+        crate::memory::crash::OsLock::try_acquire(std::path::Path::new(scratch))
+            .with_context(|| format!("Failed to lock {scratch}"))?
+            .map(ScratchLock),
+    )
 }
 
 /// Remove `scratch` and what a build into it left: its work file, and with
@@ -367,6 +386,13 @@ pub(crate) fn remove_stale_scratch(source: &SourceConfig) {
         format!("{}.regen", source.mbtiles_path),
         crate::updater::catchup_scratch(source),
     ] {
+        let Ok(Some(_lock)) = lock_scratch(&scratch) else {
+            info!(
+                "Source '{}': leaving {}, which another process is regenerating into",
+                source.name, scratch
+            );
+            continue;
+        };
         if !std::path::Path::new(&scratch).exists() {
             remove_scratch(source, &scratch, false);
             continue;

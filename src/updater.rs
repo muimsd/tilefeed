@@ -657,14 +657,12 @@ async fn source_worker_with(
     let debounce_ms = shared.config.updates.debounce_ms.unwrap_or(200);
     let low_wait = shared.config.updates.low_zoom_debounce();
     let mut retry: Vec<UpdateEvent> = Vec::new();
-    // `retry` holds updates a regeneration held.
-    let mut retry_held = false;
     let mut failures = 0;
     let mut low = LowZooms::default();
     let mut stop = shared.stop.clone();
     loop {
-        unmark_if_done(&registry, &name, &mut catchup);
-        // Shutting down: what is held back is applied now, not lost.
+        // Shutting down: what is held back is applied now, not lost. A
+        // catch-up still owed keeps its marker for the next start.
         if is_stopped(&stop) {
             apply_before_shutdown(
                 &shared,
@@ -675,14 +673,14 @@ async fn source_worker_with(
                 &mut low,
             )
             .await;
-            unmark_if_done(&registry, &name, &mut catchup);
             if low.due.is_some() {
                 info!("Source '{name}': applying held-back low-zoom changes before shutting down");
                 flush_low_zooms(&shared, &registry, &name, &mut low).await;
             }
             return;
         }
-        let mut held = std::mem::take(&mut retry_held);
+        settle(&shared, &registry, &name, &mut catchup).await;
+        let mut held = false;
         let jobs = if retry.is_empty() && catchup.backlog.is_empty() {
             // Wait for a notification, for the low zooms to come due, or for
             // the next step of a catch-up.
@@ -781,8 +779,14 @@ async fn source_worker_with(
                         wait.as_secs(),
                         e
                     );
-                    retry = events;
-                    retry_held = held;
+                    if held {
+                        // Back where the catch-up keeps what it still owes.
+                        for event in events.into_iter().rev() {
+                            catchup.backlog.push_front(event);
+                        }
+                    } else {
+                        retry = events;
+                    }
                     tokio::time::sleep(wait).await;
                 } else if held {
                     // Changes the regenerated file doesn't have: a catch-up
@@ -812,9 +816,9 @@ async fn source_worker_with(
 
 /// Shutting down: apply what a regeneration held (and a failed batch's
 /// retry) to the served file as far as the shutdown's grace allows, a chunk
-/// at a time, so a shutdown during a catch-up loses none of it. The catch-up
-/// itself is left unfinished: its [`pending_marker`] makes the next start
-/// redo it.
+/// at a time, so a shutdown during a catch-up loses none of it. A shutdown
+/// never settles a catch-up: one still owed when it began keeps its
+/// [`pending_marker`], which makes the next start redo it.
 async fn apply_before_shutdown(
     shared: &WorkerShared,
     registry: &Registry,
@@ -848,6 +852,10 @@ async fn apply_before_shutdown(
                     events.len() + catchup.backlog.len(),
                     e
                 );
+                // Still owed (the marker stays).
+                for event in events.into_iter().rev() {
+                    catchup.backlog.push_front(event);
+                }
                 return;
             }
         }
@@ -931,6 +939,9 @@ pub(crate) fn catchup_scratch(source: &crate::config::SourceConfig) -> String {
     format!("{}.catchup", source.mbtiles_path)
 }
 
+/// How soon a catch-up tries again when another process holds its scratch.
+const SCRATCH_BUSY_RETRY: Duration = Duration::from_secs(30);
+
 /// Held updates applied in one batch after a regeneration.
 const BACKLOG_CHUNK: usize = 1_000;
 
@@ -968,13 +979,21 @@ fn mark_pending(source: &LiveSource, catchup: &mut Catchup) {
     }
 }
 
-/// Remove the marker of a catch-up with nothing left to do.
-fn unmark_if_done(registry: &Registry, name: &str, catchup: &mut Catchup) {
-    if catchup.marked && catchup.idle() {
-        if let Some(source) = registry.get(name) {
+/// Once the source owes no catch-up ([`Catchup::owes`]): tell what it did
+/// (count it, publish the file with every held update in it, send the
+/// event), and remove its [`pending_marker`].
+async fn settle(shared: &WorkerShared, registry: &Registry, name: &str, catchup: &mut Catchup) {
+    if catchup.owes() || (catchup.done.is_none() && !catchup.marked) {
+        return;
+    }
+    let source = registry.get(name);
+    if let (Some(done), Some(source)) = (catchup.done.take(), &source) {
+        caught_up(shared, source, done.kind, done.tiles, done.started).await;
+    }
+    if std::mem::take(&mut catchup.marked) {
+        if let Some(source) = &source {
             clear_pending_catchup(&source.config);
         }
-        catchup.marked = false;
     }
 }
 
@@ -1012,6 +1031,19 @@ struct Catchup {
     requested: Option<std::time::Instant>,
     /// [`pending_marker`] is written for this catch-up.
     marked: bool,
+    /// What the catch-up did, told (published, sent to clients) once it
+    /// owes nothing more ([`settle`]).
+    done: Option<Done>,
+    /// The one widening of an on-demand source's `bounds` running.
+    widening: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// A step of a catch-up that finished, for [`settle`] to tell.
+#[derive(Debug, Clone, Copy)]
+struct Done {
+    kind: CatchupKind,
+    tiles: usize,
+    started: std::time::Instant,
 }
 
 /// A redraw of the stored tiles, in order, a page at a time.
@@ -1079,12 +1111,33 @@ impl Catchup {
         self.wants_turn = true;
     }
 
-    /// Nothing left to do for the catch-up.
-    fn idle(&self) -> bool {
-        !self.wants_turn
-            && self.redraw.is_none()
-            && self.retry_at.is_none()
-            && self.backlog.is_empty()
+    /// Whether the source still owes a catch-up: one to start again, a
+    /// regeneration to run, a redraw to finish, or held updates (a chunk
+    /// being retried included) to apply. The one test of it: the marker
+    /// goes, and the catch-up is told, only once it is false.
+    fn owes(&self) -> bool {
+        self.wants_turn
+            || self.redraw.is_some()
+            || self.retry_at.is_some()
+            || !self.backlog.is_empty()
+    }
+
+    /// A reconnect asked `source` to catch up: what changed is newer than
+    /// any regeneration that started before now, and regenerating gets its
+    /// attempts again (a fallback to redrawing doesn't stick).
+    fn reconnected(&mut self, source: &LiveSource) {
+        self.failures = 0;
+        self.requested = Some(std::time::Instant::now());
+        mark_pending(source, self);
+    }
+
+    /// A step finished; told once nothing more is owed. A regeneration is
+    /// told as one, whatever else ran.
+    fn finished(&mut self, step: Done) {
+        self.done = Some(match self.done {
+            Some(prev) if prev.kind == CatchupKind::Regenerate => prev,
+            _ => step,
+        });
     }
 
     /// The next chunk of the held updates.
@@ -1134,11 +1187,7 @@ async fn start_catch_up(
         return;
     };
     if reconnected {
-        // Regenerating gets its attempts again after every reconnect: a
-        // fallback to redrawing doesn't stick.
-        catchup.failures = 0;
-        catchup.requested = Some(std::time::Instant::now());
-        mark_pending(&source, catchup);
+        catchup.reconnected(&source);
     }
     catchup.retry_at = None;
     let mut kind = CatchupKind::of(&source);
@@ -1151,7 +1200,7 @@ async fn start_catch_up(
         kind = CatchupKind::Redraw;
     }
     match kind {
-        CatchupKind::Drop => match drop_rendered(shared, &source).await {
+        CatchupKind::Drop => match drop_rendered(shared, &source, catchup).await {
             Ok(()) => catchup.failures = 0,
             // Rendered tiles left in the store would be served again once
             // the cache misses: try the drop again soon.
@@ -1261,6 +1310,26 @@ async fn regenerate(
         return;
     };
     let scratch = catchup_scratch(&source.config);
+    // Held until the swap is done and the scratch removed.
+    let lock = match crate::filewatch::lock_scratch(&scratch) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            // Another tilefeed serving the same config regenerates there.
+            // Not a failure of this source: no step towards a redraw.
+            info!(
+                "Source '{}': another tilefeed process is regenerating into {}; trying again in {}s",
+                name,
+                scratch,
+                SCRATCH_BUSY_RETRY.as_secs()
+            );
+            catchup.retry_at = Some(Instant::now() + SCRATCH_BUSY_RETRY);
+            return;
+        }
+        Err(e) => {
+            catchup.failed(&source, CatchupKind::Regenerate, &e);
+            return;
+        }
+    };
     let replacements = source.store.lock().await.replacement_count();
     let started = std::time::Instant::now();
     info!(
@@ -1272,7 +1341,7 @@ async fn regenerate(
     let mut held = Held::new(catchup.held_limit());
     let mut open = true;
     let ended = {
-        let generation = generate_scratch(shared, &source.config, &scratch);
+        let generation = generate_scratch(shared, &source.config, &scratch, &lock);
         tokio::pin!(generation);
         let mut report = tokio::time::interval_at(Instant::now() + HELD_REPORT, HELD_REPORT);
         loop {
@@ -1283,7 +1352,12 @@ async fn regenerate(
                         held.add(event);
                         m.catchup_held_updates.with(&[name]).set(held.arrived as i64);
                     }
-                    Some(Job::CatchUp) => held.again = true,
+                    // Another reconnect: newer changes, so a watched file's
+                    // regeneration from before now no longer covers it.
+                    Some(Job::CatchUp) => {
+                        catchup.reconnected(&source);
+                        held.again = true;
+                    }
                     // Removed: finish, and swap nothing in.
                     None => open = false,
                 },
@@ -1363,17 +1437,23 @@ async fn regenerate(
                 started.elapsed().as_secs_f64(),
                 catchup.backlog.len()
             );
-            caught_up(shared, &source, CatchupKind::Regenerate, 0, started).await;
+            // Told once its held updates are in too (`settle`).
+            catchup.finished(Done {
+                kind: CatchupKind::Regenerate,
+                tiles: 0,
+                started,
+            });
             if held.overflowed || held.again {
                 catchup.queue();
             }
         }
         Ok(Swap::Covered) => {
-            // The watched file's regeneration already told everyone.
             catchup.failures = 0;
-            m.reconnect_refreshes
-                .with(&[name, CatchupKind::Regenerate.action()])
-                .inc();
+            catchup.finished(Done {
+                kind: CatchupKind::Regenerate,
+                tiles: 0,
+                started,
+            });
             info!(
                 "Source '{}': a watched file's regeneration that read the database after the \
                  reconnect was swapped in meanwhile, which brings it up to date; applying {} \
@@ -1406,12 +1486,13 @@ async fn generate_scratch(
     shared: &WorkerShared,
     definition: &crate::config::SourceConfig,
     scratch: &str,
+    lock: &crate::filewatch::ScratchLock,
 ) -> Result<()> {
     // A source with its own database generates through a pool of its own
     // settings, as at startup.
     let own = crate::generation_reader(&shared.config, definition)?;
     let reader = own.as_ref().unwrap_or(&shared.default_reader);
-    crate::filewatch::generate_into(&shared.config, reader, definition, scratch).await?;
+    crate::filewatch::generate_into(&shared.config, reader, definition, scratch, lock).await?;
     #[cfg(test)]
     test::at_regeneration(&definition.name).await;
     Ok(())
@@ -1477,7 +1558,11 @@ async fn catch_up_step(
 /// nothing more) and started again, and `bounds` (outside which nothing is
 /// rendered) widens to the data's extent in the background
 /// ([`spawn_widening`]), since rows may have been added beyond it.
-async fn drop_rendered(shared: &Arc<WorkerShared>, source: &Arc<LiveSource>) -> Result<()> {
+async fn drop_rendered(
+    shared: &Arc<WorkerShared>,
+    source: &Arc<LiveSource>,
+    catchup: &mut Catchup,
+) -> Result<()> {
     let started = std::time::Instant::now();
     let name = source.name();
     if let Some(build) = source.build_status() {
@@ -1509,23 +1594,41 @@ async fn drop_rendered(shared: &Arc<WorkerShared>, source: &Arc<LiveSource>) -> 
     if source.config.prebuild_max_zoom().is_some() {
         crate::memory::spawn_prebuild(source);
     }
-    spawn_widening(shared, source.clone());
+    // One per source: a widening still running from an earlier reconnect
+    // may have read the extent before this outage's rows.
+    if let Some(running) = catchup
+        .widening
+        .replace(spawn_widening(shared, source.clone()))
+    {
+        running.abort();
+    }
     info!(
         "Source '{}': dropped {} rendered tile(s) after the reconnect; they render afresh on request",
         name, deleted
     );
-    caught_up(shared, source, CatchupKind::Drop, deleted, started).await;
+    catchup.finished(Done {
+        kind: CatchupKind::Drop,
+        tiles: deleted,
+        started,
+    });
     Ok(())
 }
+
+/// Tries at widening `bounds` after a drop before giving up (the next
+/// reconnect, or the rows' next updates, widen it then).
+const WIDEN_ATTEMPTS: u32 = 5;
 
 /// Widen an on-demand source's `bounds` to its data's current extent, off
 /// its worker and at most [`WIDENINGS`] at once over every source (the
 /// extent reads whole tables, against a database that may just have
-/// restarted). Retried with backoff until it works, or the source is
-/// replaced or removed. If `bounds` grew, the source's cached tiles go (an
+/// restarted). Tried [`WIDEN_ATTEMPTS`] times with backoff, until it works
+/// or the source is replaced or removed. If `bounds` grew, the source's cached tiles go (an
 /// empty answer outside the old bounds may be cached), and clients are told
 /// again that the whole source may have changed.
-fn spawn_widening(shared: &Arc<WorkerShared>, source: Arc<LiveSource>) {
+fn spawn_widening(
+    shared: &Arc<WorkerShared>,
+    source: Arc<LiveSource>,
+) -> tokio::task::JoinHandle<()> {
     let shared = shared.clone();
     tokio::spawn(async move {
         let name = source.name().to_string();
@@ -1565,6 +1668,15 @@ fn spawn_widening(shared: &Arc<WorkerShared>, source: Arc<LiveSource>) {
                 }
                 Err(e) => {
                     failures += 1;
+                    if failures >= WIDEN_ATTEMPTS {
+                        warn!(
+                            "Source '{}': reading the data's extent after the reconnect failed {} \
+                             times; giving up (rows outside its bounds render once an update \
+                             or the next reconnect widens them): {:#}",
+                            name, failures, e
+                        );
+                        return;
+                    }
                     let wait = Duration::from_secs(5 << (failures - 1).min(6));
                     warn!(
                         "Source '{}': reading the data's extent after the reconnect failed, trying again in {}s: {:#}",
@@ -1576,7 +1688,7 @@ fn spawn_widening(shared: &Arc<WorkerShared>, source: Arc<LiveSource>) {
                 }
             }
         }
-    });
+    })
 }
 
 /// Render the next page of stored tiles again, or finish the redraw.
@@ -1650,14 +1762,11 @@ async fn redraw_page(
             redraw.tiles,
             redraw.started.elapsed().as_secs_f64()
         );
-        caught_up(
-            shared,
-            &source,
-            CatchupKind::Redraw,
-            redraw.tiles,
-            redraw.started,
-        )
-        .await;
+        catchup.finished(Done {
+            kind: CatchupKind::Redraw,
+            tiles: redraw.tiles,
+            started: redraw.started,
+        });
         return;
     };
     let reader = source.update_reader().unwrap_or(&shared.default_reader);
@@ -2435,6 +2544,8 @@ mod tests {
             &["parks"],
         ));
         source.store.lock().await.put_tile(5, 1, 1, b"old").unwrap();
+        let registry = Registry::new();
+        registry.insert(source.clone());
         let bus = crate::events::create_event_bus();
         let mut rx = bus.subscribe();
         let config = Arc::new(crate::admin::tests::offline_config());
@@ -2444,18 +2555,66 @@ mod tests {
             ..Default::default()
         };
         let shared = Workers::new(config, reader, outputs, None).shared.clone();
-        tokio::time::timeout(Duration::from_secs(5), drop_rendered(&shared, &source))
-            .await
-            .expect("the drop waited")
-            .expect("the drop failed");
+        let mut catchup = Catchup::default();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            drop_rendered(&shared, &source, &mut catchup),
+        )
+        .await
+        .expect("the drop waited")
+        .expect("the drop failed");
         assert_eq!(tile(&source).await, None, "a rendered tile left");
+        settle(&shared, &registry, "od_drop", &mut catchup).await;
         let event = rx.try_recv().expect("no event").event;
         assert!(
             matches!(&event, crate::events::TileEvent::UpdateComplete { areas, .. } if areas.is_empty()),
             "{event:?}"
         );
-        // Ends the widening's retries.
         source.retire();
+    }
+
+    /// An on-demand source widens `bounds` once at a time, however many
+    /// reconnects ask (the newest replaces an older one, which may have
+    /// read the extent before the newest outage), and gives up after
+    /// `WIDEN_ATTEMPTS` against a database that stays unreachable.
+    #[tokio::test(start_paused = true)]
+    async fn a_source_widens_once_at_a_time_and_gives_up() {
+        let source = Arc::new(crate::registry::tests::test_source(
+            "od_widen",
+            "c",
+            &["parks"],
+        ));
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let alone = Arc::strong_count(&source);
+        let mut catchup = Catchup::default();
+        for _ in 0..3 {
+            drop_rendered(&shared, &source, &mut catchup).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&source),
+            alone + 1,
+            "more than one widening running"
+        );
+        // The clock is paused, the refused connections are real: let both run.
+        for _ in 0..2000 {
+            if catchup.widening.as_ref().unwrap().is_finished() {
+                break;
+            }
+            tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_millis(1)))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        assert!(
+            catchup.widening.as_ref().unwrap().is_finished(),
+            "the widening never gives up"
+        );
+        assert_eq!(Arc::strong_count(&source), alone);
     }
 
     /// Publishing after a catch-up runs with the store unlocked: an upload
