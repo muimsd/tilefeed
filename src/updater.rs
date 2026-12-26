@@ -2857,6 +2857,201 @@ mod tests {
             .unwrap();
     }
 
+    /// Shared state of a worker over the offline config, with `outputs`.
+    fn offline_shared(outputs: UpdateOutputs) -> Arc<WorkerShared> {
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        Workers::new(config, reader, outputs, None).shared.clone()
+    }
+
+    /// A catch-up whose marker is written, owing `held` updates.
+    fn marked_with(source: &LiveSource, held: usize) -> Catchup {
+        std::fs::write(pending_marker(&source.config), b"").unwrap();
+        Catchup {
+            backlog: (0..held as i64)
+                .map(|id| event("parks", id, None))
+                .collect(),
+            marked: true,
+            ..Default::default()
+        }
+    }
+
+    fn marker_exists(source: &LiveSource) -> bool {
+        std::path::Path::new(&pending_marker(&source.config)).exists()
+    }
+
+    /// Held updates that fail to apply at shutdown are still owed: the
+    /// marker stays for the next start.
+    #[tokio::test]
+    async fn held_updates_failing_at_shutdown_keep_the_marker() {
+        let base = crate::registry::tests::test_source("held_stop", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let shared = offline_shared(UpdateOutputs::default());
+        let mut catchup = marked_with(&base, 10);
+        let mut low = LowZooms::default();
+        apply_before_shutdown(
+            &shared,
+            &registry,
+            "held_stop",
+            &mut Vec::new(),
+            &mut catchup,
+            &mut low,
+        )
+        .await;
+        assert_eq!(catchup.backlog.len(), 10, "the failed chunk is gone");
+        settle(&shared, &registry, "held_stop", &mut catchup).await;
+        assert!(marker_exists(&base), "marker removed with updates owed");
+        clear_pending_catchup(&base.config);
+    }
+
+    /// While a held chunk waits to be retried, it is still owed: the marker
+    /// stays (a kill during the backoff would otherwise lose it).
+    #[tokio::test]
+    async fn the_marker_stays_while_a_held_chunk_is_retried() {
+        let base = crate::registry::tests::test_source("held_retry", "c", &["parks"]);
+        let registry = Arc::new(Registry::new());
+        registry.insert(config_source(&base));
+        let shared = offline_shared(UpdateOutputs::default());
+        let catchup = marked_with(&base, 10);
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(source_worker_with(
+            shared,
+            registry,
+            "held_retry".to_string(),
+            rx,
+            catchup,
+        ));
+        let batches = || metrics().update_batches.with(&["held_retry"]).get();
+        // Past the first backoff: the worker went round its loop.
+        for _ in 0..500 {
+            if batches() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(batches() >= 2, "never retried");
+        assert!(marker_exists(&base), "marker removed during the retry");
+        worker.abort();
+        clear_pending_catchup(&base.config);
+    }
+
+    /// The catch-up is told (published, `generate_complete`) only once its
+    /// held updates are in, so the published file has them.
+    #[tokio::test]
+    async fn a_catch_up_is_told_once_its_held_updates_are_in() {
+        let base = crate::registry::tests::test_source("told_once", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let bus = crate::events::create_event_bus();
+        let mut rx = bus.subscribe();
+        let shared = offline_shared(UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        });
+        let mut catchup = marked_with(&base, 3);
+        catchup.finished(Done {
+            kind: CatchupKind::Regenerate,
+            tiles: 0,
+            started: std::time::Instant::now(),
+        });
+        settle(&shared, &registry, "told_once", &mut catchup).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "told before its held updates are in"
+        );
+        assert!(marker_exists(&base));
+        catchup.backlog.clear();
+        settle(&shared, &registry, "told_once", &mut catchup).await;
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            crate::events::TileEvent::GenerateComplete { .. }
+        ));
+        assert!(!marker_exists(&base));
+    }
+
+    /// A reconnect during a regeneration counts as one: it is newer than a
+    /// watched file's regeneration that started before it, gives
+    /// regenerating its attempts back, and marks the source.
+    #[tokio::test]
+    async fn a_reconnect_during_a_regeneration_is_recorded() {
+        let base = crate::registry::tests::test_source("rg_again", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let shared = offline_shared(UpdateOutputs::default());
+        let first = std::time::Instant::now();
+        let mut catchup = Catchup {
+            failures: 2,
+            requested: Some(first),
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Job::CatchUp).unwrap();
+        let turn = shared.regenerations.clone().acquire_owned().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        regenerate(
+            &shared,
+            &registry,
+            "rg_again",
+            &mut catchup,
+            &mut rx,
+            &mut None,
+            turn,
+        )
+        .await;
+        assert!(
+            catchup.requested > Some(first),
+            "the reconnect wasn't recorded"
+        );
+        assert_eq!(
+            catchup.failures, 1,
+            "attempts not given back (this one failed)"
+        );
+        assert!(marker_exists(&base), "not marked");
+        clear_pending_catchup(&base.config);
+    }
+
+    /// Another tilefeed serving the same config holds the scratch file: a
+    /// catch-up neither removes it nor generates into it, and tries again
+    /// later without counting a failure.
+    #[tokio::test]
+    async fn a_catch_up_leaves_a_scratch_another_process_holds() {
+        let base = crate::registry::tests::test_source("rg_locked", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let shared = offline_shared(UpdateOutputs::default());
+        let scratch = scratch_of(&base);
+        let theirs = crate::filewatch::lock_scratch(&scratch).unwrap().unwrap();
+        let mut catchup = Catchup::default();
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn = shared.regenerations.clone().acquire_owned().await.unwrap();
+        regenerate(
+            &shared,
+            &registry,
+            "rg_locked",
+            &mut catchup,
+            &mut rx,
+            &mut None,
+            turn,
+        )
+        .await;
+        assert!(
+            std::path::Path::new(&scratch).exists(),
+            "removed under its holder"
+        );
+        assert!(catchup.retry_at.is_some(), "never tried again");
+        assert_eq!(catchup.failures, 0, "counted as a failure");
+        // Startup leaves it too.
+        crate::filewatch::remove_stale_scratch(&base.config);
+        assert!(
+            std::path::Path::new(&scratch).exists(),
+            "startup removed it"
+        );
+        drop(theirs);
+        crate::filewatch::remove_stale_scratch(&base.config);
+        assert!(!std::path::Path::new(&scratch).exists());
+    }
+
     /// A source that keeps overflowing gets more room each time, up to a
     /// bound, and its full room back once a regeneration held everything.
     #[test]
