@@ -942,6 +942,8 @@ mod tests {
     /// (cargo-zigbuild, whose linker and unwinder differ from the host's).
     #[tokio::test]
     async fn a_panicking_request_is_answered_500_and_serving_goes_on() {
+        let _panics = crate::metrics::REQUEST_PANICS_TEST_LOCK.lock().await;
+        let before = metrics().tile_request_panics.get().get();
         let (path, store) = make_test_store();
         let mut stores = HashMap::new();
         stores.insert("test_source".to_string(), Arc::new(Mutex::new(store)));
@@ -965,6 +967,7 @@ mod tests {
         // Again: the first panic left nothing poisoned behind
         assert_eq!(get(panicking).await, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(get("/test_source/0/0/0.pbf".into()).await, StatusCode::OK);
+        assert_eq!(metrics().tile_request_panics.get().get(), before + 2);
         let _ = std::fs::remove_file(&path);
     }
 
