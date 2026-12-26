@@ -2114,7 +2114,7 @@ async fn update_source(
             ids.extend(event.feature_id.clone());
         }
     }
-    let mut current: HashMap<&str, HashMap<String, Bounds>> = HashMap::new();
+    let mut current: HashMap<&str, HashMap<String, Vec<Bounds>>> = HashMap::new();
     for (layer_name, mut ids) in ids_by_layer {
         ids.sort_unstable();
         ids.dedup();
@@ -2129,11 +2129,13 @@ async fn update_source(
         };
 
         let (min_zoom, max_zoom) = source.layer_zoom_range(layer);
-        if let Some(bounds) = event.feature_id.as_ref().and_then(|id| {
+        // Every row with the id, where it is now.
+        let now = event.feature_id.as_ref().and_then(|id| {
             current
                 .get(event.layer_name.as_str())
                 .and_then(|b| b.get(id))
-        }) {
+        });
+        for bounds in now.into_iter().flatten() {
             areas.push(crate::events::ChangedArea::new(bounds, min_zoom, max_zoom));
         }
         if let Some(ref old_bounds) = event.old_bounds {

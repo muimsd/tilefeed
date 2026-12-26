@@ -676,8 +676,8 @@ impl PostgisReader {
     /// The current bounds of the given features, by the ids notifications
     /// gave them, in one query: what an update needs to find the tiles a
     /// change touches. Features that are gone, have no geometry or fail the
-    /// layer's filter are left out; rows sharing an id give the box around
-    /// all of them.
+    /// layer's filter are left out; rows sharing an id give a box each (one
+    /// around all of them could span the world).
     ///
     /// Integer id columns are looked up as `bigint` (an id that isn't an
     /// integer is left out, with a warning). Others are compared in the
@@ -690,18 +690,15 @@ impl PostgisReader {
         &self,
         layer: &LayerConfig,
         feature_ids: &[String],
-    ) -> Result<HashMap<String, Bounds>> {
+    ) -> Result<HashMap<String, Vec<Bounds>>> {
         let mut found = HashMap::new();
         if feature_ids.is_empty() {
             return Ok(found);
         }
         let client = self.pool.get().await?;
         let kind = self.id_kind(&client, layer).await?;
-        let add = |found: &mut HashMap<String, Bounds>, key: &str, b: Bounds| {
-            found
-                .entry(key.to_string())
-                .and_modify(|had: &mut Bounds| *had = crate::tiles::union_bounds(had, &b))
-                .or_insert(b);
+        let add = |found: &mut HashMap<String, Vec<Bounds>>, key: &str, b: Bounds| {
+            found.entry(key.to_string()).or_default().push(b);
         };
         match kind {
             IdKind::Integer | IdKind::IntegerDomain => {

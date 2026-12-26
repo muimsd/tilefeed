@@ -6447,3 +6447,499 @@ table = "parks"
     );
     assert_eq!(exports(), 0, "exports left behind");
 }
+
+// ---------------------------------------------------------------------------
+// Feature ids of any type
+// ---------------------------------------------------------------------------
+
+const NYC: (f64, f64) = (-73.98, 40.75);
+const SYDNEY: (f64, f64) = (151.21, -33.87);
+const RIO: (f64, f64) = (-43.2, -22.9);
+
+/// `(MVT id, name)` of every feature of `layer` in a tile.
+fn ids_in(data: Option<&[u8]>, layer: &str) -> BTreeSet<(u64, String)> {
+    let Some(data) = data else {
+        return BTreeSet::new();
+    };
+    let mut raw = Vec::new();
+    if is_gzipped(data) {
+        flate2::read::GzDecoder::new(data)
+            .read_to_end(&mut raw)
+            .unwrap();
+    } else {
+        raw.extend_from_slice(data);
+    }
+    let tile = Tile::decode(raw.as_slice()).expect("valid MVT");
+    tile.layers
+        .iter()
+        .filter(|l| l.name == layer)
+        .flat_map(|l| {
+            l.features.iter().map(|f| {
+                let name = f
+                    .tags
+                    .chunks(2)
+                    .find(|kv| l.keys[kv[0] as usize] == "name")
+                    .map(|kv| value_string(&l.values[kv[1] as usize]))
+                    .unwrap_or_default();
+                (f.id.expect("every feature has an id"), name)
+            })
+        })
+        .collect()
+}
+
+/// Three sources over one table, drawn by the memory encoder (with label
+/// points), on demand and by the native encoder, all on layer `layer`.
+fn three_sources(schema: &str, layer: &str, extra: &str) -> String {
+    let mut toml = String::new();
+    for (i, backend) in ["memory", "on_demand", "native"].iter().enumerate() {
+        let labels = if i == 0 {
+            "generate_label_points = true"
+        } else {
+            ""
+        };
+        toml.push_str(&format!(
+            r#"
+[[sources]]
+name = "{schema}_{i}"
+mbtiles_path = "{{dir}}/{i}.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "{backend}"
+
+[[sources.layers]]
+name = "{layer}"
+schema = "{schema}"
+table = "places"
+properties = ["name"]
+{labels}
+{extra}
+"#
+        ));
+    }
+    toml
+}
+
+/// The three sources of [`three_sources`], watched.
+struct Watched {
+    stores: Vec<Arc<Mutex<MbtilesStore>>>,
+    on_demand: Arc<crate::registry::LiveSource>,
+    renderer: crate::ondemand::Renderer,
+    rx: EventRx,
+    listener: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Watched {
+    async fn start(db: &TestDb) -> Self {
+        let stores: Vec<_> = (0..3).map(|i| Arc::new(Mutex::new(db.store(i)))).collect();
+        let by_name = db
+            .config
+            .sources
+            .iter()
+            .zip(&stores)
+            .map(|(s, store)| (s.name.clone(), store.clone()))
+            .collect();
+        let registry = crate::registry::tests::registry_for(&db.config, by_name);
+        let on_demand = registry.get(&db.config.sources[1].name).unwrap();
+        let bus = create_event_bus();
+        let rx = bus.subscribe();
+        let listener = tokio::spawn(start_listener(
+            Arc::new(db.config.clone()),
+            registry,
+            UpdateOutputs {
+                event_tx: Some(bus),
+                ..Default::default()
+            },
+        ));
+        Self {
+            stores,
+            on_demand,
+            renderer: crate::ondemand::Renderer::new(4),
+            rx,
+            listener,
+        }
+    }
+
+    /// What each source draws of `layer` at `place`, zoom `z`: memory,
+    /// on demand (rendered now), native.
+    async fn at(&self, layer: &str, place: (f64, f64), z: u8) -> [BTreeSet<(u64, String)>; 3] {
+        let t = tile_at(place.0, place.1, z);
+        let stored = |i: usize| {
+            let store = &self.stores[i];
+            async move { store.lock().await.get_tile(t.z, t.x, t.y).unwrap() }
+        };
+        let rendered = self
+            .renderer
+            .get_or_render(&self.on_demand, t)
+            .await
+            .unwrap();
+        [
+            ids_in(stored(0).await.as_deref(), layer),
+            ids_in(rendered.as_deref(), layer),
+            ids_in(stored(2).await.as_deref(), layer),
+        ]
+    }
+
+    /// Wait until every source draws `want` of `layer` at `place`, at every
+    /// zoom (and the memory source's label points too, at the deepest).
+    async fn expect(&self, layer: &str, place: (f64, f64), want: &[(u64, &str)], what: &str) {
+        let want: BTreeSet<(u64, String)> =
+            want.iter().map(|(id, n)| (*id, n.to_string())).collect();
+        let labels = format!("{layer}_labels");
+        let mut got = Default::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            let mut all = true;
+            for z in 10..=12 {
+                let drawn = self.at(layer, place, z).await;
+                let label_t = tile_at(place.0, place.1, z);
+                let label = ids_in(
+                    self.stores[0]
+                        .lock()
+                        .await
+                        .get_tile(label_t.z, label_t.x, label_t.y)
+                        .unwrap()
+                        .as_deref(),
+                    &labels,
+                );
+                // Label points thin like points below the deepest zoom.
+                if drawn.iter().any(|d| *d != want) || (z == 12 && label != want) {
+                    all = false;
+                    got = (z, drawn, label);
+                    break;
+                }
+            }
+            if all {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{what}: want {want:?} at {place:?}, got (zoom, [memory, on demand, native], labels) {got:?}");
+    }
+}
+
+/// The MVT id tilefeed must give the row with id `id` (as text) of
+/// `places`: its id's 53-bit hash.
+async fn hashed_id(db: &TestDb, id_type: &str, id: &str) -> u64 {
+    let row = db
+        .client
+        .query_one(
+            &format!(
+                "SELECT hashtextextended(id::text, 0) & 9007199254740991 FROM places
+                 WHERE id = $1::text::{id_type} LIMIT 1"
+            ),
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let h: i64 = row.get(0);
+    assert!(h > 0 && h < (1 << 53), "{h}");
+    h as u64
+}
+
+async fn insert_place(db: &TestDb, id_type: &str, id: Option<&str>, name: &str, at: (f64, f64)) {
+    db.client
+        .execute(
+            &format!(
+                "INSERT INTO places (id, name, geom) VALUES ($1::text::{id_type}, $2, {})",
+                square(at.0, at.1, 0.002)
+            ),
+            &[&id, &name],
+        )
+        .await
+        .unwrap();
+}
+
+/// A table keyed by `id_type` through generation (memory, on demand,
+/// native), `validate`, and an insert, an update, a move and a delete by
+/// NOTIFY, each checked in every source at every zoom with the ids it must
+/// have. `ids` are rows A (Paris), B (Tokyo) and C (inserted at WEST).
+/// `quiet_notify`: SQL that notifies of row A under another form of its id
+/// after A changed without the trigger; `bad_notify`, SQL sending an id the
+/// column's type rejects. The listener is left running, for the caller.
+async fn any_type_ids_round_trip(
+    db: &TestDb,
+    id_type: &str,
+    layer: &str,
+    ids: [&str; 3],
+    quiet_notify: &str,
+    bad_notify: Option<&str>,
+) -> Watched {
+    let [a, b, c] = ids;
+    insert_place(db, id_type, Some(a), "A", PARIS).await;
+    insert_place(db, id_type, Some(b), "B", TOKYO).await;
+    db.generate().await;
+    let (ha, hb) = (
+        hashed_id(db, id_type, a).await,
+        hashed_id(db, id_type, b).await,
+    );
+    assert_ne!(ha, hb);
+
+    let reader = db.reader().await;
+    let issues = reader
+        .validate_layer(&db.config.sources[0].layers[0])
+        .await
+        .unwrap();
+    assert!(issues.is_empty(), "validate: {issues:?}");
+
+    let mut w = Watched::start(db).await;
+    w.expect(layer, PARIS, &[(ha, "A")], "generated A").await;
+    w.expect(layer, TOKYO, &[(hb, "B")], "generated B").await;
+
+    // LISTEN is set up asynchronously: touch A until an update lands.
+    let source = db.config.sources[0].name.clone();
+    let mut listening = false;
+    for _ in 0..15 {
+        db.exec("UPDATE places SET name = name WHERE name = 'A'")
+            .await;
+        if tokio::time::timeout(Duration::from_secs(2), next_update(&mut w.rx, &source))
+            .await
+            .is_ok()
+        {
+            listening = true;
+            break;
+        }
+    }
+    assert!(listening, "no update reached '{source}'");
+
+    insert_place(db, id_type, Some(c), "C", WEST).await;
+    let hc = hashed_id(db, id_type, c).await;
+    w.expect(layer, WEST, &[(hc, "C")], "inserted C").await;
+
+    db.client
+        .execute(
+            &format!("UPDATE places SET name = 'A2' WHERE id = $1::text::{id_type}"),
+            &[&a],
+        )
+        .await
+        .unwrap();
+    w.expect(layer, PARIS, &[(ha, "A2")], "renamed A").await;
+
+    db.client
+        .execute(
+            &format!(
+                "UPDATE places SET geom = {} WHERE id = $1::text::{id_type}",
+                square(NYC.0, NYC.1, 0.002)
+            ),
+            &[&b],
+        )
+        .await
+        .unwrap();
+    w.expect(layer, NYC, &[(hb, "B")], "moved B").await;
+    w.expect(layer, TOKYO, &[], "B's old place").await;
+
+    db.client
+        .execute(
+            &format!("DELETE FROM places WHERE id = $1::text::{id_type}"),
+            &[&c],
+        )
+        .await
+        .unwrap();
+    w.expect(layer, WEST, &[], "deleted C").await;
+
+    // Another form of A's id finds it, compared in the column's type.
+    db.exec(&format!(
+        "ALTER TABLE places DISABLE TRIGGER tile_update_trigger;
+         UPDATE places SET name = 'A3' WHERE name = 'A2';
+         ALTER TABLE places ENABLE TRIGGER tile_update_trigger;
+         {quiet_notify}"
+    ))
+    .await;
+    w.expect(layer, PARIS, &[(ha, "A3")], "notified under another form")
+        .await;
+
+    // An id the type rejects doesn't hold up the rest of its batch.
+    if let Some(bad) = bad_notify {
+        db.client
+            .batch_execute(&format!(
+                "BEGIN;
+                 {bad}
+                 UPDATE places SET name = 'A4' WHERE name = 'A3';
+                 COMMIT;"
+            ))
+            .await
+            .unwrap();
+        w.expect(layer, PARIS, &[(ha, "A4")], "batch with a rejected id")
+            .await;
+    }
+    w
+}
+
+fn places_table(id_type: &str, key: &str, layer: &str) -> String {
+    format!(
+        "CREATE TABLE places (id {id_type} {key}, name text, geom geometry(Polygon, 4326));
+         CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON places
+            FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('{layer}');"
+    )
+}
+
+/// The query an update finds rows with must use the id column's index.
+async fn assert_lookup_uses_index(db: &TestDb, layer: usize, kind_of: &str, id: &str, index: &str) {
+    let reader = db.reader().await;
+    let client = reader.client().await.unwrap();
+    let layer = &db.config.sources[0].layers[layer];
+    let kind = reader.id_kind(&client, layer).await.unwrap();
+    assert_eq!(
+        kind,
+        crate::postgis::IdKind::Hashed {
+            type_name: kind_of.into()
+        }
+    );
+    // Rows without a geometry, never drawn, and announced to nobody.
+    db.exec(
+        "ALTER TABLE places DISABLE TRIGGER tile_update_trigger;
+         INSERT INTO places (id, name)
+         SELECT md5(i::text)::uuid, 'far' FROM generate_series(1, 20000) i;
+         ANALYZE places;",
+    )
+    .await;
+    let sql = crate::postgis::feature_bounds_sql(layer, &kind);
+    let plan: Vec<String> = client
+        .query(&format!("EXPLAIN {sql}"), &[&vec![id]])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let plan = plan.join("\n");
+    assert!(
+        plan.contains(&format!("using {index}")),
+        "the lookup doesn't use {index}:\n{plan}"
+    );
+}
+
+#[tokio::test]
+async fn uuid_ids_are_drawn_and_updated() {
+    let layer = "it_uuid_places";
+    let Some(db) = TestDb::new(
+        "it_uuid",
+        &places_table("uuid", "PRIMARY KEY", layer),
+        &three_sources("it_uuid", layer, ""),
+    )
+    .await
+    else {
+        return;
+    };
+    let a = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let quiet = format!(
+        "SELECT pg_notify('tile_update', json_build_object('layer', '{layer}', 'id', '{{{}}}')::text);",
+        a.to_uppercase()
+    );
+    let bad = format!(
+        "SELECT pg_notify('tile_update', json_build_object('layer', '{layer}', 'id', 'not-a-uuid')::text);"
+    );
+    let w = any_type_ids_round_trip(
+        &db,
+        "uuid",
+        layer,
+        [
+            a,
+            "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            "00000000-0000-0000-0000-000000000001",
+        ],
+        &quiet,
+        Some(&bad),
+    )
+    .await;
+    w.listener.abort();
+    assert_lookup_uses_index(&db, 0, "uuid", a, "places_pkey").await;
+}
+
+#[tokio::test]
+async fn text_ids_with_any_characters_are_drawn_and_updated() {
+    let layer = "it_text_places";
+    let Some(db) = TestDb::new(
+        "it_text",
+        &format!(
+            "{}
+             CREATE INDEX places_id_idx ON places (id);",
+            places_table("text", "", layer)
+        ),
+        &three_sources("it_text", layer, ""),
+    )
+    .await
+    else {
+        return;
+    };
+    let a = r#"it's "quoted" \ back:slash, {braces}"#;
+    // The `layer:id` form, the id taking everything after the first colon.
+    let quiet = format!("SELECT pg_notify('tile_update', '{layer}:' || $q${a}$q$);");
+    let w = any_type_ids_round_trip(
+        &db,
+        "text",
+        layer,
+        [a, "東京 🗺 ünïcødé", " padded \n "],
+        &quiet,
+        None,
+    )
+    .await;
+
+    // Rows sharing an id: each is drawn, and a change of one redraws the
+    // places of all of them.
+    insert_place(&db, "text", Some("dup"), "D1", RIO).await;
+    insert_place(&db, "text", Some("dup"), "D2", SYDNEY).await;
+    let hd = hashed_id(&db, "text", "dup").await;
+    w.expect(layer, RIO, &[(hd, "D1")], "first dup").await;
+    w.expect(layer, SYDNEY, &[(hd, "D2")], "second dup").await;
+    // One notification of the id, its rows changed unannounced: both
+    // places are redrawn.
+    db.exec(&format!(
+        "ALTER TABLE places DISABLE TRIGGER tile_update_trigger;
+         UPDATE places SET name = name || '+' WHERE id = 'dup';
+         ALTER TABLE places ENABLE TRIGGER tile_update_trigger;
+         SELECT pg_notify('tile_update', json_build_object('layer', '{layer}', 'id', 'dup')::text);"
+    ))
+    .await;
+    w.expect(layer, RIO, &[(hd, "D1+")], "first dup, notified")
+        .await;
+    w.expect(layer, SYDNEY, &[(hd, "D2+")], "second dup, notified")
+        .await;
+
+    // A row without an id can't be looked up, but is drawn (as id 0) when
+    // its tiles are redrawn, and its delete clears its place.
+    insert_place(&db, "text", None, "N", WEST).await;
+    insert_place(&db, "text", Some("e"), "E", WEST).await;
+    let he = hashed_id(&db, "text", "e").await;
+    w.expect(
+        layer,
+        WEST,
+        &[(0, "N"), (he, "E")],
+        "redrawn beside a row without an id",
+    )
+    .await;
+    db.exec("DELETE FROM places WHERE id IS NULL").await;
+    w.expect(layer, WEST, &[(he, "E")], "deleted without an id")
+        .await;
+    w.listener.abort();
+
+    assert_lookup_uses_index(&db, 0, "text", a, "places_id_idx").await;
+}
+
+#[tokio::test]
+async fn numeric_ids_are_drawn_and_updated() {
+    let layer = "it_numeric_places";
+    let Some(db) = TestDb::new(
+        "it_numeric",
+        &places_table("numeric", "PRIMARY KEY", layer),
+        &three_sources("it_numeric", layer, ""),
+    )
+    .await
+    else {
+        return;
+    };
+    // 1.5 is 1.50 as numeric, though not as text.
+    let quiet =
+        format!("SELECT pg_notify('tile_update', '{{\"layer\": \"{layer}\", \"id\": 1.5}}');");
+    let bad = format!(
+        "SELECT pg_notify('tile_update', json_build_object('layer', '{layer}', 'id', 'x1')::text);"
+    );
+    let w = any_type_ids_round_trip(
+        &db,
+        "numeric",
+        layer,
+        ["1.50", "-2", "12345678901234567890.000001"],
+        &quiet,
+        Some(&bad),
+    )
+    .await;
+    w.listener.abort();
+}
