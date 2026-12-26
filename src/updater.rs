@@ -1276,8 +1276,9 @@ async fn drop_rendered(shared: &Arc<WorkerShared>, source: &Arc<LiveSource>) -> 
 /// its worker and at most [`WIDENINGS`] at once over every source (the
 /// extent reads whole tables, against a database that may just have
 /// restarted). Retried with backoff until it works, or the source is
-/// replaced or removed. If `bounds` grew, the source's cached tiles go: an
-/// empty answer outside the old bounds may be cached.
+/// replaced or removed. If `bounds` grew, the source's cached tiles go (an
+/// empty answer outside the old bounds may be cached), and clients are told
+/// again that the whole source may have changed.
 fn spawn_widening(shared: &Arc<WorkerShared>, source: Arc<LiveSource>) {
     let shared = shared.clone();
     tokio::spawn(async move {
@@ -1307,6 +1308,11 @@ fn spawn_widening(shared: &Arc<WorkerShared>, source: Arc<LiveSource>) {
                         );
                         if let Some(cache) = &shared.outputs.cache {
                             cache.clear_source(&name);
+                        }
+                        // Tiles beyond the old bounds were empty, and now
+                        // may not be.
+                        if let Some(event_tx) = &shared.outputs.event_tx {
+                            let _ = event_tx.send(whole_source_changed(&source, 0));
                         }
                     }
                     return;
@@ -1527,25 +1533,30 @@ async fn caught_up(
             duration_ms: started.elapsed().as_millis() as u64,
         }
     } else {
-        let zooms = (source.config.min_zoom..=source.config.max_zoom).collect();
-        let layers = source
-            .config
-            .layers
-            .iter()
-            .flat_map(|l| {
-                std::iter::once(l.name.clone())
-                    .chain(l.derived_layers().into_iter().map(|(n, _)| n))
-            })
-            .collect();
-        crate::events::TileEvent::update_complete(
-            name.to_string(),
-            tiles,
-            &zooms,
-            source.config.max_zoom,
-            layers,
-        )
+        whole_source_changed(source, tiles)
     };
     let _ = event_tx.send(event);
+}
+
+/// An update without `areas` (every viewport receives it): any tile of
+/// `source` may have changed.
+fn whole_source_changed(source: &LiveSource, tiles: usize) -> crate::events::TileEvent {
+    let zooms = (source.config.min_zoom..=source.config.max_zoom).collect();
+    let layers = source
+        .config
+        .layers
+        .iter()
+        .flat_map(|l| {
+            std::iter::once(l.name.clone()).chain(l.derived_layers().into_iter().map(|(n, _)| n))
+        })
+        .collect();
+    crate::events::TileEvent::update_complete(
+        source.name().to_string(),
+        tiles,
+        &zooms,
+        source.config.max_zoom,
+        layers,
+    )
 }
 
 /// Apply `events` to `source` once, with its metrics. Returns the changes
@@ -2133,6 +2144,41 @@ mod tests {
         held.add(event("parks", -1, None));
         assert!(held.events.is_empty());
         assert_eq!(held.arrived, HELD_LIMIT + 6, "every notification counted");
+    }
+
+    /// An on-demand source's drop after a reconnect queries nothing: with
+    /// its database unreachable (it may just have restarted) its tiles
+    /// still go at once and clients are told, and only the widening of
+    /// `bounds` waits, in the background, for the database.
+    #[tokio::test]
+    async fn a_drop_never_waits_for_the_database() {
+        let source = Arc::new(crate::registry::tests::test_source(
+            "od_drop",
+            "c",
+            &["parks"],
+        ));
+        source.store.lock().await.put_tile(5, 1, 1, b"old").unwrap();
+        let bus = crate::events::create_event_bus();
+        let mut rx = bus.subscribe();
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let outputs = UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        };
+        let shared = Workers::new(config, reader, outputs, None).shared.clone();
+        tokio::time::timeout(Duration::from_secs(5), drop_rendered(&shared, &source))
+            .await
+            .expect("the drop waited")
+            .expect("the drop failed");
+        assert_eq!(tile(&source).await, None, "a rendered tile left");
+        let event = rx.try_recv().expect("no event").event;
+        assert!(
+            matches!(&event, crate::events::TileEvent::UpdateComplete { areas, .. } if areas.is_empty()),
+            "{event:?}"
+        );
+        // Ends the widening's retries.
+        source.retire();
     }
 
     /// A source that keeps overflowing gets more room each time, up to a

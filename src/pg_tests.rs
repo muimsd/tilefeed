@@ -5671,10 +5671,16 @@ async fn on_demand_sources_catch_up_after_the_listener_reconnects() {
     caught_up(&mut d.rx, &["rc-parks", "rc-lakes"]).await;
     d.listening(&["it_rc_od_a", "it_rc_od_b"]).await;
     assert_eq!(d.name_at("rc-parks", "parks", PARIS).await, "Jardin");
-    assert_eq!(
-        d.tile("rc-parks", TOKYO, 12).await.expect("a tile")["parks"][0]["name"],
-        "Yoyogi"
-    );
+    // `bounds` widens in the background, then the cache is cleared again.
+    let mut tokyo = None;
+    for _ in 0..100 {
+        tokyo = d.tile("rc-parks", TOKYO, 12).await;
+        if tokyo.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(tokyo.expect("a tile")["parks"][0]["name"], "Yoyogi");
     assert_eq!(d.name_at("rc-lakes", "lakes", PARIS).await, "After");
     let refreshed = crate::metrics::metrics()
         .reconnect_refreshes
@@ -5685,7 +5691,8 @@ async fn on_demand_sources_catch_up_after_the_listener_reconnects() {
     // Notifications are applied again
     db.exec("UPDATE parks SET name = 'Jardin 2' WHERE id = 1")
         .await;
-    next_update(&mut d.rx, "rc-parks").await;
+    // Past the widening's own event (no areas)
+    while next_update(&mut d.rx, "rc-parks").await.is_empty() {}
     assert_eq!(d.name_at("rc-parks", "parks", PARIS).await, "Jardin 2");
 
     drop(d);
