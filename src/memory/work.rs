@@ -371,6 +371,8 @@ pub(crate) fn swap_into(
             return Ok(copied);
         };
         after = last.0;
+        #[cfg(test)]
+        test::at_swap_batch(status);
         let store = live.blocking_lock();
         store.begin_transaction()?;
         for (_, t, data) in &batch {
@@ -378,7 +380,16 @@ pub(crate) fn swap_into(
                 continue;
             }
             match store.put_tile_if_absent(t.z, t.x, t.y, data) {
-                Ok(inserted) => copied += u64::from(inserted),
+                Ok(inserted) => {
+                    copied += u64::from(inserted);
+                    if inserted {
+                        // Read from the tables: dropped at the first LISTEN
+                        // on its channel if that's still to come, as a
+                        // render's tile is (`MbtilesStore::note_unheard`).
+                        store.note_render();
+                        store.note_unheard(t.z, t.x, t.y);
+                    }
+                }
                 Err(e) => {
                     let _ = store.rollback_transaction();
                     return Err(e);
@@ -387,6 +398,63 @@ pub(crate) fn swap_into(
         }
         // Not an update: renders running now may still store their tiles.
         store.commit_build_transaction()?;
+    }
+}
+
+/// Hooks for tests.
+#[cfg(test)]
+pub(crate) mod test {
+    use super::BuildStatus;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// Holds a build's next batch copied into the live store, past its
+    /// cancellation check, before it takes the store's lock.
+    #[derive(Default)]
+    pub(crate) struct SwapGate {
+        state: Mutex<(bool, bool)>,
+        changed: Condvar,
+    }
+
+    impl SwapGate {
+        /// Whether the build is held there.
+        pub(crate) fn reached(&self) -> bool {
+            self.state.lock().unwrap().0
+        }
+
+        pub(crate) fn release(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn gates() -> &'static Mutex<HashMap<usize, Arc<SwapGate>>> {
+        static GATES: std::sync::OnceLock<Mutex<HashMap<usize, Arc<SwapGate>>>> =
+            std::sync::OnceLock::new();
+        GATES.get_or_init(Default::default)
+    }
+
+    pub(crate) fn hold_next_swap_batch(status: &BuildStatus) -> Arc<SwapGate> {
+        let gate = Arc::new(SwapGate::default());
+        gates()
+            .lock()
+            .unwrap()
+            .insert(status as *const _ as usize, gate.clone());
+        gate
+    }
+
+    pub(super) fn at_swap_batch(status: &BuildStatus) {
+        let gate = gates()
+            .lock()
+            .unwrap()
+            .remove(&(status as *const _ as usize));
+        if let Some(gate) = gate {
+            let mut state = gate.state.lock().unwrap();
+            state.0 = true;
+            while !state.1 {
+                state = gate.changed.wait(state).unwrap();
+            }
+        }
     }
 }
 

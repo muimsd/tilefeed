@@ -1677,6 +1677,7 @@ const ADMIN_ONLY: &str = "[admin]\nbind = \"127.0.0.1:0\"\ncache_dir = \"{dir}/a
 struct Dynamic {
     h: crate::admin::tests::Harness,
     rx: EventRx,
+    bus: crate::events::EventSender,
     listener: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -1698,18 +1699,42 @@ impl Dynamic {
     }
 
     fn with_harness(h: crate::admin::tests::Harness) -> Self {
+        let mut d = Self::unheard(h);
+        d.listen();
+        d
+    }
+
+    /// The admin API and tile server, with nothing listening until
+    /// [`Dynamic::listen`].
+    fn unheard(h: crate::admin::tests::Harness) -> Self {
         let bus = create_event_bus();
         let rx = bus.subscribe();
-        let listener = tokio::spawn(start_listener(
-            h.config.clone(),
-            h.registry.clone(),
+        let listener = tokio::spawn(async { Ok(()) });
+        Self {
+            h,
+            rx,
+            bus,
+            listener,
+        }
+    }
+
+    /// Start the listener.
+    fn listen(&mut self) {
+        self.listen_timed(crate::updater::ListenTiming::default());
+    }
+
+    fn listen_timed(&mut self, timing: crate::updater::ListenTiming) {
+        self.listener.abort();
+        self.listener = tokio::spawn(crate::updater::start_listener_timed(
+            self.h.config.clone(),
+            self.h.registry.clone(),
             UpdateOutputs {
-                event_tx: Some(bus),
-                cache: Some(h.cache.clone()),
+                event_tx: Some(self.bus.clone()),
+                cache: Some(self.h.cache.clone()),
                 ..Default::default()
             },
+            timing,
         ));
-        Self { h, rx, listener }
     }
 
     /// Wait until the listener LISTENs on exactly `channels`.
@@ -1838,7 +1863,8 @@ async fn admin_sources_are_added_replaced_updated_and_removed() {
     d.listening(&["it_dyn"]).await;
     db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
         .await;
-    next_update(&mut d.rx, "it-dyn").await;
+    // Past the first LISTEN's own event (no areas)
+    while next_update(&mut d.rx, "it-dyn").await.is_empty() {}
     assert_eq!(d.name_at("it-dyn", "it_dyn_parks", PARIS).await, "Jardin");
 
     // A definition the database rejects changes nothing
@@ -3295,8 +3321,14 @@ table = "parks"
     assert_eq!(name_at(PARIS, 13).await, "Luxembourg");
     assert_eq!(store.lock().await.tile_count().unwrap(), 5);
 
-    // A change drops the built and the rendered tiles it touched
+    // Listening: what was drawn before, rendered or pre-built, read the
+    // tables while nothing listened, and is dropped
     let (mut rx, listener) = start_watch_on(&db, store.clone()).await;
+    next_update(&mut rx, &source.name).await;
+    assert_eq!(store.lock().await.tile_count().unwrap(), 0);
+    assert_eq!(name_at(PARIS, 11).await, "Luxembourg");
+    assert_eq!(store.lock().await.tile_count().unwrap(), 1);
+    // A change drops the tiles it touched
     first_update(
         &db,
         &mut rx,
@@ -5697,6 +5729,725 @@ async fn on_demand_sources_catch_up_after_the_listener_reconnects() {
 
     drop(d);
     db.exec("DROP SCHEMA it_rc_od CASCADE").await;
+}
+
+/// At the listener's first connection, an on-demand source drops only the
+/// tiles it rendered before (nothing listened yet, and no attempt failed): a
+/// row changed meanwhile is drawn as it is now, from the store and the tile
+/// cache. Tiles it didn't render (an earlier run's, as `serve
+/// --skip-generate` serves them) stay, nothing catches up as after a
+/// reconnect, and a source that rendered nothing sends no event.
+#[tokio::test]
+async fn only_tiles_rendered_before_the_first_connection_are_dropped() {
+    let Some(db) = TestDb::new(
+        "it_fc",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_fc_a');",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let kept = tile_at(TOKYO.0, TOKYO.1, 12);
+    for id in ["fc-parks", "fc-quiet"] {
+        let (status, body) =
+            d.h.put(
+                id,
+                on_demand_source(
+                    "it_fc",
+                    &[("parks", "parks")],
+                    serde_json::json!({ "channel": "it_fc_a" }),
+                ),
+            )
+            .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        // A tile it didn't render
+        let live = d.h.registry.get(id).unwrap();
+        live.store
+            .lock()
+            .await
+            .put_tile(kept.z, kept.x, kept.y, b"an earlier run's")
+            .unwrap();
+    }
+    let registry = d.h.registry.clone();
+    let has_kept = |id: &str| {
+        let live = registry.get(id).unwrap();
+        async move {
+            let store = live.store.lock().await;
+            store.get_tile(kept.z, kept.x, kept.y).unwrap().is_some()
+        }
+    };
+    // Rendered, stored and cached before anything listens; then a rename
+    // nobody hears.
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Luxembourg");
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Luxembourg");
+
+    d.listen();
+    d.listening(&["it_fc_a"]).await;
+    next_update(&mut d.rx, "fc-parks").await;
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Jardin");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for id in ["fc-parks", "fc-quiet"] {
+        assert!(has_kept(id).await, "{id} kept the tile it didn't render");
+        let refreshed = crate::metrics::metrics()
+            .reconnect_refreshes
+            .with(&[id, "dropped"])
+            .get();
+        assert_eq!(refreshed, 0, "{id} didn't catch up as after a reconnect");
+    }
+    while let Ok(event) = d.rx.try_recv() {
+        if let TileEvent::UpdateComplete { source, .. } = event.event {
+            assert_ne!(source, "fc-quiet", "it rendered nothing");
+        }
+    }
+
+    // Heard from here on
+    db.exec("UPDATE parks SET name = 'Jardin 2' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "fc-parks").await;
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Jardin 2");
+
+    drop(d);
+    db.exec("DROP SCHEMA it_fc CASCADE").await;
+}
+
+/// A render that read before the listener's first connection, and stores
+/// after it has LISTENed, stores nothing: a row it read may have changed
+/// meanwhile, unheard. A request that arrives after the LISTEN doesn't wait
+/// on it (and serve and cache what it read): it renders afresh.
+#[tokio::test]
+async fn a_render_in_flight_at_the_first_connection_stores_nothing() {
+    let Some(db) = TestDb::new(
+        "it_ifr",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_ifr_a');",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let (status, body) =
+        d.h.put(
+            "ifr-parks",
+            on_demand_source(
+                "it_ifr",
+                &[("parks", "parks")],
+                serde_json::json!({ "channel": "it_ifr_a" }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let mut rx = d.bus.subscribe();
+
+    // Read, held before storing
+    let gate = crate::updater::test::hold_next_render_store("ifr-parks");
+    let mut render = Box::pin(d.tile("ifr-parks", PARIS, 12));
+    tokio::select! {
+        _ = &mut render => panic!("the render wasn't held"),
+        _ = gate.started.notified() => {}
+    }
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    let listener = tokio::spawn(crate::updater::start_listener_timed(
+        d.h.config.clone(),
+        d.h.registry.clone(),
+        UpdateOutputs {
+            event_tx: Some(d.bus.clone()),
+            cache: Some(d.h.cache.clone()),
+            ..Default::default()
+        },
+        Default::default(),
+    ));
+    d.listening(&["it_ifr_a"]).await;
+    // Told: it rendered before
+    next_update(&mut rx, "ifr-parks").await;
+    let after = tokio::time::timeout(Duration::from_secs(10), d.tile("ifr-parks", PARIS, 12))
+        .await
+        .expect("a request after the LISTEN waited on the render that read before")
+        .expect("a tile");
+    assert_eq!(after["parks"][0]["name"], "Jardin");
+    gate.go.notify_one();
+    let served = render.await.expect("a tile");
+    assert_eq!(served["parks"][0]["name"], "Luxembourg");
+
+    let t = tile_at(PARIS.0, PARIS.1, 12);
+    let live = d.h.registry.get("ifr-parks").unwrap();
+    // The later request's tile, not overwritten by the one that read before
+    let stored = live
+        .store
+        .lock()
+        .await
+        .get_tile(t.z, t.x, t.y)
+        .unwrap()
+        .expect("the later request's tile");
+    assert_eq!(
+        decode(&stored)["parks"][0]["name"],
+        "Jardin",
+        "the render that read before stored its tile"
+    );
+    match d.h.cache.lookup("ifr-parks", t.z, t.x, t.y) {
+        crate::cache::Lookup::Hit(crate::cache::CachedTile::Tile { data, .. }) => {
+            assert_eq!(decode(&data)["parks"][0]["name"], "Jardin", "cached");
+        }
+        crate::cache::Lookup::Hit(crate::cache::CachedTile::Empty) => panic!("cached empty"),
+        crate::cache::Lookup::Miss { .. } => panic!("not cached"),
+    }
+    assert_eq!(d.name_at("ifr-parks", "parks", PARIS).await, "Jardin");
+
+    listener.abort();
+    drop(d);
+    db.exec("DROP SCHEMA it_ifr CASCADE").await;
+}
+
+/// `serve`'s startup pre-build reads nothing before the listener LISTENs on
+/// its source's channel: a change made until then is in what it builds.
+#[tokio::test]
+async fn the_startup_prebuild_waits_for_the_listener() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_spb",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_spb_parks', '', 'it_spb_a');",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        r#"
+[[sources]]
+name = "it_spb"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_spb_parks"
+schema = "it_spb"
+table = "parks"
+"#,
+        "channel = \"it_spb_a\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let live = d.h.registry.get("it_spb").unwrap();
+    crate::memory::start_prebuilds(&d.h.registry, true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        live.build_status().is_none(),
+        "the pre-build started before anything listened"
+    );
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+
+    d.listen();
+    let mut status = None;
+    for _ in 0..200 {
+        status = live.build_status();
+        if status.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let view = finished(&status.expect("a pre-build once it listens")).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    let t = tile_at(PARIS.0, PARIS.1, 11);
+    let built = live
+        .store
+        .lock()
+        .await
+        .get_tile(t.z, t.x, t.y)
+        .unwrap()
+        .expect("a pre-built tile");
+    assert_eq!(decode(&built)["it_spb_parks"][0]["name"], "Jardin");
+
+    drop(d);
+    db.exec("DROP SCHEMA it_spb CASCADE").await;
+}
+
+/// A pre-build started before the first LISTEN, still queued then, is
+/// stopped: only the one started after LISTEN finishes, and its tiles have a
+/// write made after. With `serve`'s startup one waiting for LISTEN (`waits`;
+/// this one a watched file's regeneration or an admin reset) or not (an admin
+/// definition's).
+async fn prebuild_queued_before_the_first_listen(schema: &str, waits: bool) {
+    let Some(db) = TestDb::new_with_updates(
+        schema,
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        &r#"
+[[sources]]
+name = "SCHEMA"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "SCHEMA_parks"
+schema = "SCHEMA"
+table = "parks"
+"#
+        .replace("SCHEMA", schema),
+        &format!("channel = \"{schema}_a\""),
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let live = d.h.registry.get(schema).unwrap();
+    if waits {
+        crate::memory::start_prebuilds(&d.h.registry, true);
+    }
+    // Held queued: it would read once a slot frees up
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    let early = crate::memory::spawn_prebuild(&live).expect("a pre-build");
+
+    d.listen();
+    d.listening(&[&format!("{schema}_a")]).await;
+    let mut later = None;
+    for _ in 0..200 {
+        later = live.build_status().filter(|b| !Arc::ptr_eq(b, &early));
+        if later.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let later = later.expect("no pre-build started once it listened");
+    // After LISTEN; no trigger, so only a build that reads after it has it
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    drop(slot);
+
+    let view = finished(&later).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    let view = finished(&early).await;
+    assert_eq!(
+        view.state,
+        crate::memory::status::Phase::Cancelled,
+        "the pre-build from before LISTEN finished too: {view:?}"
+    );
+    let t = tile_at(PARIS.0, PARIS.1, 11);
+    let built = live
+        .store
+        .lock()
+        .await
+        .get_tile(t.z, t.x, t.y)
+        .unwrap()
+        .expect("a pre-built tile");
+    assert_eq!(
+        decode(&built)[format!("{schema}_parks").as_str()][0]["name"],
+        "Jardin"
+    );
+
+    drop(d);
+    db.exec(&format!("DROP SCHEMA {schema} CASCADE")).await;
+}
+
+#[tokio::test]
+async fn a_prebuild_queued_before_the_first_listen_gives_way() {
+    prebuild_queued_before_the_first_listen("it_pbw", true).await;
+}
+
+#[tokio::test]
+async fn an_admin_prebuild_queued_before_the_first_listen_gives_way() {
+    prebuild_queued_before_the_first_listen("it_pbwa", false).await;
+}
+
+/// A pre-build copying into the store at the first LISTEN, its batch past
+/// the cancellation check, read before: it copies nothing more (replacing
+/// it alone cancels it, too late for that batch), and the one started after
+/// LISTEN writes tiles with a write made after.
+#[tokio::test]
+async fn a_prebuild_copying_at_the_first_listen_copies_nothing_more() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_pbc",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        r#"
+[[sources]]
+name = "it_pbc"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_pbc_parks"
+schema = "it_pbc"
+table = "parks"
+"#,
+        "channel = \"it_pbc_a\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let live = d.h.registry.get("it_pbc").unwrap();
+    crate::memory::start_prebuilds(&d.h.registry, true);
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    let early = crate::memory::spawn_prebuild(&live).expect("a pre-build");
+    let gate = crate::memory::work::test::hold_next_swap_batch(&early);
+    drop(slot);
+    for _ in 0..500 {
+        if gate.reached() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(gate.reached(), "the pre-build didn't reach its copy");
+    // It read before; no trigger, so only a build that reads later has it
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+
+    // The one after LISTEN waits for a slot until the first has copied
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    d.listen();
+    d.listening(&["it_pbc_a"]).await;
+    let mut later = None;
+    for _ in 0..200 {
+        later = live.build_status().filter(|b| !Arc::ptr_eq(b, &early));
+        if later.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let later = later.expect("no pre-build started once it listened");
+    gate.release();
+    let view = finished(&early).await;
+    assert_eq!(
+        view.state,
+        crate::memory::status::Phase::Cancelled,
+        "{view:?}"
+    );
+    drop(slot);
+    let view = finished(&later).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    let t = tile_at(PARIS.0, PARIS.1, 11);
+    let built = live
+        .store
+        .lock()
+        .await
+        .get_tile(t.z, t.x, t.y)
+        .unwrap()
+        .expect("a pre-built tile");
+    assert_eq!(
+        decode(&built)["it_pbc_parks"][0]["name"],
+        "Jardin",
+        "the pre-build from before LISTEN copied a tile after it"
+    );
+
+    drop(d);
+    db.exec("DROP SCHEMA it_pbc CASCADE").await;
+}
+
+/// A definition added on a channel the listener already LISTENs on reads
+/// nothing from before: its pre-build carries on, not started again.
+#[tokio::test]
+async fn an_admin_prebuild_on_a_heard_channel_carries_on() {
+    let Some(db) = TestDb::new(
+        "it_pbk",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let d = Dynamic::start(&db);
+    let parks = [("it_pbk_parks", "parks")];
+    let (status, body) =
+        d.h.put(
+            "it-pbk-a",
+            on_demand_source("it_pbk", &parks, serde_json::json!({ "channel": "it_pbk" })),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    d.listening(&["it_pbk"]).await;
+
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    let (status, body) =
+        d.h.put(
+            "it-pbk-b",
+            on_demand_source(
+                "it_pbk",
+                &parks,
+                serde_json::json!({ "channel": "it_pbk", "memory": { "prebuild_max_zoom": 11 } }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let live = d.h.registry.get("it-pbk-b").unwrap();
+    let build = live.build_status().expect("a pre-build");
+    // Time for the listener to hear of it
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = live.build_status().expect("a pre-build");
+        assert!(Arc::ptr_eq(&now, &build), "its pre-build was started again");
+    }
+    drop(slot);
+    let view = finished(&build).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+
+    drop(d);
+    db.exec("DROP SCHEMA it_pbk CASCADE").await;
+}
+
+/// A pre-build that finished before the first LISTEN (an admin
+/// definition's) copied tiles read before it: they are dropped then, like a
+/// render's, and it is started again after LISTEN, its tiles with a write
+/// made after.
+#[tokio::test]
+async fn a_prebuild_finished_before_the_first_listen_is_dropped() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_pbf",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        r#"
+[[sources]]
+name = "it_pbf"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_pbf_parks"
+schema = "it_pbf"
+table = "parks"
+"#,
+        "channel = \"it_pbf_a\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let live = d.h.registry.get("it_pbf").unwrap();
+    let early = crate::memory::spawn_prebuild(&live).expect("a pre-build");
+    let view = finished(&early).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    let t = tile_at(PARIS.0, PARIS.1, 11);
+    let name_at = || {
+        let live = live.clone();
+        async move {
+            let built = live
+                .store
+                .lock()
+                .await
+                .get_tile(t.z, t.x, t.y)
+                .unwrap()
+                .expect("a pre-built tile");
+            decode(&built)["it_pbf_parks"][0]["name"].clone()
+        }
+    };
+    assert_eq!(name_at().await, "Luxembourg");
+
+    // The one after LISTEN waits for a slot while a row changes
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    d.listen();
+    d.listening(&["it_pbf_a"]).await;
+    let mut later = None;
+    for _ in 0..200 {
+        later = live.build_status().filter(|b| !Arc::ptr_eq(b, &early));
+        if later.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let later = later.expect("no pre-build started once it listened");
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    drop(slot);
+    let view = finished(&later).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    assert_eq!(
+        name_at().await,
+        "Jardin",
+        "the tile from the pre-build before LISTEN was kept"
+    );
+
+    drop(d);
+    db.exec("DROP SCHEMA it_pbf CASCADE").await;
+}
+
+/// `serve --skip-generate` serves an earlier run's tiles and pre-builds
+/// nothing: at the listener's first connection, its pre-built tiles stay and
+/// no pre-build starts.
+#[tokio::test]
+async fn skip_generate_keeps_its_prebuilt_tiles_at_the_first_connection() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_skg",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        r#"
+[[sources]]
+name = "it_skg"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_skg_parks"
+schema = "it_skg"
+table = "parks"
+"#,
+        "channel = \"it_skg_a\"",
+    )
+    .await
+    else {
+        return;
+    };
+    // The earlier run's generation and pre-build
+    db.generate().await;
+    let source = &db.config.sources[0];
+    crate::memory::prebuild(
+        source,
+        &db.reader().await,
+        Arc::new(Mutex::new(db.store(0))),
+        Arc::new(crate::memory::status::BuildStatus::new(10, 11)),
+    )
+    .await
+    .unwrap();
+    let built = db.store(0).tile_count().unwrap();
+    assert!(built > 0);
+
+    // Served without generating (no pre-build), then listening
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let registry = crate::registry::tests::registry_for(
+        &db.config,
+        HashMap::from([(source.name.clone(), store.clone())]),
+    );
+    let live = registry.get(&source.name).unwrap();
+    let listener = tokio::spawn(crate::updater::start_listener_timed(
+        Arc::new(db.config.clone()),
+        registry.clone(),
+        UpdateOutputs::default(),
+        Default::default(),
+    ));
+    for _ in 0..500 {
+        if registry.listener.channels().contains("it_skg_a") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(registry.listener.channels().contains("it_skg_a"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(live.build_status().is_none(), "a pre-build started");
+    assert_eq!(store.lock().await.tile_count().unwrap(), built);
+
+    listener.abort();
+    db.exec("DROP SCHEMA it_skg CASCADE").await;
+}
+
+/// A LISTEN connection that stayed up for a while starts the reconnect
+/// backoff over: lost again and again, each time after it had been up that
+/// long, it is back within the first delay (2 s) every time, not after 2, 4,
+/// then 8 s.
+#[tokio::test]
+async fn the_reconnect_backoff_starts_over_after_a_stable_connection() {
+    let Some(db) = TestDb::new(
+        "it_bo",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let (status, body) =
+        d.h.put(
+            "bo-parks",
+            on_demand_source(
+                "it_bo",
+                &[("parks", "parks")],
+                serde_json::json!({ "channel": "it_bo_a" }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let stable = Duration::from_millis(500);
+    d.listen_timed(crate::updater::ListenTiming {
+        stable,
+        ..Default::default()
+    });
+    for n in 1..=3 {
+        d.listening(&["it_bo_a"]).await;
+        tokio::time::sleep(stable + Duration::from_millis(200)).await;
+        kill_listener(&db, &d.h.registry, "it_bo_a").await;
+        let lost = std::time::Instant::now();
+        while !d.h.registry.listener.is_connected() {
+            assert!(
+                lost.elapsed() < Duration::from_secs(20),
+                "loss {n}: never back"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let took = lost.elapsed();
+        assert!(
+            took < Duration::from_millis(3500),
+            "loss {n}: back after {took:?}, not within the first delay"
+        );
+    }
+
+    drop(d);
+    db.exec("DROP SCHEMA it_bo CASCADE").await;
 }
 
 /// A generated source is regenerated after the listener reconnects, served

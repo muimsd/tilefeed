@@ -58,6 +58,27 @@ pub async fn start_listener_until(
     outputs: UpdateOutputs,
     stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
+    start_listener_with(config, registry, outputs, stop, ListenTiming::default()).await
+}
+
+/// [`start_listener`] with its connection's timing changed, for tests.
+#[cfg(test)]
+pub(crate) async fn start_listener_timed(
+    config: Arc<AppConfig>,
+    registry: Arc<Registry>,
+    outputs: UpdateOutputs,
+    timing: ListenTiming,
+) -> Result<()> {
+    start_listener_with(config, registry, outputs, None, timing).await
+}
+
+async fn start_listener_with(
+    config: Arc<AppConfig>,
+    registry: Arc<Registry>,
+    outputs: UpdateOutputs,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
+    timing: ListenTiming,
+) -> Result<()> {
     let listen_db = match &config.updates.listen_database {
         Some(db) => db
             .resolve(&config.database)
@@ -74,7 +95,7 @@ pub async fn start_listener_until(
     );
     let mut stop = stop;
     tokio::select! {
-        result = listen(&listen_db, &registry, &workers) => result,
+        result = listen(&listen_db, &registry, &workers, timing) => result,
         _ = stopped(&mut stop) => {
             workers.finish().await;
             Ok(())
@@ -96,10 +117,36 @@ fn is_stopped(stop: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
     stop.as_ref().is_some_and(|rx| *rx.borrow())
 }
 
+/// How long the LISTEN connection may take to connect (TCP, TLS, startup and
+/// authentication) before the attempt fails and is retried with backoff.
+const LISTEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A LISTEN connection that stayed up this long starts the reconnect backoff
+/// over: its loss is retried after 2 s again, not after the delay the losses
+/// before it had grown to.
+const LISTEN_STABLE: Duration = Duration::from_secs(60);
+
+/// [`LISTEN_CONNECT_TIMEOUT`] and [`LISTEN_STABLE`] (shorter in tests).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListenTiming {
+    pub connect_timeout: Duration,
+    pub stable: Duration,
+}
+
+impl Default for ListenTiming {
+    fn default() -> Self {
+        Self {
+            connect_timeout: LISTEN_CONNECT_TIMEOUT,
+            stable: LISTEN_STABLE,
+        }
+    }
+}
+
 async fn listen(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
     workers: &Workers,
+    timing: ListenTiming,
 ) -> Result<()> {
     let mut retry_count: u32 = 0;
     let max_retry_delay_secs: u64 = 60;
@@ -109,15 +156,30 @@ async fn listen(
         // was written meanwhile was announced to nobody: PostgreSQL doesn't
         // keep notifications for a listener that isn't connected.
         let catch_up = retry_count > 0;
+        let mut connected_at = None;
         // The listener only stops when the connection is gone. A real shutdown
         // aborts this task instead, so neither outcome here means "we are done":
         // returning would end the process, taking the HTTP tile server with it.
-        let reason = match run_listener(listen_db, registry, workers, catch_up).await {
+        let reason = match run_listener(
+            listen_db,
+            registry,
+            workers,
+            catch_up,
+            timing.connect_timeout,
+            &mut connected_at,
+        )
+        .await
+        {
             Ok(()) => "listener stopped without an error".to_string(),
             Err(e) => format!("{:#}", e),
         };
         registry.listener.set_connected(false);
 
+        // Up for a while: this loss starts the backoff over (and still
+        // catches up, as `retry_count` is 1 again).
+        if connected_at.is_some_and(|at: Instant| at.elapsed() >= timing.stable) {
+            retry_count = 0;
+        }
         retry_count += 1;
         metrics().listener_reconnects.get().inc();
         let delay_secs = (2u64.pow(retry_count.min(6))).min(max_retry_delay_secs);
@@ -171,20 +233,25 @@ async fn fill_batch<T>(
 /// LISTEN on every source's channel and dispatch notifications until the
 /// connection is lost. With `catch_up`, once LISTEN is in place every source
 /// is brought up to date, for the notifications missed while no connection
-/// listened.
+/// listened. `connected_at` is set once LISTEN is in place.
 async fn run_listener(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
     workers: &Workers,
     catch_up: bool,
+    connect_timeout: Duration,
+    connected_at: &mut Option<Instant>,
 ) -> Result<()> {
     let tls = crate::pgtls::make_tls_connector(listen_db)?;
-    let (client, mut connection) = listen_db.pg_config().connect(tls).await.with_context(|| {
-        format!(
-            "Failed to connect for LISTEN/NOTIFY (sslmode={})",
-            listen_db.sslmode.as_str()
-        )
-    })?;
+    let (client, mut connection) =
+        connect_within(connect_timeout, listen_db.pg_config().connect(tls))
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to connect for LISTEN/NOTIFY (sslmode={})",
+                    listen_db.sslmode.as_str()
+                )
+            })?;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<tokio_postgres::Notification>();
 
@@ -217,6 +284,8 @@ async fn run_listener(
     let mut listening = BTreeSet::new();
     sync_channels(&client, registry, &mut listening).await?;
     registry.listener.set_connected(true);
+    *connected_at = Some(Instant::now());
+    workers.hear(registry, &listening, &BTreeSet::new()).await;
     if catch_up {
         // In this order: with LISTEN in place first, a change committed from
         // here on is announced, and its notification reaches the source's
@@ -239,10 +308,28 @@ async fn run_listener(
                 if changed.is_err() {
                     return Ok(());
                 }
+                let already = listening.clone();
                 sync_channels(&client, registry, &mut listening).await?;
                 workers.prune(registry);
+                workers.hear(registry, &listening, &already).await;
             }
         }
+    }
+}
+
+/// `connect`, failed once `limit` has passed: a server that never answers
+/// (a dropped SYN, a stalled proxy) would otherwise hold the first attempt
+/// until the OS gives up, with nothing listening and nothing caught up.
+async fn connect_within<T, E>(
+    limit: Duration,
+    connect: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match tokio::time::timeout(limit, connect).await {
+        Ok(result) => Ok(result?),
+        Err(_) => anyhow::bail!("timed out after {}s", limit.as_secs_f64()),
     }
 }
 
@@ -291,6 +378,9 @@ struct Workers {
     shared: Arc<WorkerShared>,
     queues: std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>>,
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The on-demand sources (name, version) told their channel is LISTENed
+    /// on ([`Job::Heard`]).
+    heard: std::sync::Mutex<BTreeSet<(String, u64)>>,
 }
 
 struct WorkerShared {
@@ -314,6 +404,9 @@ enum Job {
     /// The listener reconnected: changes made while it was down were never
     /// announced, so bring the whole source up to date.
     CatchUp,
+    /// The listener LISTENs on the on-demand source's channel now, and
+    /// dropped the tiles rendered before ([`drop_unheard`], [`hear`]).
+    Heard(Heard),
 }
 
 impl Workers {
@@ -333,6 +426,7 @@ impl Workers {
                 widenings: tokio::sync::Semaphore::new(WIDENINGS),
             }),
             queues: Default::default(),
+            heard: Default::default(),
             tasks: Default::default(),
         }
     }
@@ -442,6 +536,40 @@ impl Workers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|name, _| registry.get(name).is_some());
+        self.heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(name, version)| registry.get(name).is_some_and(|s| s.version == *version));
+    }
+
+    /// Drop the tiles each on-demand source on a channel in `listening`
+    /// rendered before it was LISTENed on ([`drop_unheard`]), once per
+    /// definition, and tell its worker ([`hear`]).
+    /// A definition on a channel in `already` (LISTENed on before this
+    /// sync, on this connection) was heard from its start: nothing to drop,
+    /// it only stops listing its renders.
+    async fn hear(
+        &self,
+        registry: &Arc<Registry>,
+        listening: &BTreeSet<String>,
+        already: &BTreeSet<String>,
+    ) {
+        for source in registry.list() {
+            if !source.config.renders_on_demand() || !listening.contains(&source.channel) {
+                continue;
+            }
+            let new = self
+                .heard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((source.name().to_string(), source.version));
+            if new && already.contains(&source.channel) {
+                source.store.lock().await.heard();
+            } else if new {
+                let heard = drop_unheard(&self.shared, &source).await;
+                self.send(registry, source.name(), Job::Heard(heard));
+            }
+        }
     }
 }
 
@@ -617,6 +745,16 @@ pub(crate) mod test {
     /// Holds a source's next catch-up regeneration once it has generated
     /// its scratch file, before the swap (the worker waits there, holding
     /// the source's updates).
+    /// Holds source `source`'s next on-demand render between its query and
+    /// storing its tile.
+    pub(crate) fn hold_next_render_store(source: &str) -> Arc<Gate> {
+        hold_next_flush(&format!("render-store:{source}"))
+    }
+
+    pub(crate) async fn at_render_store(source: &str) {
+        at_flush(&format!("render-store:{source}")).await
+    }
+
     pub(crate) fn hold_next_regeneration(source: &str) -> Arc<Gate> {
         hold_next_flush(&format!("regenerate:{source}"))
     }
@@ -747,11 +885,23 @@ async fn source_worker_with(
             held = true;
         }
         let mut catch_up = false;
+        let mut heard = None;
         for job in jobs {
             match job {
                 Job::Update(event) => events.push(event),
                 Job::CatchUp => catch_up = true,
+                // Two in one batch (a definition replaced in between):
+                // neither's catch-up or event may be lost.
+                Job::Heard(told) => {
+                    heard = Some(match heard {
+                        Some(earlier) => Heard::merge(earlier, told),
+                        None => told,
+                    })
+                }
             }
+        }
+        if let Some(told) = heard {
+            hear(&shared, &registry, &name, told, &mut catchup).await;
         }
         if catch_up {
             start_catch_up(&shared, &registry, &name, &mut catchup, true).await;
@@ -1261,6 +1411,153 @@ async fn start_catch_up(
     }
 }
 
+/// What [`drop_unheard`] did when the listener LISTENed on an on-demand
+/// source's channel.
+enum Heard {
+    /// Told before (a definition sharing its store): nothing to drop.
+    Before,
+    /// Dropped `tiles` tiles rendered before; `rendered`: whether any render
+    /// read the database before.
+    Dropped { rendered: bool, tiles: usize },
+    /// Couldn't: the source catches up as after a reconnect.
+    Failed(anyhow::Error),
+}
+
+impl Heard {
+    /// One for both: a catch-up if either needs one, else the event if
+    /// either rendered (with both counts), else nothing.
+    fn merge(a: Heard, b: Heard) -> Heard {
+        match (a, b) {
+            (Heard::Failed(e), _) | (_, Heard::Failed(e)) => Heard::Failed(e),
+            (
+                Heard::Dropped {
+                    rendered: r1,
+                    tiles: t1,
+                },
+                Heard::Dropped {
+                    rendered: r2,
+                    tiles: t2,
+                },
+            ) => Heard::Dropped {
+                rendered: r1 || r2,
+                tiles: t1 + t2,
+            },
+            (dropped @ Heard::Dropped { .. }, Heard::Before)
+            | (Heard::Before, dropped @ Heard::Dropped { .. }) => dropped,
+            (Heard::Before, Heard::Before) => Heard::Before,
+        }
+    }
+}
+
+/// The listener LISTENs on on-demand `source`'s channel now. Tiles rendered
+/// before may have read rows changed meanwhile, announced to nobody: they
+/// are dropped, from the store and the tile cache, and a render that read
+/// before stores nothing ([`MbtilesStore::heard`]). Only those: the tiles an
+/// earlier run left (`serve --skip-generate`) stay. Done here, in the
+/// listener, before a notification is read: a request served meanwhile
+/// reads nothing stale.
+async fn drop_unheard(shared: &WorkerShared, source: &LiveSource) -> Heard {
+    let store = source.store.lock().await;
+    // A pre-build from before (a watched file's regeneration, an admin
+    // reset or definition, while the startup one waits) read the tables
+    // before LISTEN: the tiles it copied are listed and dropped below, and
+    // one still running is stopped here, under the store lock its copies
+    // take, so none lands after. The worker starts it afresh (`hear`).
+    if let Some(build) = source.build_status() {
+        use crate::memory::status::Phase;
+        match build.phase() {
+            Phase::Queued | Phase::Loading | Phase::Cutting => {
+                stop_build(source);
+                source.prebuild_when_heard();
+            }
+            Phase::Done => source.prebuild_when_heard(),
+            Phase::Failed | Phase::Cancelled | Phase::Disabled => {}
+        }
+    }
+    let Some(unheard) = store.heard() else {
+        return Heard::Before;
+    };
+    let deleted = if unheard.overflowed {
+        Err(anyhow::anyhow!(
+            "more than {} tiles were rendered",
+            crate::mbtiles::UNHEARD_MAX
+        ))
+    } else {
+        in_transaction(&store, || {
+            for &(z, x, y) in &unheard.tiles {
+                store.delete_tile(z, x, y)?;
+            }
+            Ok(())
+        })
+    };
+    drop(store);
+    if let Some(cache) = &shared.outputs.cache {
+        if unheard.rendered {
+            // Its renders' tiles, stored or not (one may have been discarded
+            // and cached all the same)
+            cache.clear_source(source.name());
+        } else {
+            // Nothing rendered, nothing cached from it; a render in flight
+            // caches nothing under the old generation
+            cache.invalidate(source.name(), std::iter::empty());
+        }
+    }
+    match deleted {
+        Ok(()) => Heard::Dropped {
+            rendered: unheard.rendered,
+            tiles: unheard.tiles.len(),
+        },
+        Err(e) => Heard::Failed(e),
+    }
+}
+
+/// After [`drop_unheard`], in source `name`'s worker: tell the clients when
+/// it served tiles read before, and start `serve`'s startup pre-build
+/// ([`LiveSource::prebuild_when_heard`]). When the tiles couldn't be dropped
+/// (past [`crate::mbtiles::UNHEARD_MAX`], or an error), the source catches up
+/// as after a reconnect instead.
+async fn hear(
+    shared: &Arc<WorkerShared>,
+    registry: &Registry,
+    name: &str,
+    heard: Heard,
+    catchup: &mut Catchup,
+) {
+    let Some(source) = registry.get(name) else {
+        return;
+    };
+    let prebuild = source.take_prebuild_when_heard();
+    match heard {
+        Heard::Before => {}
+        // What they read was served too, stored or not.
+        Heard::Dropped {
+            rendered: false, ..
+        } => {}
+        Heard::Dropped { tiles, .. } => {
+            info!(
+                "Source '{}': dropped {} tile(s) rendered before the listener LISTENed on {}",
+                name, tiles, source.channel
+            );
+            if let Some(event_tx) = &shared.outputs.event_tx {
+                let _ = event_tx.send(whole_source_changed(&source, tiles));
+            }
+        }
+        // The catch-up's drop restarts the pre-build itself.
+        Heard::Failed(e) => {
+            warn!(
+                "Source '{}': tiles were rendered before the listener LISTENed on {} ({:#}); \
+                 catching up as after a reconnect",
+                name, source.channel, e
+            );
+            start_catch_up(shared, registry, name, catchup, true).await;
+            return;
+        }
+    }
+    if prebuild {
+        crate::memory::spawn_prebuild(&source);
+    }
+}
+
 /// Updates that arrived while a source regenerated, each row and old place
 /// once (each old place has to be redrawn): applying an update reads the
 /// row as it is then, so one application stands for every notification of
@@ -1379,6 +1676,9 @@ async fn regenerate(
     m.catchup_regenerating.with(&[name]).set(1);
     let mut held = Held::new(catchup.held_limit());
     let mut open = true;
+    // First-LISTEN results for an on-demand successor, merged as the
+    // worker merges a batch's: handled once the regeneration ends.
+    let mut heard: Option<Heard> = None;
     let ended = {
         let generation = generate_scratch(shared, &source.config, &scratch, &lock);
         tokio::pin!(generation);
@@ -1396,6 +1696,14 @@ async fn regenerate(
                     Some(Job::CatchUp) => {
                         catchup.reconnected(&source);
                         held.again = true;
+                    }
+                    // For an on-demand definition that replaced this one:
+                    // kept for it (its catch-up or event must not be lost).
+                    Some(Job::Heard(told)) => {
+                        heard = Some(match heard.take() {
+                            Some(earlier) => Heard::merge(earlier, told),
+                            None => told,
+                        });
                     }
                     // Removed: finish, and swap nothing in.
                     None => open = false,
@@ -1439,6 +1747,9 @@ async fn regenerate(
         crate::filewatch::remove_scratch(&source.config, &scratch, false);
         drop(turn);
         if current.is_some() {
+            if let Some(told) = heard {
+                hear(shared, registry, name, told, catchup).await;
+            }
             catchup.backlog.extend(held.events);
             if held.overflowed || held.again {
                 start_catch_up(shared, registry, name, catchup, false).await;
@@ -1522,6 +1833,11 @@ async fn regenerate(
             catchup.failed(&source, CatchupKind::Regenerate, &e);
             crate::generator::record_generation(name, started, &Err(e));
         }
+    }
+    // Only an on-demand definition is told; should one have replaced this
+    // one since, it is handled as in the worker.
+    if let Some(told) = heard {
+        hear(shared, registry, name, told, catchup).await;
     }
 }
 
@@ -1607,6 +1923,20 @@ async fn catch_up_step(
     }
 }
 
+/// Stop `source`'s pre-build, if any, so it writes nothing more: copies into
+/// the store skip dirty tiles, checked under its lock.
+fn stop_build(source: &LiveSource) {
+    if let Some(build) = source.build_status() {
+        build.mark_dirty(&[Bounds {
+            min_lon: -180.0,
+            min_lat: -90.0,
+            max_lon: 180.0,
+            max_lat: 90.0,
+        }]);
+        build.cancel();
+    }
+}
+
 /// Drop every tile an on-demand source rendered, in its store and in the
 /// tile cache; they are rendered afresh when next requested. No query: a
 /// running pre-build read an older snapshot, so it is stopped (writing
@@ -1620,16 +1950,7 @@ async fn drop_rendered(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let name = source.name();
-    if let Some(build) = source.build_status() {
-        // Copies into the store skip dirty tiles, checked under its lock.
-        build.mark_dirty(&[Bounds {
-            min_lon: -180.0,
-            min_lat: -90.0,
-            max_lon: 180.0,
-            max_lat: 90.0,
-        }]);
-        build.cancel();
-    }
+    stop_build(source);
     let deleted = {
         let store = source.store.lock().await;
         store.note_catch_up_write();
@@ -2489,6 +2810,47 @@ mod tests {
         assert!(later.is_empty());
     }
 
+    /// A LISTEN connect the server never answers (a stalled proxy, a lost
+    /// SYN) fails once its timeout has passed, so the attempt is retried
+    /// with backoff and the next connection catches up.
+    #[tokio::test]
+    async fn a_listen_connect_that_hangs_times_out() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        // Accepts, and never says a word.
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = server.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let mut config = crate::admin::tests::offline_config();
+        config.database.host = "127.0.0.1".into();
+        config.database.port = port;
+        config.database.sslmode = crate::config::SslMode::Disable;
+        let config = Arc::new(config);
+        let registry = Arc::new(Registry::new());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let workers = Workers::new(config.clone(), reader, UpdateOutputs::default(), None);
+        let mut connected_at = None;
+        let attempt = run_listener(
+            &config.database,
+            &registry,
+            &workers,
+            false,
+            Duration::from_millis(200),
+            &mut connected_at,
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), attempt)
+            .await
+            .expect("the connect never gave up");
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("timed out after 0.2s"), "{error}");
+        assert!(connected_at.is_none());
+        assert!(!registry.listener.is_connected());
+        held.abort();
+    }
+
     // --- catch-ups ---
 
     /// A reader of `config`'s unreachable database whose connects give up
@@ -2644,6 +3006,38 @@ mod tests {
             matches!(&event, crate::events::TileEvent::UpdateComplete { areas, .. } if areas.is_empty()),
             "{event:?}"
         );
+        source.retire();
+    }
+
+    /// Two first-LISTEN results in one batch (a definition replaced right
+    /// after, on the same store, whose own finds it taken): the earlier
+    /// one's catch-up still runs.
+    #[tokio::test]
+    async fn a_catch_up_heard_is_kept_when_another_follows_in_the_batch() {
+        let source = Arc::new(crate::registry::tests::on_demand_test_source(
+            "od_heard_twice",
+            "c",
+            &["parks"],
+        ));
+        source.store.lock().await.put_tile(5, 1, 1, b"old").unwrap();
+        let registry = Arc::new(Registry::new());
+        registry.insert(source.clone());
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let workers = Workers::new(config, reader, UpdateOutputs::default(), None);
+        // Queued before the worker runs: one batch
+        let failed = Heard::Failed(anyhow::anyhow!("more than 10000 tiles were rendered"));
+        workers.send(&registry, "od_heard_twice", Job::Heard(failed));
+        workers.send(&registry, "od_heard_twice", Job::Heard(Heard::Before));
+        let mut gone = false;
+        for _ in 0..100 {
+            if tile(&source).await.is_none() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "no catch-up dropped the rendered tile");
         source.retire();
     }
 
@@ -3155,6 +3549,62 @@ mod tests {
             "a read from before the let-go rows still covers it"
         );
         assert_eq!(base.store.lock().await.catch_up_writes(), 1);
+    }
+
+    /// A first-LISTEN result for an on-demand definition that replaced a
+    /// regenerating one reaches the successor once the regeneration ends: a
+    /// `Failed` still starts its catch-up.
+    #[tokio::test]
+    async fn a_heard_during_a_regeneration_reaches_the_successor() {
+        let base = crate::registry::tests::test_source("rg_heard", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let shared = offline_shared(UpdateOutputs::default());
+        let mut catchup = Catchup {
+            requested: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn = shared.regenerations.clone().acquire_owned().await.unwrap();
+        let gate = test::hold_next_generation_start("rg_heard");
+        test::fake_next_generation("rg_heard");
+        let successor = Arc::new(crate::registry::tests::on_demand_test_source(
+            "rg_heard",
+            "c",
+            &["parks"],
+        ));
+        successor
+            .store
+            .lock()
+            .await
+            .put_tile(5, 1, 1, b"rendered before LISTEN")
+            .unwrap();
+        let replaced = async {
+            gate.started.notified().await;
+            registry.insert(successor.clone());
+            let failed = Heard::Failed(anyhow::anyhow!("more than 10000 tiles were rendered"));
+            tx.send(Job::Heard(failed)).unwrap();
+            // Taken in by the regeneration before it goes on
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gate.go.notify_one();
+        };
+        let mut widening = None;
+        let regeneration = regenerate(
+            &shared,
+            &registry,
+            "rg_heard",
+            &mut catchup,
+            &mut rx,
+            &mut widening,
+            turn,
+        );
+        tokio::join!(regeneration, replaced);
+        assert_eq!(
+            tile(&successor).await,
+            None,
+            "the successor didn't catch up"
+        );
+        successor.retire();
     }
 
     /// A catch-up started again (a retry, held updates given up on, a

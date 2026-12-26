@@ -297,7 +297,12 @@ memory_limit_mb = 512
 ```
 
 - `serve` starts serving at once and pre-builds in the background, into a
-  work file. Once complete, its tiles are copied into the render cache, 2000
+  work file, from when the listener LISTENs on the source's channel (at once
+  with `[updates] listen = false`): a build that read the tables before would
+  miss the changes made until then, which nobody announces (one started
+  before anyway, by a `watch_files` regeneration, a reset or an admin
+  definition, is dropped and started over then: see
+  [After a lost connection](configuration.md#after-a-lost-connection)). Once complete, its tiles are copied into the render cache, 2000
   per transaction; until then those zooms render on demand as usual. The copy
   keeps tiles the cache already has (rendered on demand or by an update
   meanwhile, from data at least as new) and leaves out tiles whose data

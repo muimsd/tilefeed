@@ -207,8 +207,11 @@ sslrootcert = "/etc/ssl/certs/provider-ca.pem"
 PostgreSQL doesn't keep notifications for a listener that isn't connected, so
 whatever is written while the LISTEN connection is down (a database restart, a
 failover, a dropped network) is announced to nobody. The listener reconnects
-with backoff, and once it LISTENs on every channel again it brings each source
-up to date, since nothing says what changed in the gap:
+with backoff (2, 4, 8, 16, 32, then 60 s; a connection that stayed up 60 s
+starts it over, so the next loss is retried after 2 s again), and an attempt
+that gets no answer gives up after 10 s and counts as failed. Once it LISTENs
+on every channel again it brings each source up to date, since nothing says
+what changed in the gap:
 
 - **On-demand sources** drop every tile they rendered, from the render cache
   file and the [tile cache](serving.md#tile-cache), at once and without a
@@ -279,7 +282,19 @@ up to date, since nothing says what changed in the gap:
 The order makes it safe: LISTEN first, then the catch-up, so a change committed
 after the reconnect is either seen by the catch-up or announced and applied
 after it. Sources added through the admin API while nothing listened catch up
-too. When a source is done, `tilefeed_reconnect_refreshes_total` counts it and
+too. So does the first connection, when an attempt before it failed. When none
+did, an on-demand source that rendered tiles before it drops those, from the
+render cache and the tile cache, since nothing listened while they were drawn,
+and a render still running then doesn't store its tile (a request after it renders afresh rather than share it); it sends SSE clients and
+webhooks an `update_complete` without `areas` if it rendered anything. A
+[pre-build](memory-backend.md#pre-building-an-on-demand-source) that ran
+before it (a `watch_files` regeneration's, an admin reset's or definition's)
+read the tables then too: the tiles it copied are dropped the same way, one
+still running writes nothing more, and either starts over. Only those: tiles
+it didn't draw (an earlier run's, under `serve --skip-generate`) stay, and
+nothing else catches up. A source added on a channel already LISTENed on
+read nothing before it, so nothing of it is dropped. Past 10,000 such tiles, the source catches up
+as after a reconnect instead. When a source is done, `tilefeed_reconnect_refreshes_total` counts it and
 SSE clients and webhooks get an `update_complete` without `areas` (every
 viewport receives it), or a `generate_complete` for a regeneration.
 
@@ -683,7 +698,9 @@ generation_backend = "on_demand"
   tiles stay empty until the row changes again or the server restarts.
 - **A restart starts over.** Startup generation replaces the file, because the data
   may have changed while nothing was listening. `serve --skip-generate` keeps the
-  tiles already rendered (they may be stale if rows changed in the meantime); it
+  tiles already rendered (they may be stale if rows changed in the meantime) and
+  pre-builds nothing; its first connection drops only the tiles it rendered
+  before it ([After a lost connection](#after-a-lost-connection)). It
   still starts without the database, serves what is stored, and renders once
   PostgreSQL is reachable.
 - **Only `serve` renders.** `watch` and `run` keep the MBTiles consistent by dropping
@@ -691,8 +708,9 @@ generation_backend = "on_demand"
 - With `[updates] listen = false` nothing drops tiles, so a rendered tile stays as it
   was rendered until the next restart.
 - **Low zooms can be pre-built.** `[sources.memory] prebuild_max_zoom` builds
-  zooms `min_zoom` through it as `auto` does (in the background under `serve`) and
-  leaves deeper ones on demand. See
+  zooms `min_zoom` through it as `auto` does (in the background under `serve`,
+  once the listener LISTENs on the source's channel) and leaves deeper ones on
+  demand. See
   [Pre-building an on-demand source](memory-backend.md#pre-building-an-on-demand-source).
 
 ## Watching source files

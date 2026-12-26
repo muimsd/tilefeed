@@ -22,9 +22,12 @@ use crate::metrics::{metrics, GaugeGuard};
 use crate::registry::LiveSource;
 use crate::tiles::TileCoord;
 
-/// A tile of one definition of a source: a replaced source's renders are
-/// never shared with its successor's.
-type TileKey = (String, u64, u8, u32, u32);
+/// A tile of one definition of a source, as of its store's commit count:
+/// a replaced source's renders are never shared with its successor's, and a
+/// request that arrives after a commit (an update, the first LISTEN's drop)
+/// never joins a render that read before it, whose data it would serve and
+/// cache under the newer cache generation.
+type TileKey = (String, u64, u64, u8, u32, u32);
 /// The outcome of one render, shared by every request that waited for it.
 type Shared = Arc<OnceCell<Option<Vec<u8>>>>;
 
@@ -91,9 +94,17 @@ impl Renderer {
         source: &LiveSource,
         tile: TileCoord,
     ) -> Result<Option<Vec<u8>>> {
+        let (bounds, commits) = {
+            let store = source.store.lock().await;
+            if let Some(data) = store.get_tile(tile.z, tile.x, tile.y)? {
+                return Ok(Some(data));
+            }
+            (store.metadata_bounds()?, store.commit_count())
+        };
         let key = (
             source.name().to_string(),
             source.version,
+            commits,
             tile.z,
             tile.x,
             tile.y,
@@ -113,29 +124,27 @@ impl Renderer {
         // A failed render leaves the cell empty: the next waiter tries again.
         let data = claim
             .shared
-            .get_or_try_init(|| self.render_unless_stored(source, tile))
+            .get_or_try_init(|| self.render(source, tile, bounds, commits))
             .await?;
         Ok(data.clone())
     }
 
-    async fn render_unless_stored(
+    /// Render `tile`, which the store lacked when its commit count was
+    /// `commits`, and store it unless a commit came since.
+    async fn render(
         &self,
         source: &LiveSource,
         tile: TileCoord,
+        bounds: Option<[f64; 4]>,
+        commits: u64,
     ) -> Result<Option<Vec<u8>>> {
         let name = source.name();
-        let (bounds, commits) = {
-            let store = source.store.lock().await;
-            if let Some(data) = store.get_tile(tile.z, tile.x, tile.y)? {
-                return Ok(Some(data));
-            }
-            (store.metadata_bounds()?, store.commit_count())
-        };
 
         if !bounds.is_some_and(|b| intersects(&tile, b)) {
             metrics().tiles_rendered.with(&[name, "empty"]).inc();
             return Ok(None);
         }
+        source.store.lock().await.note_render();
 
         let started = std::time::Instant::now();
         let rendered = {
@@ -187,10 +196,13 @@ impl Renderer {
         // An update committed while we queried may have dropped this tile
         // after we read older rows, and a replaced source's renders were
         // drawn from the old definition: serve what we have, but don't keep it.
+        #[cfg(test)]
+        crate::updater::test::at_render_store(name).await;
         let result = {
             let store = source.store.lock().await;
             if store.commit_count() == commits && !source.is_retired() {
                 store.put_tile(tile.z, tile.x, tile.y, &data)?;
+                store.note_unheard(tile.z, tile.x, tile.y);
                 "stored"
             } else {
                 "discarded"

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The LISTEN reconnect backoff starts over.** It never reset after a good connection, so from a process's sixth lost connection on, every reconnect waited 60 s, and writes made meanwhile reached tiles only after it. A connection that stayed up 60 s now starts it over: the next loss is retried after 2 s again.
+- **The LISTEN connection gives up connecting after 10 s.** An attempt the server never answered (a dropped SYN, a stalled proxy) held the listener until the operating system gave up, with nothing listening; it now fails, is retried with backoff, and the connection after it catches up.
+- **Tiles rendered before the listener first connects are dropped.** The first connection caught up only when an attempt before it had failed, so an on-demand tile rendered before it (a request answered while the listener was still connecting) could keep a row changed meanwhile. Once it LISTENs, an on-demand source drops the tiles it rendered before, and a render still running then doesn't store its tile; a request after it renders afresh instead of sharing (and caching) that render. Only those: an earlier run's tiles under `serve --skip-generate` stay, and nothing else catches up. See [After a lost connection](docs/configuration.md#after-a-lost-connection).
+- **`serve` starts its pre-builds once the listener LISTENs.** A pre-build started before read the tables before anything listened, so a change made until then could stay out of its tiles. One started before anyway (a `watch_files` regeneration, an admin reset or definition) is dropped then like a render: the tiles it copied are deleted, one still copying writes nothing more, and it starts over; an earlier one was cancelled only when the next replaced it, after the batch it was copying, and the tiles it copied stayed. A source added on a channel already LISTENed on keeps its pre-build.
+
 ## [0.18.0] - 2026-12-26
 
 ### Added
