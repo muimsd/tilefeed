@@ -36,11 +36,15 @@ fn lon_to_tile_x(lon: f64, zoom: u8) -> u32 {
     ((lon + 180.0) / 360.0 * n).floor() as u32
 }
 
-/// Convert a latitude to tile Y coordinate at a given zoom (XYZ scheme)
+/// Convert a latitude to tile Y coordinate at a given zoom (XYZ scheme).
+/// Latitudes past the Web Mercator square land in its edge rows. Unclamped,
+/// `tan` flips sign just past ±90°, so the data extent grown by
+/// `EXTENT_MARGIN_DEG` around data reaching a pole (-90.000001°) would put
+/// the south pole in row 0 and the north pole in the bottom row.
 fn lat_to_tile_y(lat: f64, zoom: u8) -> u32 {
     let n = (1u64 << zoom) as f64;
-    let lat_rad = lat.to_radians();
-    ((1.0 - lat_rad.tan().asinh() / std::f64::consts::PI) / 2.0 * n).floor() as u32
+    let (_, y) = lonlat_to_world(0.0, lat);
+    (y * n).floor() as u32
 }
 
 /// Inclusive XYZ tile range `(x_min, x_max, y_min, y_max)` covering `bounds` at `zoom`.
@@ -573,6 +577,86 @@ mod tests {
         // Very high latitude should map to y=0
         let y = lat_to_tile_y(85.0, 5);
         assert_eq!(y, 0);
+    }
+
+    #[test]
+    fn lat_to_tile_y_puts_the_poles_and_past_them_in_the_edge_rows() {
+        let z = 3;
+        let bottom = (1u32 << z) - 1;
+        // At the Mercator limit, at the poles, just past them (the data extent
+        // grown by EXTENT_MARGIN_DEG) and well past them: always the edge row.
+        for lat in [MAX_MERCATOR_LAT, 85.0511, 90.0, 90.000001, 95.0] {
+            assert_eq!(lat_to_tile_y(lat, z), 0, "{lat}");
+            assert!(lat_to_tile_y(-lat, z) >= bottom, "{}", -lat);
+            let row = |lat: f64| {
+                let p = Bounds {
+                    min_lon: 0.0,
+                    min_lat: lat,
+                    max_lon: 0.0,
+                    max_lat: lat,
+                };
+                let (_, _, y0, y1) = tile_range_for_bounds(&p, z);
+                assert_eq!(y0, y1);
+                y0
+            };
+            assert_eq!(row(lat), 0, "{lat}");
+            assert_eq!(row(-lat), bottom, "{}", -lat);
+        }
+    }
+
+    #[test]
+    fn extent_reaching_the_poles_covers_every_row() {
+        // The extent native generation walks for data reaching a pole: the
+        // data's own extent, grown by the margin just past ±90°.
+        let margin = crate::generator::EXTENT_MARGIN_DEG;
+        let cases = [
+            (-90.0, 83.6),
+            (-60.0, 90.0),
+            (-90.0, 90.0),
+            (-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT),
+        ];
+        for (s, n) in cases {
+            let data = Bounds {
+                min_lon: -180.0,
+                min_lat: s,
+                max_lon: 180.0,
+                max_lat: n,
+            };
+            let extent = expand_bounds(&data, margin);
+            let cut = Bounds {
+                min_lat: s.max(-MAX_MERCATOR_LAT),
+                max_lat: n.min(MAX_MERCATOR_LAT),
+                ..data
+            };
+            for z in 0..=6 {
+                assert_eq!(
+                    tile_range_for_bounds(&extent, z),
+                    tile_range_for_bounds(&expand_bounds(&cut, margin), z),
+                    "[{s}, {n}] z{z}"
+                );
+            }
+            // Walking the quadtree reaches as many tiles as listing them
+            let mut level = tiles_for_bounds(&extent, 0, 0);
+            for z in 1..=4 {
+                level = children_within(&level, &extent);
+                assert_eq!(level, tiles_for_bounds(&extent, z, z), "[{s}, {n}] z{z}");
+            }
+        }
+        // Data reaching both poles: the whole square at every zoom
+        let world = expand_bounds(
+            &Bounds {
+                min_lon: -180.0,
+                min_lat: -90.0,
+                max_lon: 180.0,
+                max_lat: 90.0,
+            },
+            margin,
+        );
+        assert_eq!(tile_range_for_bounds(&world, 2), (0, 3, 0, 3));
+        assert_eq!(
+            children_within(&tiles_for_bounds(&world, 0, 0), &world).len(),
+            4
+        );
     }
 
     // --- tiles_for_bounds edge cases ---

@@ -1978,3 +1978,231 @@ async fn admin_sources_on_their_own_roles_and_channels() {
     db.exec(&format!("DROP SCHEMA it_dyn2 CASCADE; {roles}"))
         .await;
 }
+
+/// Every z0–`max_z` tile of `store` that holds `layer`, with its names.
+fn stored_names(
+    store: &MbtilesStore,
+    layer: &str,
+    max_z: u8,
+) -> BTreeMap<(u8, u32, u32), BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for z in 0..=max_z {
+        for x in 0..1u32 << z {
+            for y in 0..1u32 << z {
+                if let Some(data) = store.get_tile(z, x, y).unwrap() {
+                    let names = decode(&data)
+                        .remove(layer)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| p["name"].clone())
+                        .collect();
+                    out.insert((z, x, y), names);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The tiles each `(name, [w, s, e, n])` box should be drawn in at z0–`max_z`,
+/// with the box cut at the Web Mercator square, as a renderer draws it.
+fn expected_names(
+    boxes: &[(&str, [f64; 4])],
+    max_z: u8,
+) -> BTreeMap<(u8, u32, u32), BTreeSet<String>> {
+    let lim = crate::tiles::MAX_MERCATOR_LAT - 1e-3;
+    let mut out: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+    for (name, [w, s, e, n]) in boxes {
+        let cut = Bounds {
+            min_lon: *w,
+            min_lat: s.max(-lim),
+            max_lon: *e,
+            max_lat: n.min(lim),
+        };
+        for t in tiles_for_bounds(&cut, 0, max_z) {
+            out.entry((t.z, t.x, t.y))
+                .or_default()
+                .insert(name.to_string());
+        }
+    }
+    out
+}
+
+/// Polygons reaching the poles, past Web Mercator's ±85.0511°, are tiled like
+/// the same polygons cut at it, by native generation, on-demand rendering and
+/// incremental updates: no tile that holds data is left out.
+#[tokio::test]
+async fn polygons_reaching_the_poles_tile_like_polygons_cut_at_mercator() {
+    // Edges kept off tile borders at z0-3, so every tile either clearly
+    // holds a polygon or clearly doesn't.
+    let south = ("south", [-62.0, -90.0, -38.0, -70.0]);
+    let north = ("north", [38.0, 70.0, 62.0, 90.0]);
+    let envelope = |[w, s, e, n]: [f64; 4]| format!("ST_MakeEnvelope({w}, {s}, {e}, {n}, 4326)");
+    let Some(db) = TestDb::new(
+        "it_polar",
+        &format!(
+            "CREATE TABLE regions (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO regions VALUES (1, 'south', {}), (2, 'north', {});
+             CREATE TABLE cut AS SELECT id, name,
+                ST_Intersection(geom, ST_MakeEnvelope(-180, -85.0511, 180, 85.0511, 4326))
+                    ::geometry(Polygon, 4326) AS geom
+                FROM regions;
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON regions
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_polar_regions');",
+            envelope(south.1),
+            envelope(north.1),
+        ),
+        r#"
+[[sources]]
+name = "it_polar"
+mbtiles_path = "{dir}/native.mbtiles"
+min_zoom = 0
+max_zoom = 3
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_polar_regions"
+schema = "it_polar"
+table = "regions"
+properties = ["name"]
+
+[[sources]]
+name = "it_polar_on_demand"
+mbtiles_path = "{dir}/on_demand.mbtiles"
+min_zoom = 0
+max_zoom = 3
+generation_backend = "on_demand"
+
+[[sources.layers]]
+name = "it_polar_regions"
+schema = "it_polar"
+table = "regions"
+properties = ["name"]
+
+[[sources]]
+name = "it_polar_cut"
+mbtiles_path = "{dir}/cut.mbtiles"
+min_zoom = 0
+max_zoom = 3
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_polar_regions"
+schema = "it_polar"
+table = "cut"
+properties = ["name"]
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    const LAYER: &str = "it_polar_regions";
+
+    // Native: the same tiles as the cut polygons, and as many as they cover
+    let want = expected_names(&[south, north], 3);
+    let native = stored_names(&db.store(0), LAYER, 3);
+    assert_eq!(
+        native,
+        stored_names(&db.store(2), LAYER, 3),
+        "native vs cut"
+    );
+    assert_eq!(native, want, "native");
+    let per_zoom: Vec<usize> = (0..=3)
+        .map(|z| native.keys().filter(|k| k.0 == z).count())
+        .collect();
+    assert_eq!(per_zoom, [1, 2, 2, 8]);
+
+    // On demand: every tile of z0-3 rendered, through the renderer `serve` uses
+    let stores: HashMap<String, Arc<Mutex<MbtilesStore>>> = (0..2)
+        .map(|i| {
+            (
+                db.config.sources[i].name.clone(),
+                Arc::new(Mutex::new(db.store(i))),
+            )
+        })
+        .collect();
+    let registry = crate::registry::tests::registry_for(&db.config, stores.clone());
+    let live = registry.get("it_polar_on_demand").unwrap();
+    let renderer = crate::ondemand::Renderer::new(4);
+    let render_all = || async {
+        let mut out: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+        for z in 0..=3u8 {
+            for x in 0..1u32 << z {
+                for y in 0..1u32 << z {
+                    let tile = TileCoord { z, x, y };
+                    if let Some(data) = renderer.get_or_render(&live, tile).await.unwrap() {
+                        let names = decode(&data)
+                            .remove(LAYER)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| p["name"].clone())
+                            .collect();
+                        out.insert((z, x, y), names);
+                    }
+                }
+            }
+        }
+        out
+    };
+    assert_eq!(render_all().await, want, "on demand");
+    // And render_tile itself, which incremental updates use
+    let reader = db.reader().await;
+    for &(z, x, y) in want.keys() {
+        let tile = TileCoord { z, x, y };
+        assert!(
+            render_tile(&db.config.sources[0], &reader, &tile)
+                .await
+                .unwrap()
+                .is_some(),
+            "render_tile {tile:?}"
+        );
+    }
+
+    // Incremental: more polygons reaching each pole, and a rename, are drawn
+    // (native) or dropped for a fresh render (on demand) in every tile.
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let listener = tokio::spawn(start_listener(
+        Arc::new(db.config.clone()),
+        crate::registry::tests::registry_for(&db.config, stores.clone()),
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+    ));
+    first_update(
+        &db,
+        &mut rx,
+        "UPDATE regions SET name = 'south' WHERE id = 1",
+    )
+    .await;
+    let south2 = ("south2", [100.0, -90.0, 122.0, -75.0]);
+    let north2 = ("north2", [-122.0, 75.0, -100.0, 90.0]);
+    db.exec(&format!(
+        "INSERT INTO regions VALUES (3, 'south2', {}), (4, 'north2', {});
+         UPDATE regions SET name = 'south1' WHERE id = 1;",
+        envelope(south2.1),
+        envelope(north2.1),
+    ))
+    .await;
+    // Both sources hear the batch, in either order (and maybe in parts)
+    let renamed = ("south1", south.1);
+    let want = expected_names(&[renamed, north, south2, north2], 3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let native = stored_names(&*stores["it_polar"].lock().await, LAYER, 3);
+        let on_demand = render_all().await;
+        if native == want && on_demand == want {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "after the update:\nnative {native:?}\non demand {on_demand:?}\nwant {want:?}"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    listener.abort();
+}
