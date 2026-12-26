@@ -99,6 +99,8 @@ libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# Paused clocks in tests that wait through retry backoffs
+tokio = { version = "1", features = ["full", "test-util"] }
 cargo-husky = { version = "1", default-features = false, features = ["precommit-hook", "run-cargo-fmt"] }
 
 [[example]]

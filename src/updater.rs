@@ -2538,6 +2538,167 @@ mod tests {
         assert_eq!(catchup.failures, 1);
     }
 
+    /// A config source (as the config file's are) over `base`'s store and
+    /// unreachable database.
+    fn config_source(base: &LiveSource) -> Arc<LiveSource> {
+        Arc::new(LiveSource::new(crate::registry::SourceParts {
+            config: base.config.clone(),
+            store: base.store.clone(),
+            reader: base.reader.clone(),
+            pool: None,
+            origin: Origin::Config,
+            channel: "c".to_string(),
+            render_timeout: None,
+        }))
+    }
+
+    /// A worker that is busy (a batch, a retry's wait) never holds the
+    /// regeneration slot every source shares: its wait for it is dropped
+    /// when other work comes first, so the slot goes to a source that can
+    /// use it, and it asks again once idle.
+    #[tokio::test]
+    async fn a_busy_source_never_sits_on_the_regeneration_slot() {
+        use futures_util::FutureExt;
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let regenerating = slot.clone().acquire_owned().await.unwrap();
+        let mut a = Catchup::default();
+        a.queue();
+        // Idle: A waits for its turn; then a batch arrives first.
+        assert!(a.next(&slot).now_or_never().is_none());
+        // The other source's regeneration ends while A applies the batch.
+        drop(regenerating);
+        let b = slot.clone().try_acquire_owned();
+        assert!(b.is_ok(), "the slot went to a worker that is busy");
+        drop(b);
+        // Idle again, A gets its turn.
+        assert!(matches!(
+            a.next(&slot).now_or_never(),
+            Some(Step::Regenerate(_))
+        ));
+        assert!(!a.wants_turn);
+    }
+
+    /// A `watch_files` regeneration swapped in during a catch-up's covers
+    /// it when it started reading after the catch-up was asked for; an
+    /// older one, or one that didn't say, is regenerated over.
+    #[tokio::test]
+    async fn a_watched_regeneration_after_the_reconnect_covers_the_catch_up() {
+        let source = crate::registry::tests::test_source("rg_covered", "c", &["parks"]);
+        let scratch = scratch_of(&source);
+        let other = format!("{}.regen", source.config.mbtiles_path);
+        drop(MbtilesStore::create(&other).unwrap());
+        let replace = |read: Option<std::time::Instant>| {
+            let store = source.store.try_lock().unwrap();
+            store.replace_contents_from(&other).unwrap();
+            if let Some(read) = read {
+                store.note_replacement_read_since(read);
+            }
+            store.replacement_count() - 1
+        };
+        let asked = std::time::Instant::now();
+        let before = asked - Duration::from_secs(1);
+        let after = asked + Duration::from_millis(1);
+        for (read, want) in [
+            (Some(after), Swap::Covered),
+            (Some(asked), Swap::Covered),
+            (Some(before), Swap::Stale),
+            (None, Swap::Stale),
+        ] {
+            let replacements = replace(read);
+            assert_eq!(
+                swap_in(&source, &scratch, replacements, Some(asked))
+                    .await
+                    .unwrap(),
+                want,
+                "read since {read:?}"
+            );
+        }
+        let replacements = replace(Some(after));
+        assert_eq!(
+            swap_in(&source, &scratch, replacements, None)
+                .await
+                .unwrap(),
+            Swap::Stale,
+            "no request time"
+        );
+        MbtilesStore::remove_files(&scratch);
+        MbtilesStore::remove_files(&other);
+    }
+
+    /// Falling back to redrawing doesn't stick: the next reconnect tries
+    /// regenerating again.
+    #[tokio::test]
+    async fn a_reconnect_regenerates_again_after_a_fallback() {
+        let base = crate::registry::tests::test_source("rg_fallback", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let mut catchup = Catchup {
+            failures: REGENERATE_ATTEMPTS,
+            ..Default::default()
+        };
+        start_catch_up(&shared, &registry, "rg_fallback", &mut catchup, false).await;
+        assert!(catchup.redraw.is_some(), "a retry falls back");
+        start_catch_up(&shared, &registry, "rg_fallback", &mut catchup, true).await;
+        assert!(catchup.wants_turn, "a reconnect still only redraws");
+        assert!(catchup.redraw.is_none());
+        clear_pending_catchup(&base.config);
+    }
+
+    /// Updates held through a regeneration are applied a chunk at a time,
+    /// and a chunk given up on (after the usual retries) is caught up
+    /// again from the database, never dropped: the regenerated file
+    /// doesn't have them.
+    #[tokio::test(start_paused = true)]
+    async fn held_updates_go_in_chunks_and_are_never_given_up() {
+        let base = crate::registry::tests::test_source("held_chunks", "c", &["parks"]);
+        let registry = Arc::new(Registry::new());
+        registry.insert(config_source(&base));
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let held = 2 * BACKLOG_CHUNK + BACKLOG_CHUNK / 2;
+        let catchup = Catchup {
+            backlog: (0..held as i64)
+                .map(|id| event("parks", id, None))
+                .collect(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(source_worker_with(
+            shared,
+            registry,
+            "held_chunks".to_string(),
+            rx,
+            catchup,
+        ));
+        let m = metrics();
+        let regenerations = || m.generate_total.with(&["held_chunks", "failure"]).get();
+        for _ in 0..600 {
+            if regenerations() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(regenerations() > 0, "given up on without a catch-up");
+        assert_eq!(
+            m.update_batches.with(&["held_chunks"]).get(),
+            3 * (1 + UPDATE_RETRIES as u64),
+            "three chunks, each tried and retried"
+        );
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(600), worker)
+            .await
+            .expect("the worker stops")
+            .unwrap();
+    }
+
     /// A source that keeps overflowing gets more room each time, up to a
     /// bound, and its full room back once a regeneration held everything.
     #[test]
