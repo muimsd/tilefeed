@@ -625,6 +625,16 @@ pub(crate) mod test {
         at_flush(&format!("regenerate:{source}")).await
     }
 
+    /// Holds a source's next catch-up generation before it starts (the
+    /// worker waits in its regeneration, taking notifications).
+    pub(crate) fn hold_next_generation_start(source: &str) -> Arc<Gate> {
+        hold_next_flush(&format!("generation:{source}"))
+    }
+
+    pub(crate) async fn at_generation_start(source: &str) {
+        at_flush(&format!("generation:{source}")).await
+    }
+
     /// Holds a source's next redraw page once it is rendered, before it is
     /// written.
     pub(crate) fn hold_next_redraw_write(source: &str) -> Arc<Gate> {
@@ -1490,6 +1500,8 @@ async fn generate_scratch(
 ) -> Result<()> {
     // A source with its own database generates through a pool of its own
     // settings, as at startup.
+    #[cfg(test)]
+    test::at_generation_start(&definition.name).await;
     let own = crate::generation_reader(&shared.config, definition)?;
     let reader = own.as_ref().unwrap_or(&shared.default_reader);
     crate::filewatch::generate_into(&shared.config, reader, definition, scratch, lock).await?;
@@ -2976,6 +2988,7 @@ mod tests {
     #[tokio::test]
     async fn a_reconnect_during_a_regeneration_is_recorded() {
         let base = crate::registry::tests::test_source("rg_again", "c", &["parks"]);
+        clear_pending_catchup(&base.config);
         let registry = Registry::new();
         registry.insert(config_source(&base));
         let shared = offline_shared(UpdateOutputs::default());
@@ -2986,19 +2999,34 @@ mod tests {
             ..Default::default()
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        tx.send(Job::CatchUp).unwrap();
         let turn = shared.regenerations.clone().acquire_owned().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        regenerate(
+        // The generation waits until the reconnect has been taken in: the
+        // order is the test's, not the database connection's.
+        let gate = test::hold_next_generation_start("rg_again");
+        let reconnect = async {
+            gate.started.notified().await;
+            tx.send(Job::CatchUp).unwrap();
+            // Taken in once it marked the source; give up waiting after 2s
+            // (then the assertions below say what is missing).
+            for _ in 0..200 {
+                if marker_exists(&base) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            gate.go.notify_one();
+        };
+        let mut widening = None;
+        let regeneration = regenerate(
             &shared,
             &registry,
             "rg_again",
             &mut catchup,
             &mut rx,
-            &mut None,
+            &mut widening,
             turn,
-        )
-        .await;
+        );
+        tokio::join!(regeneration, reconnect);
         assert!(
             catchup.requested > Some(first),
             "the reconnect wasn't recorded"
