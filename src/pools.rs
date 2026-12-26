@@ -220,16 +220,19 @@ mod tests {
                 ..db("alice", "pw")
             })
             .unwrap();
-        let jit = pools
-            .get(&DatabaseConfig {
-                jit: true,
-                ..db("alice", "pw")
-            })
-            .unwrap();
         assert!(!Arc::ptr_eq(&plain, &named));
         assert!(!Arc::ptr_eq(&plain, &timed));
         assert!(!Arc::ptr_eq(&named, &timed));
-        assert!(!Arc::ptr_eq(&plain, &jit), "JIT kept is another pool");
+        // Without a password (trust authentication), as JIT is the point.
+        let trusted = || db("carol", &String::new());
+        let off = pools.get(&trusted()).unwrap();
+        let kept = pools
+            .get(&DatabaseConfig {
+                jit: true,
+                ..trusted()
+            })
+            .unwrap();
+        assert!(!Arc::ptr_eq(&off, &kept), "JIT kept is another pool");
     }
 
     #[test]
