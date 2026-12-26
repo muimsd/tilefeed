@@ -220,6 +220,70 @@ pub struct PostgisReader {
     pool: Pool,
     srids: SridCache,
     ids: IdKindCache,
+    /// Whether each geometry column has a spatial index of its own, by
+    /// `(schema, table, column)` ([`PostgisReader::point_walk`]).
+    indexed: IndexCache,
+    /// [`WALK_ABOVE`], but for tests, which force either way.
+    pub(crate) walk_above: u32,
+}
+
+/// Whether each geometry column has a usable spatial index, and when it was
+/// looked up.
+type IndexCache = Arc<Mutex<HashMap<(String, String, String), (bool, Instant)>>>;
+
+/// A tile with more rows than this (counted by the column's index alone,
+/// before the layer's filter and the exact test) finds its first point by
+/// [walking](first_point_sql) the quadtree instead of scanning: the scan
+/// costs about 1.7 µs a row (the quadkey of each row, then a sort), the
+/// walk about 5 ms whatever the tile (up to 124 index probes). They cross at
+/// a few thousand rows; counting up to this costs under a millisecond.
+/// Measured on PostgreSQL 16, a million points: z0 1.7 s by scan, 6 ms by
+/// walk; z6 (240 points) 0.8 ms by scan, 4.5 ms by walk.
+pub(crate) const WALK_ABOVE: u32 = 2048;
+
+/// What a [walk](first_point_sql) needs of a point column with a spatial
+/// index ([`PostgisReader::point_walk`]): the table, the column and its
+/// SRID, so each probe is an `&&` the index answers.
+#[derive(Debug, Clone)]
+pub(crate) struct PointWalk {
+    table: String,
+    column: String,
+    srid: i32,
+    above: u32,
+}
+
+impl PointWalk {
+    /// SQL: whether the column's box meets `env`, an EPSG:4326 envelope, as
+    /// an `&&` the index answers. In 3857, `env` is cut to the Mercator
+    /// square first, and the rows past its edges are let through too (the
+    /// exact cell test follows): those the edge cells hold.
+    fn index_sql(&self, env: &str) -> String {
+        let col = quote_ident(&self.column);
+        match self.srid {
+            3857 => {
+                let m = MERCATOR_MAX_X;
+                format!(
+                    "({col} && ST_Transform(ST_MakeEnvelope(greatest(ST_XMin({env}), -180), greatest(ST_YMin({env}), -85.06), \
+                     least(ST_XMax({env}), 180), least(ST_YMax({env}), 85.06), 4326), 3857) \
+                     OR {col} && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR {col} && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857) \
+                     OR {col} && ST_MakeEnvelope(-1e30, {m}, 1e30, 1e30, 3857) OR {col} && ST_MakeEnvelope(-1e30, -1e30, 1e30, -{m}, 3857))"
+                )
+            }
+            _ => format!("{col} && {env}"),
+        }
+    }
+
+    /// SQL: whether the tile `$1..$4` has more than [`PointWalk::above`] rows
+    /// by the index alone.
+    fn big_tile_sql(&self) -> String {
+        format!(
+            "(SELECT count(*) FROM (SELECT 1 FROM {} WHERE {} LIMIT {}) s) >= {}",
+            self.table,
+            self.index_sql("ST_MakeEnvelope($1, $2, $3, $4, 4326)"),
+            self.above,
+            self.above,
+        )
+    }
 }
 
 /// An index-usable prefilter for a column whose exact test is
@@ -328,30 +392,145 @@ pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
 /// ([`IdKind::key_sql`]). With `within`, only points inside the
 /// envelope `$1..$4` count (label points, whose rows are chosen by their
 /// polygon).
+///
+/// With `walk` (a point column with a spatial index, and not `within`), a
+/// tile of more than [`WALK_ABOVE`] rows walks the quadtree instead of
+/// scanning: from the world down 31 levels, into the first child (in quadkey
+/// order) holding a row, each child asked by an `EXISTS` the index answers,
+/// then the lowest position in the cell reached. The same point as the scan,
+/// in milliseconds for any tile. Its worst case is a tile whose rows the
+/// layer's filter (or the point test, in a layer mixing points with other
+/// geometries) rejects early in quadkey order: each probe reads them before
+/// it finds a row, about one scan of the tile at worst on clustered data,
+/// more in a pathological layout.
 pub(crate) fn first_point_sql(
     id_expr: &str,
     point: &str,
     from_where: &str,
     within: bool,
+    walk: Option<&PointWalk>,
 ) -> String {
     let pos = point_keep_position_sql(id_expr);
-    let within = if within {
+    let scan_within = if within {
         "WHERE ST_Intersects(g, ST_MakeEnvelope($1, $2, $3, $4, 4326)) "
     } else {
         ""
     };
-    // Each value once per row: the point, then its cell, then the key. A
-    // latitude past Web Mercator's edge lands on the edge row, as in Rust.
-    let world = 2147483648u64;
-    format!(
-        "(SELECT p FROM (SELECT p, \
-         least(greatest(floor((ST_XMin(g) + 180) / 360 * {world}), 0), {cell})::int8 AS x, \
-         least(greatest(floor((1 - asinh(tan(radians(ST_YMax(g)))) / pi()) / 2 * {world}), 0), {cell})::int8 AS y \
-         FROM (SELECT {pos} AS p, {point} AS g {from_where} OFFSET 0) f {within}OFFSET 0) f \
+    let (x, y) = (cell_x_sql("g"), cell_y_sql("g"));
+    // Each value once per row: the point, then its cell, then the key.
+    let scan = format!(
+        "(SELECT p FROM (SELECT p, {x} AS x, {y} AS y \
+         FROM (SELECT {pos} AS p, {point} AS g {from_where} OFFSET 0) f {scan_within}OFFSET 0) f \
          ORDER BY ({spread_x} << 1) | {spread_y}, p LIMIT 1)",
-        cell = world - 1,
         spread_x = spread_sql("f.x"),
         spread_y = spread_sql("f.y"),
+    );
+    let Some(walk) = walk.filter(|_| !within) else {
+        return scan;
+    };
+    // Whether the cell (`level`, `cx`, `cy`) holds a row's point.
+    let probe = |level: &str, cx: &str, cy: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM (SELECT {x} AS x, {y} AS y \
+             FROM (SELECT {point} AS g {from_where} AND {index} OFFSET 0) f OFFSET 0) s \
+             WHERE s.x >> (31 - {level}) = {cx} AND s.y >> (31 - {level}) = {cy})",
+            index = walk.index_sql(&cell_envelope_sql(level, cx, cy)),
+        )
+    };
+    // Children in quadkey order: x bit, then y bit.
+    let children: Vec<String> = (0..4)
+        .map(|o| {
+            let (dx, dy) = (o >> 1, o & 1);
+            format!(
+                "WHEN {} THEN {o}",
+                probe(
+                    "(tilefeed_walk.lvl + 1)",
+                    &format!("(tilefeed_walk.cx * 2 + {dx})"),
+                    &format!("(tilefeed_walk.cy * 2 + {dy})")
+                )
+            )
+        })
+        .collect();
+    let lowest = format!(
+        "(SELECT min(p) FROM (SELECT p, {x} AS x, {y} AS y \
+         FROM (SELECT {pos} AS p, {point} AS g {from_where} AND {index} OFFSET 0) f OFFSET 0) s \
+         WHERE s.x = tilefeed_walk.cx AND s.y = tilefeed_walk.cy)",
+        index = walk.index_sql(&cell_envelope_sql(
+            "31",
+            "tilefeed_walk.cx",
+            "tilefeed_walk.cy"
+        )),
+    );
+    let walked = format!(
+        "(WITH RECURSIVE tilefeed_walk(lvl, cx, cy) AS (\
+         SELECT 0, 0::int8, 0::int8 \
+         UNION ALL \
+         SELECT tilefeed_walk.lvl + 1, tilefeed_walk.cx * 2 + (tilefeed_child.o >> 1), tilefeed_walk.cy * 2 + (tilefeed_child.o & 1) \
+         FROM tilefeed_walk, LATERAL (SELECT CASE {} END AS o) tilefeed_child \
+         WHERE tilefeed_walk.lvl < 31 AND tilefeed_child.o IS NOT NULL) \
+         SELECT {lowest} FROM tilefeed_walk WHERE tilefeed_walk.lvl = 31)",
+        children.join(" "),
+    );
+    format!(
+        "(CASE WHEN {} THEN {walked} ELSE {scan} END)",
+        walk.big_tile_sql()
+    )
+}
+
+/// The quadkey cell of a point geometry `g` (EPSG:4326, the north-west
+/// corner of its box) along x, as SQL: 31 bits of the Web Mercator square.
+fn cell_x_sql(g: &str) -> String {
+    let world = 2147483648u64;
+    format!(
+        "least(greatest(floor((ST_XMin({g}) + 180) / 360 * {world}), 0), {})::int8",
+        world - 1
+    )
+}
+
+/// [`cell_x_sql`] along y, from the north. A latitude past Web Mercator's
+/// edge lands on the edge row, as in Rust.
+fn cell_y_sql(g: &str) -> String {
+    let world = 2147483648u64;
+    format!(
+        "least(greatest(floor((1 - asinh(tan(radians(ST_YMax({g})))) / pi()) / 2 * {world}), 0), {})::int8",
+        world - 1
+    )
+}
+
+/// The EPSG:4326 envelope of quadkey cell (`level`, `cx`, `cy`), as SQL,
+/// grown by 1e-9° so a point on its edge is never lost to rounding (the
+/// exact cell test follows). A cell on the square's edge reaches past it,
+/// as far as the clamped cells of [`cell_x_sql`] and [`cell_y_sql`] do: the
+/// north row to the pole and beyond, and so on.
+fn cell_envelope_sql(level: &str, cx: &str, cy: &str) -> String {
+    let n = format!("(1::int8 << {level})");
+    let edge = |i: &str, at_start: &str, at_end: &str, inside: &str| {
+        format!(
+            "(CASE WHEN {i} <= 0 THEN {at_start} WHEN {i} >= {n} THEN {at_end} ELSE {inside} END)"
+        )
+    };
+    let lon = |col: &str| {
+        edge(
+            col,
+            "-1e30",
+            "1e30",
+            &format!("({col})::float8 * 360 / {n}::float8 - 180"),
+        )
+    };
+    let lat = |row: &str| {
+        edge(
+            row,
+            "1e30",
+            "-1e30",
+            &format!("degrees(atan(sinh(pi() * (1 - 2 * ({row})::float8 / {n}::float8))))"),
+        )
+    };
+    format!(
+        "ST_Expand(ST_MakeEnvelope({}, {}, {}, {}, 4326), 1e-9)",
+        lon(cx),
+        lat(&format!("({cy}) + 1")),
+        lon(&format!("({cx}) + 1")),
+        lat(cy),
     )
 }
 
@@ -565,6 +744,8 @@ impl PostgisReader {
             pool,
             srids: SridCache::default(),
             ids: IdKindCache::default(),
+            indexed: IndexCache::default(),
+            walk_above: WALK_ABOVE,
         })
     }
 
@@ -601,6 +782,8 @@ impl PostgisReader {
             pool,
             srids: SridCache::default(),
             ids: IdKindCache::default(),
+            indexed: IndexCache::default(),
+            walk_above: WALK_ABOVE,
         })
     }
 
@@ -624,6 +807,7 @@ impl PostgisReader {
     pub fn forget_columns(&self) {
         self.srids.lock().unwrap().clear();
         self.ids.lock().unwrap().clear();
+        self.indexed.lock().unwrap().clear();
     }
 
     /// The [`IdKind`] of the layer's id column, cached for [`SRID_TTL`]. A
@@ -768,6 +952,75 @@ impl PostgisReader {
     /// A connection from the pool.
     pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object> {
         Ok(self.pool.get().await?)
+    }
+
+    /// What a [walk](first_point_sql) needs of the layer's point column
+    /// `column`, when it can walk: a table (not a view) whose column, in 4326
+    /// or 3857, has a GiST or SP-GiST index on it alone, without a
+    /// predicate. Else the first point is always found by a scan, as probes
+    /// without an index would each read the table.
+    pub(crate) async fn point_walk(
+        &self,
+        client: &deadpool_postgres::Object,
+        layer: &LayerConfig,
+        column: &str,
+    ) -> Option<PointWalk> {
+        let schema = layer.schema.as_deref().unwrap_or("public");
+        let srid = self
+            .declared_srid(client, schema, &layer.table, column)
+            .await
+            .filter(|s| *s == 4326 || *s == 3857)?;
+        let key = (schema.to_string(), layer.table.clone(), column.to_string());
+        let cached = self
+            .indexed
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|(_, at)| at.elapsed() < SRID_TTL)
+            .map(|(indexed, _)| *indexed);
+        let indexed = match cached {
+            Some(indexed) => indexed,
+            None => {
+                let row = client
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_index i
+                             JOIN pg_class c ON c.oid = i.indrelid
+                             JOIN pg_namespace n ON n.oid = c.relnamespace
+                             JOIN pg_class ic ON ic.oid = i.indexrelid
+                             JOIN pg_am am ON am.oid = ic.relam
+                             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $3
+                             WHERE n.nspname = $1 AND c.relname = $2
+                               AND am.amname IN ('gist', 'spgist')
+                               AND i.indnatts = 1 AND i.indkey[0] = a.attnum
+                               AND i.indpred IS NULL AND i.indisvalid)",
+                        &[&key.0, &key.1, &key.2],
+                    )
+                    .await;
+                match row {
+                    Ok(row) => {
+                        let indexed: bool = row.get(0);
+                        self.indexed
+                            .lock()
+                            .unwrap()
+                            .insert(key, (indexed, Instant::now()));
+                        indexed
+                    }
+                    Err(e) => {
+                        debug!(
+                            "Index lookup for {schema}.{}.{column} failed: {e}",
+                            layer.table
+                        );
+                        false
+                    }
+                }
+            }
+        };
+        indexed.then(|| PointWalk {
+            table: format!("{}.{}", quote_ident(schema), quote_ident(&layer.table)),
+            column: column.to_string(),
+            srid,
+            above: self.walk_above,
+        })
     }
 
     /// [`bbox_prefilter`] for a layer's column.
@@ -1110,6 +1363,7 @@ impl PostgisReader {
         );
         if point_keep.is_some() {
             let key = self.id_key_sql(&client, layer).await?;
+            let walk = self.point_walk(&client, layer, geom_col).await;
             let first = first_point_sql(
                 &key,
                 &geom_4326,
@@ -1117,6 +1371,7 @@ impl PostgisReader {
                     r#"{from_where} AND GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT')"#
                 ),
                 false,
+                walk.as_ref(),
             );
             query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
         }
@@ -1284,7 +1539,7 @@ impl PostgisReader {
             // A label is drawn wherever its polygon reaches: the first is
             // the first of those in the tile.
             let key = self.id_key_sql(&client, layer).await?;
-            let first = first_point_sql(&key, &geom_transform, &from_where, true);
+            let first = first_point_sql(&key, &geom_transform, &from_where, true, None);
             query.push_str(&point_keep_sql(&key, None, &first));
         }
 

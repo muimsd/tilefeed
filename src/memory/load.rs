@@ -207,12 +207,15 @@ async fn layer_query(
                 .as_ref()
                 .map_or(String::new(), |f| format!(" AND ({f})"));
             let table = format!("{}.{}", quote(schema), quote(&layer.table));
-            let kept = |side: &str, point: &str| {
+            // The layer's own points may walk (a label column's are scanned).
+            let walk = reader.point_walk(client, layer, geom_col).await;
+            let kept = |side: &str, point: &str, walk: Option<&crate::postgis::PointWalk>| {
                 let first = crate::postgis::first_point_sql(
                     &id,
                     point,
                     &format!("FROM {table} WHERE {side}{filter}"),
                     false,
+                    walk,
                 );
                 format!("(COALESCE({pos} < $5::float8, true) OR {pos} = {first})")
             };
@@ -221,6 +224,7 @@ async fn layer_query(
                 let kept = kept(
                     &format!("{geom_side} AND GeometryType({g}) IN ('POINT', 'MULTIPOINT')"),
                     &geom_4326,
+                    walk.as_ref(),
                 );
                 geom_side = format!(
                     "({geom_side} AND (GeometryType({g}) NOT IN ('POINT', 'MULTIPOINT') OR {kept}))"
@@ -237,7 +241,10 @@ async fn layer_query(
                 );
                 if point_keep.is_some() {
                     reads_keep = true;
-                    label_side = format!("({label_side} AND {})", kept(&label_side, &label_4326));
+                    label_side = format!(
+                        "({label_side} AND {})",
+                        kept(&label_side, &label_4326, None)
+                    );
                 }
                 predicate = format!("({predicate} OR {label_side})");
                 estimate = estimate
