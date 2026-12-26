@@ -324,8 +324,9 @@ impl ExportDir {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         remove_stale_exports(source);
         let dir = std::env::temp_dir().join(format!(
-            "tilefeed-export-{source}-{}-{}",
+            "tilefeed-export-{source}-{}-{}-{}",
             std::process::id(),
+            run_token(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         tokio::fs::create_dir_all(&dir).await?;
@@ -339,10 +340,26 @@ impl Drop for ExportDir {
     }
 }
 
-/// Remove the export directories of `source` that a process no longer
-/// running left (killed, out of memory: `Drop` never ran). Those of this
-/// process, and of any other one still running (another tilefeed on the
-/// same machine), are left alone. Called before each export and at startup.
+/// This process's run, fixed once: when it started, in nanoseconds since
+/// the epoch. Export directories carry it beside the pid, since a pid alone
+/// doesn't tell runs apart: in a container tilefeed is PID 1 every time,
+/// and a restarted container keeps its `/tmp`.
+fn run_token() -> u64 {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    })
+}
+
+/// Remove the export directories of `source` (`{pid}-{run}-{n}`) that a
+/// process no longer running left (killed, out of memory: `Drop` never
+/// ran): one whose pid isn't running, or is this process's but whose run
+/// isn't (an earlier run under the same pid, as PID 1 in a restarted
+/// container). This run's own, and those of any other process still
+/// running (another tilefeed on the same machine), are left alone. Called
+/// before each export and at startup.
 pub(crate) fn remove_stale_exports(source: &str) {
     let prefix = format!("tilefeed-export-{source}-");
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -353,15 +370,22 @@ pub(crate) fn remove_stale_exports(source: &str) {
         let Some(rest) = file_name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
             continue;
         };
-        // `{pid}-{n}`, digits only: a longer source name that starts with
-        // this one (`a` and `a-b`) doesn't parse.
-        let Some((pid, n)) = rest.split_once('-') else {
+        // `{pid}-{run}-{n}`, three numbers only: a longer source name that
+        // starts with this one (`a` and `a-b`, `a-1`) has more parts.
+        let parts: Vec<&str> = rest.split('-').collect();
+        let [pid, run, n] = parts[..] else {
             continue;
         };
-        let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), n.parse::<u64>()) else {
+        let (Ok(pid), Ok(run), Ok(_)) = (pid.parse::<u32>(), run.parse::<u64>(), n.parse::<u64>())
+        else {
             continue;
         };
-        if pid == std::process::id() || process_running(pid) {
+        let stale = if pid == std::process::id() {
+            run != run_token()
+        } else {
+            !process_running(pid)
+        };
+        if !stale {
             continue;
         }
         if std::fs::remove_dir_all(entry.path()).is_ok() {
@@ -781,21 +805,47 @@ mod tests {
             std::fs::write(d.join("parks.geojson"), b"{}").unwrap();
             d
         };
-        let gone = dir(format!("tilefeed-export-gen_stale-{dead}-0"));
-        let mine = dir(format!(
-            "tilefeed-export-gen_stale-{}-7",
-            std::process::id()
-        ));
+        let me = std::process::id();
+        let run = run_token();
+        let gone = dir(format!("tilefeed-export-gen_stale-{dead}-{run}-0"));
+        let mine = dir(format!("tilefeed-export-gen_stale-{me}-{run}-7"));
+        // This pid, an earlier run (PID 1 in a restarted container).
+        let earlier = dir(format!("tilefeed-export-gen_stale-{me}-{}-7", run - 1));
         // pid 1 always runs (and belongs to another user)
-        let live = dir("tilefeed-export-gen_stale-1-0".to_string());
-        let other = dir(format!("tilefeed-export-gen_stale-b-{dead}-0"));
+        let live = dir("tilefeed-export-gen_stale-1-5-0".to_string());
+        let other = dir(format!("tilefeed-export-gen_stale-b-{dead}-{run}-0"));
+        let numbered = dir(format!("tilefeed-export-gen_stale-2-{dead}-{run}-0"));
         remove_stale_exports("gen_stale");
         assert!(!gone.exists(), "a dead process's exports stay");
-        assert!(mine.exists() && live.exists() && other.exists());
-        for d in [mine, live, other] {
+        assert!(
+            !earlier.exists(),
+            "an earlier run under this pid kept its exports"
+        );
+        assert!(mine.exists(), "this run's exports removed");
+        assert!(live.exists(), "a running process's exports removed");
+        assert!(
+            other.exists() && numbered.exists(),
+            "another source's removed"
+        );
+        for d in [mine, live, other, numbered] {
             let _ = std::fs::remove_dir_all(d);
         }
     }
+    /// An export directory carries this process's pid and run, so a later
+    /// run under the same pid takes it for an earlier one's.
+    #[tokio::test]
+    async fn an_export_dir_names_this_run() {
+        let dir = ExportDir::create("gen_run").await.unwrap();
+        let name = dir.0.file_name().unwrap().to_str().unwrap().to_string();
+        let rest = name.strip_prefix("tilefeed-export-gen_run-").unwrap();
+        let parts: Vec<&str> = rest.split('-').collect();
+        assert_eq!(parts.len(), 3, "{name}");
+        assert_eq!(parts[0], std::process::id().to_string(), "{name}");
+        assert_eq!(parts[1], run_token().to_string(), "{name}");
+        remove_stale_exports("gen_run");
+        assert!(dir.0.exists(), "this run's own export removed");
+    }
+
     use crate::config::*;
 
     fn sample_source(backend: GenerationBackend) -> SourceConfig {
