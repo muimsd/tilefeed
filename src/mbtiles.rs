@@ -121,6 +121,9 @@ pub struct MbtilesStore {
     /// incremental update notes it before encoding and doesn't write tiles
     /// encoded before a swap over the regenerated ones.
     replacements: std::cell::Cell<u64>,
+    /// When the generation behind the last swap started reading the
+    /// database, if whoever swapped said ([`Self::note_replacement_read_since`]).
+    replacement_read_since: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 /// SQL true for a `tiles` row that is a tile of `zooms`: integer
@@ -217,6 +220,7 @@ impl MbtilesStore {
             conn,
             commits: Default::default(),
             replacements: Default::default(),
+            replacement_read_since: Default::default(),
         })
     }
 
@@ -274,6 +278,7 @@ impl MbtilesStore {
             conn,
             commits: Default::default(),
             replacements: Default::default(),
+            replacement_read_since: Default::default(),
         })
     }
 
@@ -346,6 +351,7 @@ impl MbtilesStore {
             conn,
             commits: Default::default(),
             replacements: Default::default(),
+            replacement_read_since: Default::default(),
         })
     }
 
@@ -693,8 +699,20 @@ impl MbtilesStore {
         let detached = self.conn.execute("DETACH DATABASE regen", []);
         copied?;
         self.replacements.set(self.replacements.get() + 1);
+        self.replacement_read_since.set(None);
         detached?;
         Ok(())
+    }
+
+    /// The contents just swapped in were generated from the database as it
+    /// was at `started` or later.
+    pub fn note_replacement_read_since(&self, started: std::time::Instant) {
+        self.replacement_read_since.set(Some(started));
+    }
+
+    /// When the generation behind the last swap started reading, if known.
+    pub fn replacement_read_since(&self) -> Option<std::time::Instant> {
+        self.replacement_read_since.get()
     }
 
     /// How many times `replace_contents_from` has swapped in a new file.

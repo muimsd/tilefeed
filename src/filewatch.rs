@@ -285,6 +285,7 @@ async fn regenerate(
     let mut attempt = 1;
     let result = loop {
         let before = store.lock().await.commit_count();
+        let started = std::time::Instant::now();
         if let Err(e) = generate_into(config, reader, source, &scratch).await {
             break Err(e);
         }
@@ -306,8 +307,13 @@ async fn regenerate(
         }
         // Copying a large file takes a while; keep it off the async workers
         // (tile reads wait on this store's lock either way).
-        break blocking(|| store.replace_contents_from(&scratch))
+        let swapped = blocking(|| store.replace_contents_from(&scratch))
             .with_context(|| format!("Failed to swap in {}", scratch));
+        if swapped.is_ok() {
+            // A catch-up asked for before this started is covered by it.
+            store.note_replacement_read_since(started);
+        }
+        break swapped;
     };
 
     // The journal goes only with a finished build: one that crashed steps

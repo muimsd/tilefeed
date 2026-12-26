@@ -322,6 +322,7 @@ struct ExportDir(std::path::PathBuf);
 impl ExportDir {
     async fn create(source: &str) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        remove_stale_exports(source);
         let dir = std::env::temp_dir().join(format!(
             "tilefeed-export-{source}-{}-{}",
             std::process::id(),
@@ -335,6 +336,62 @@ impl ExportDir {
 impl Drop for ExportDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Remove the export directories of `source` that a process no longer
+/// running left (killed, out of memory: `Drop` never ran). Those of this
+/// process, and of any other one still running (another tilefeed on the
+/// same machine), are left alone. Called before each export and at startup.
+pub(crate) fn remove_stale_exports(source: &str) {
+    let prefix = format!("tilefeed-export-{source}-");
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(rest) = file_name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        // `{pid}-{n}`, digits only: a longer source name that starts with
+        // this one (`a` and `a-b`) doesn't parse.
+        let Some((pid, n)) = rest.split_once('-') else {
+            continue;
+        };
+        let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), n.parse::<u64>()) else {
+            continue;
+        };
+        if pid == std::process::id() || process_running(pid) {
+            continue;
+        }
+        if std::fs::remove_dir_all(entry.path()).is_ok() {
+            info!(
+                "Removed {}, GeoJSON exports left by a tilefeed process that is gone",
+                entry.path().display()
+            );
+        }
+    }
+}
+
+/// Whether a process `pid` exists (when unsure, yes).
+fn process_running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        if pid <= 0 {
+            return true;
+        }
+        // Signal 0 only checks: EPERM means it exists under another user.
+        // SAFETY: kill(2) with signal 0 sends nothing.
+        let r = unsafe { libc::kill(pid, 0) };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
     }
 }
 

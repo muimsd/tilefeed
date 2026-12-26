@@ -225,6 +225,8 @@ async fn run_listener(
         // listened are in the registry as it is now.
         workers.prune(registry);
         workers.catch_up(registry, &listening);
+    } else {
+        workers.catch_up_unfinished(registry, &listening);
     }
 
     loop {
@@ -388,6 +390,25 @@ impl Workers {
         );
         for source in sources {
             self.send(registry, source.name(), Job::CatchUp);
+        }
+    }
+
+    /// At the first connection: catch up the sources on a channel in
+    /// `listening` that a stopped process left catching up
+    /// ([`pending_marker`]).
+    fn catch_up_unfinished(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
+        for source in registry.list() {
+            if source.origin == Origin::Config
+                && listening.contains(&source.channel)
+                && std::path::Path::new(&pending_marker(&source.config)).exists()
+            {
+                info!(
+                    "Source '{}': an earlier run stopped before catching it up after a lost \
+                     connection; catching up now",
+                    source.name()
+                );
+                self.send(registry, source.name(), Job::CatchUp);
+            }
         }
     }
 
@@ -603,6 +624,16 @@ pub(crate) mod test {
     pub(crate) async fn at_regeneration(source: &str) {
         at_flush(&format!("regenerate:{source}")).await
     }
+
+    /// Holds a source's next redraw page once it is rendered, before it is
+    /// written.
+    pub(crate) fn hold_next_redraw_write(source: &str) -> Arc<Gate> {
+        hold_next_flush(&format!("redraw:{source}"))
+    }
+
+    pub(crate) async fn at_redraw_write(source: &str) {
+        at_flush(&format!("redraw:{source}")).await
+    }
 }
 
 /// Apply one source's notifications, batch by batch, until it is removed.
@@ -610,25 +641,49 @@ async fn source_worker(
     shared: Arc<WorkerShared>,
     registry: Arc<Registry>,
     name: String,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Job>,
+) {
+    source_worker_with(shared, registry, name, rx, Catchup::default()).await
+}
+
+/// [`source_worker`], starting from `catchup`.
+async fn source_worker_with(
+    shared: Arc<WorkerShared>,
+    registry: Arc<Registry>,
+    name: String,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Job>,
+    mut catchup: Catchup,
 ) {
     let debounce_ms = shared.config.updates.debounce_ms.unwrap_or(200);
     let low_wait = shared.config.updates.low_zoom_debounce();
     let mut retry: Vec<UpdateEvent> = Vec::new();
+    // `retry` holds updates a regeneration held.
+    let mut retry_held = false;
     let mut failures = 0;
     let mut low = LowZooms::default();
-    let mut catchup = Catchup::default();
     let mut stop = shared.stop.clone();
     loop {
+        unmark_if_done(&registry, &name, &mut catchup);
         // Shutting down: what is held back is applied now, not lost.
         if is_stopped(&stop) {
+            apply_before_shutdown(
+                &shared,
+                &registry,
+                &name,
+                &mut retry,
+                &mut catchup,
+                &mut low,
+            )
+            .await;
+            unmark_if_done(&registry, &name, &mut catchup);
             if low.due.is_some() {
                 info!("Source '{name}': applying held-back low-zoom changes before shutting down");
                 flush_low_zooms(&shared, &registry, &name, &mut low).await;
             }
             return;
         }
-        let jobs = if retry.is_empty() {
+        let mut held = std::mem::take(&mut retry_held);
+        let jobs = if retry.is_empty() && catchup.backlog.is_empty() {
             // Wait for a notification, for the low zooms to come due, or for
             // the next step of a catch-up.
             let first = tokio::select! {
@@ -637,16 +692,13 @@ async fn source_worker(
                     flush_low_zooms(&shared, &registry, &name, &mut low).await;
                     continue;
                 }
-                step = catchup.next() => {
+                step = catchup.next(&shared.regenerations) => {
                     match step {
                         // Its turn: regenerate here, holding the updates
-                        // that arrive meanwhile (they land in `retry`).
+                        // that arrive meanwhile (they land in the backlog).
                         Step::Regenerate(turn) => {
-                            regenerate(
-                                &shared, &registry, &name, &mut catchup, &mut rx, &mut stop,
-                                &mut retry, turn,
-                            )
-                            .await
+                            regenerate(&shared, &registry, &name, &mut catchup, &mut rx, &mut stop, turn)
+                                .await
                         }
                         step => catch_up_step(&shared, &registry, &name, &mut catchup, step).await,
                     }
@@ -666,6 +718,10 @@ async fn source_worker(
             jobs
         };
         let mut events = std::mem::take(&mut retry);
+        if events.is_empty() && !catchup.backlog.is_empty() {
+            events = catchup.backlog_chunk();
+            held = true;
+        }
         let mut catch_up = false;
         for job in jobs {
             match job {
@@ -674,7 +730,7 @@ async fn source_worker(
             }
         }
         if catch_up {
-            start_catch_up(&shared, &registry, &name, &mut catchup).await;
+            start_catch_up(&shared, &registry, &name, &mut catchup, true).await;
         }
         if events.is_empty() {
             continue;
@@ -726,7 +782,20 @@ async fn source_worker(
                         e
                     );
                     retry = events;
+                    retry_held = held;
                     tokio::time::sleep(wait).await;
+                } else if held {
+                    // Changes the regenerated file doesn't have: a catch-up
+                    // reads them from the database instead.
+                    failures = 0;
+                    error!(
+                        "Failed to apply {} update(s) held while source '{}' regenerated; \
+                         catching it up again for them: {:#}",
+                        events.len(),
+                        name,
+                        e
+                    );
+                    start_catch_up(&shared, &registry, &name, &mut catchup, false).await;
                 } else {
                     failures = 0;
                     error!(
@@ -736,6 +805,50 @@ async fn source_worker(
                         e
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Shutting down: apply what a regeneration held (and a failed batch's
+/// retry) to the served file as far as the shutdown's grace allows, a chunk
+/// at a time, so a shutdown during a catch-up loses none of it. The catch-up
+/// itself is left unfinished: its [`pending_marker`] makes the next start
+/// redo it.
+async fn apply_before_shutdown(
+    shared: &WorkerShared,
+    registry: &Registry,
+    name: &str,
+    retry: &mut Vec<UpdateEvent>,
+    catchup: &mut Catchup,
+    low: &mut LowZooms,
+) {
+    catchup.backlog.extend(retry.drain(..));
+    if catchup.backlog.is_empty() {
+        return;
+    }
+    info!(
+        "Source '{}': applying {} held update(s) before shutting down",
+        name,
+        catchup.backlog.len()
+    );
+    let wait = shared.config.updates.low_zoom_debounce();
+    while !catchup.backlog.is_empty() {
+        let Some(source) = registry.get(name) else {
+            return;
+        };
+        let events = catchup.backlog_chunk();
+        match apply_batch(shared, &source, &events).await {
+            Ok(deferred) => low.add(deferred, &events, wait),
+            Err(e) => {
+                error!(
+                    "Source '{}': applying held updates before shutting down failed, {} left \
+                     for the next start's catch-up: {:#}",
+                    name,
+                    events.len() + catchup.backlog.len(),
+                    e
+                );
+                return;
             }
         }
     }
@@ -818,6 +931,53 @@ pub(crate) fn catchup_scratch(source: &crate::config::SourceConfig) -> String {
     format!("{}.catchup", source.mbtiles_path)
 }
 
+/// Held updates applied in one batch after a regeneration.
+const BACKLOG_CHUNK: usize = 1_000;
+
+/// The file beside a config source's MBTiles that says it is catching up
+/// after a reconnect: written when the catch-up is asked for, removed once
+/// nothing of it is left (held updates included). One left by a process
+/// that stopped or was killed meanwhile makes the next start catch the
+/// source up as soon as it LISTENs (`serve --skip-generate` and `watch`
+/// don't generate at startup), unless a startup generation brought it up
+/// to date first ([`clear_pending_catchup`]).
+pub(crate) fn pending_marker(source: &crate::config::SourceConfig) -> String {
+    format!("{}.pending-catchup", source.mbtiles_path)
+}
+
+/// Remove `source`'s [`pending_marker`]: it is up to date.
+pub(crate) fn clear_pending_catchup(source: &crate::config::SourceConfig) {
+    let _ = std::fs::remove_file(pending_marker(source));
+}
+
+/// Write the [`pending_marker`] of a config source starting a catch-up
+/// (admin sources aren't kept across restarts).
+fn mark_pending(source: &LiveSource, catchup: &mut Catchup) {
+    if source.origin != Origin::Config || catchup.marked {
+        return;
+    }
+    let path = pending_marker(&source.config);
+    match std::fs::write(&path, b"") {
+        Ok(()) => catchup.marked = true,
+        Err(e) => warn!(
+            "Source '{}': couldn't write {} (a restart before the catch-up ends won't redo it): {}",
+            source.name(),
+            path,
+            e
+        ),
+    }
+}
+
+/// Remove the marker of a catch-up with nothing left to do.
+fn unmark_if_done(registry: &Registry, name: &str, catchup: &mut Catchup) {
+    if catchup.marked && catchup.idle() {
+        if let Some(source) = registry.get(name) {
+            clear_pending_catchup(&source.config);
+        }
+        catchup.marked = false;
+    }
+}
+
 /// A source's catch-up after the listener reconnected. It runs in the
 /// source's worker, which is the only writer of incremental updates to the
 /// source, so an update is never overwritten by a catch-up that read the
@@ -832,24 +992,27 @@ pub(crate) fn catchup_scratch(source: &crate::config::SourceConfig) -> String {
 ///   regeneration slot (one at a time over every source) holds nothing.
 #[derive(Default)]
 struct Catchup {
-    /// Waiting for the regeneration slot. Kept across loop turns, so the
-    /// source keeps its place in the queue while it applies updates.
-    turn: Option<Turn>,
+    /// Wants the regeneration slot. It is asked for only while the worker
+    /// waits for work ([`Catchup::next`]), and the request is dropped (with
+    /// a permit it was given) when other work comes first, so a worker busy
+    /// with a batch never sits on the one slot every source shares.
+    wants_turn: bool,
     redraw: Option<Redraw>,
     /// A failed catch-up is started again then.
     retry_at: Option<Instant>,
+    /// Failed regenerations since the last reconnect asked for one.
     failures: u32,
     /// Regenerations in a row that held more updates than they could.
     overflows: u32,
+    /// Updates a regeneration held, applied after its swap a chunk of
+    /// [`BACKLOG_CHUNK`] at a time.
+    backlog: std::collections::VecDeque<UpdateEvent>,
+    /// When the reconnect asked for this catch-up: a `watch_files`
+    /// regeneration that started reading after it covers it.
+    requested: Option<std::time::Instant>,
+    /// [`pending_marker`] is written for this catch-up.
+    marked: bool,
 }
-
-type Turn = std::pin::Pin<
-    Box<
-        dyn std::future::Future<
-                Output = Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>,
-            > + Send,
-    >,
->;
 
 /// A redraw of the stored tiles, in order, a page at a time.
 struct Redraw {
@@ -884,13 +1047,16 @@ enum Step {
 }
 
 impl Catchup {
-    /// The next step; pending while there is none.
-    async fn next(&mut self) -> Step {
-        if let Some(turn) = &mut self.turn {
-            let permit = turn.await;
-            self.turn = None;
-            match permit {
-                Ok(permit) => return Step::Regenerate(permit),
+    /// The next step; pending while there is none. Polled only while the
+    /// worker has nothing else to do: dropping it gives back a turn of
+    /// `slot` it was waiting for or had just been given.
+    async fn next(&mut self, slot: &Arc<tokio::sync::Semaphore>) -> Step {
+        if self.wants_turn {
+            match slot.clone().acquire_owned().await {
+                Ok(permit) => {
+                    self.wants_turn = false;
+                    return Step::Regenerate(permit);
+                }
                 // Never closed; if it were, nothing would regenerate.
                 Err(_) => return std::future::pending().await,
             }
@@ -908,11 +1074,23 @@ impl Catchup {
         std::future::pending().await
     }
 
-    /// Wait for the regeneration slot (again), unless already waiting.
-    fn queue(&mut self, shared: &WorkerShared) {
-        if self.turn.is_none() {
-            self.turn = Some(Box::pin(shared.regenerations.clone().acquire_owned()));
-        }
+    /// Regenerate (again) once the slot is free.
+    fn queue(&mut self) {
+        self.wants_turn = true;
+    }
+
+    /// Nothing left to do for the catch-up.
+    fn idle(&self) -> bool {
+        !self.wants_turn
+            && self.redraw.is_none()
+            && self.retry_at.is_none()
+            && self.backlog.is_empty()
+    }
+
+    /// The next chunk of the held updates.
+    fn backlog_chunk(&mut self) -> Vec<UpdateEvent> {
+        let n = self.backlog.len().min(BACKLOG_CHUNK);
+        self.backlog.drain(..n).collect()
     }
 
     /// How many distinct updates the next regeneration holds.
@@ -942,16 +1120,26 @@ impl Catchup {
     }
 }
 
-/// Start catching up source `name` (see [`Catchup`]).
+/// Start catching up source `name` (see [`Catchup`]): `reconnected` for a
+/// reconnect's request, else to carry on with one (a retry, a source
+/// replaced meanwhile, held updates given up on).
 async fn start_catch_up(
     shared: &Arc<WorkerShared>,
     registry: &Registry,
     name: &str,
     catchup: &mut Catchup,
+    reconnected: bool,
 ) {
     let Some(source) = registry.get(name) else {
         return;
     };
+    if reconnected {
+        // Regenerating gets its attempts again after every reconnect: a
+        // fallback to redrawing doesn't stick.
+        catchup.failures = 0;
+        catchup.requested = Some(std::time::Instant::now());
+        mark_pending(&source, catchup);
+    }
     catchup.retry_at = None;
     let mut kind = CatchupKind::of(&source);
     if kind == CatchupKind::Regenerate && catchup.failures >= REGENERATE_ATTEMPTS {
@@ -971,7 +1159,7 @@ async fn start_catch_up(
         },
         CatchupKind::Regenerate => {
             catchup.redraw = None;
-            catchup.queue(shared);
+            catchup.queue();
         }
         CatchupKind::Redraw => {
             // From the start again: the new outage may have changed tiles
@@ -1039,23 +1227,26 @@ impl Held {
 }
 
 /// Regenerate source `name` once in its worker after a reconnect, holding
-/// the slot `turn` until the swap. Tiles are served from the current file meanwhile; the
-/// updates that arrive are held ([`Held`]) and go into `retry`, for the
-/// worker to apply over the regenerated tiles once they are swapped in.
-/// Nothing is swapped in if the store's contents were replaced meanwhile
-/// (a `watch_files` regeneration, which may predate the outage). That, a
-/// reconnect meanwhile, or more updates than it holds, queue the source for
-/// another regeneration: the slot goes to whoever waits first, so a source
-/// under a steady stream of edits can't keep it.
+/// the slot `turn` until the swap. Tiles are served from the current file
+/// meanwhile; the updates that arrive are held ([`Held`]) and go into the
+/// backlog, which the worker applies over the regenerated tiles once they
+/// are swapped in. Nothing is swapped in if the store's contents were
+/// replaced meanwhile by a `watch_files` regeneration: one that started
+/// reading after the reconnect covers the catch-up, an older one is
+/// regenerated over. That, a reconnect meanwhile, or more updates than it
+/// holds, queue the source for another regeneration: the slot goes to
+/// whoever waits first, so a source under a steady stream of edits can't
+/// keep it.
 ///
 /// The generation is never dropped half-way but at shutdown (`stop`):
 /// Tippecanoe and ogr2ogr are killed with it (`kill_on_drop`), and a memory
 /// build is cancelled with every other (`memory::crash::stop_all`, which
 /// the shutdown calls first). Its scratch file is left for the next start
 /// to remove ([`crate::filewatch::remove_stale_scratch`]): a cancelled
-/// build may still be finishing a step on a blocking thread. A source
-/// removed or replaced meanwhile lets it finish, then removes the scratch.
-#[allow(clippy::too_many_arguments)]
+/// build may still be finishing a step on a blocking thread. The held
+/// updates are applied to the served file before the worker stops, and the
+/// [`pending_marker`] stays for the next start. A source removed or
+/// replaced meanwhile lets it finish, then removes the scratch.
 async fn regenerate(
     shared: &Arc<WorkerShared>,
     registry: &Registry,
@@ -1063,7 +1254,6 @@ async fn regenerate(
     catchup: &mut Catchup,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Job>,
     stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
-    retry: &mut Vec<UpdateEvent>,
     turn: tokio::sync::OwnedSemaphorePermit,
 ) {
     let m = metrics();
@@ -1111,10 +1301,13 @@ async fn regenerate(
     m.catchup_held_updates.with(&[name]).set(0);
     let Some(result) = ended else {
         info!(
-            "Source '{}': regeneration stopped for the shutdown, {} held update(s) not applied \
-             (the next start generates afresh)",
+            "Source '{}': regeneration stopped for the shutdown; applying the {} update(s) it \
+             held to the served file, and catching the source up again at the next start",
             name, held.arrived
         );
+        catchup.backlog.extend(held.events);
+        // Unfinished: its marker stays.
+        catchup.queue();
         return;
     };
     // Replaced or removed meanwhile: nothing to swap into. A successor
@@ -1128,22 +1321,23 @@ async fn regenerate(
         crate::filewatch::remove_scratch(&source.config, &scratch, false);
         drop(turn);
         if current.is_some() {
-            retry.append(&mut held.events);
+            catchup.backlog.extend(held.events);
             if held.overflowed || held.again {
-                start_catch_up(shared, registry, name, catchup).await;
+                start_catch_up(shared, registry, name, catchup, false).await;
             }
         }
         return;
     }
     let swapped = match result {
-        Ok(()) => swap_in(&source, &scratch, replacements).await,
+        Ok(()) => swap_in(&source, &scratch, replacements, catchup.requested).await,
         Err(e) => Err(e),
     };
     // The next source may regenerate while this one publishes.
     drop(turn);
     // The journal goes only with a finished build: one killed in the
     // scratch (an OOM, say) steps the next attempt down.
-    crate::filewatch::remove_scratch(&source.config, &scratch, matches!(swapped, Ok(true)));
+    let finished = matches!(swapped, Ok(Swap::Done | Swap::Covered));
+    crate::filewatch::remove_scratch(&source.config, &scratch, finished);
     if held.overflowed {
         catchup.overflows += 1;
         warn!(
@@ -1154,10 +1348,10 @@ async fn regenerate(
     } else {
         catchup.overflows = 0;
         // Applied over the new tiles, or (if none came) over the old.
-        retry.append(&mut held.events);
+        catchup.backlog.extend(held.events);
     }
     match swapped {
-        Ok(true) => {
+        Ok(Swap::Done) => {
             crate::generator::record_generation(name, started, &Ok(()));
             catchup.failures = 0;
             if let Some(cache) = &shared.outputs.cache {
@@ -1167,20 +1361,37 @@ async fn regenerate(
                 "Source '{}': regenerated after the reconnect in {:.1}s; applying {} held update(s)",
                 name,
                 started.elapsed().as_secs_f64(),
-                retry.len()
+                catchup.backlog.len()
             );
             caught_up(shared, &source, CatchupKind::Regenerate, 0, started).await;
             if held.overflowed || held.again {
-                catchup.queue(shared);
+                catchup.queue();
             }
         }
-        Ok(false) => {
+        Ok(Swap::Covered) => {
+            // The watched file's regeneration already told everyone.
+            catchup.failures = 0;
+            m.reconnect_refreshes
+                .with(&[name, CatchupKind::Regenerate.action()])
+                .inc();
             info!(
-                "Source '{}': its file was regenerated for a watched file meanwhile; \
-                 regenerating again, since that one may predate the outage",
+                "Source '{}': a watched file's regeneration that read the database after the \
+                 reconnect was swapped in meanwhile, which brings it up to date; applying {} \
+                 held update(s)",
+                name,
+                catchup.backlog.len()
+            );
+            if held.overflowed || held.again {
+                catchup.queue();
+            }
+        }
+        Ok(Swap::Stale) => {
+            info!(
+                "Source '{}': its file was regenerated for a watched file meanwhile, from the \
+                 database as it was before the reconnect; regenerating again",
                 name
             );
-            catchup.queue(shared);
+            catchup.queue();
         }
         Err(e) => {
             // The retry reads what an overflow let go.
@@ -1206,18 +1417,43 @@ async fn generate_scratch(
     Ok(())
 }
 
+/// What [`swap_in`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum Swap {
+    /// Swapped in.
+    Done,
+    /// Not swapped in: the contents were replaced meanwhile by a generation
+    /// that read the database after the catch-up was asked for, which
+    /// brings the source up to date as well.
+    Covered,
+    /// Not swapped in: the contents were replaced meanwhile by a generation
+    /// that may have read the database before the catch-up was asked for
+    /// (or that said nothing about when it read).
+    Stale,
+}
+
 /// Swap `scratch` into `source`'s store, unless its contents were replaced
-/// since `replacements` (then false: what was swapped in is newer than what
-/// the scratch file was generated from, or may be).
-async fn swap_in(source: &LiveSource, scratch: &str, replacements: u64) -> Result<bool> {
+/// since `replacements`: then what is there is newer than what the scratch
+/// file was generated from, or may be. Whether that covers a catch-up asked
+/// for at `requested` depends on when its generation started reading.
+async fn swap_in(
+    source: &LiveSource,
+    scratch: &str,
+    replacements: u64,
+    requested: Option<std::time::Instant>,
+) -> Result<Swap> {
     let store = source.store.lock().await;
     if store.replacement_count() != replacements {
-        return Ok(false);
+        let covered = matches!(
+            (store.replacement_read_since(), requested),
+            (Some(read), Some(asked)) if read >= asked
+        );
+        return Ok(if covered { Swap::Covered } else { Swap::Stale });
     }
     // Copying a large file takes a while; keep it off the async workers.
     crate::filewatch::blocking(|| store.replace_contents_from(scratch))
         .with_context(|| format!("Failed to swap in {scratch}"))?;
-    Ok(true)
+    Ok(Swap::Done)
 }
 
 /// Run the next step of a catch-up other than a regeneration.
@@ -1229,7 +1465,7 @@ async fn catch_up_step(
     step: Step,
 ) {
     match step {
-        Step::Retry => start_catch_up(shared, registry, name, catchup).await,
+        Step::Retry => start_catch_up(shared, registry, name, catchup, false).await,
         Step::Redraw => redraw_page(shared, registry, name, catchup).await,
         Step::Regenerate(_) => unreachable!("the worker regenerates"),
     }
@@ -1345,7 +1581,7 @@ fn spawn_widening(shared: &Arc<WorkerShared>, source: Arc<LiveSource>) {
 
 /// Render the next page of stored tiles again, or finish the redraw.
 async fn redraw_page(
-    shared: &WorkerShared,
+    shared: &Arc<WorkerShared>,
     registry: &Registry,
     name: &str,
     catchup: &mut Catchup,
@@ -1357,13 +1593,20 @@ async fn redraw_page(
     let Some(redraw) = catchup.redraw.as_mut() else {
         return;
     };
+    if redraw.version != source.version {
+        // Replaced: the new definition catches up in its own way (it may
+        // not even be drawn from stored tiles), from the start.
+        info!(
+            "Source '{}' was replaced while its stored tiles were redrawn; catching up the new definition",
+            name
+        );
+        catchup.redraw = None;
+        start_catch_up(shared, registry, name, catchup, false).await;
+        return;
+    }
     let config = &source.config;
     let zooms = (config.min_zoom, config.max_zoom);
-    if redraw.version != source.version || redraw.after.is_none() && redraw.tiles == 0 {
-        if redraw.version != source.version {
-            // Replaced: the new definition's tiles, from the start.
-            *redraw = Redraw::new(source.version);
-        }
+    if redraw.after.is_none() && redraw.tiles == 0 {
         if redraw.failures == 0 {
             match source.store.lock().await.count_tiles_not_listed(zooms) {
                 Ok(0) => {}
@@ -1392,6 +1635,9 @@ async fn redraw_page(
                     name, redraw.tiles
                 );
                 catchup.redraw = None;
+                // The catch-up isn't done: start it over later, as any
+                // failed one.
+                catchup.failed(&source, CatchupKind::Redraw, &e);
             }
             return;
         }
@@ -1418,6 +1664,14 @@ async fn redraw_page(
     let reader = source.update_reader().unwrap_or(&shared.default_reader);
     let replacements = source.store.lock().await.replacement_count();
     let encoded = regenerate_tiles(&shared.config, reader, config, &page).await;
+    #[cfg(test)]
+    test::at_redraw_write(name).await;
+    // Replaced while the page rendered: these tiles are the old
+    // definition's, and must not be stored (the store may be the new one's).
+    // The next step hands over to the successor.
+    if source.is_retired() {
+        return;
+    }
     let cache = shared.outputs.cache.as_ref();
     let written = write_tiles(
         config,
@@ -1428,6 +1682,10 @@ async fn redraw_page(
         Some(replacements),
     )
     .await;
+    if source.is_retired() {
+        // Replaced during the write: the successor's catch-up covers it.
+        return;
+    }
     let failed = match written {
         // Swapped meanwhile: this page again.
         Ok(false) => return,
@@ -2097,7 +2355,12 @@ mod tests {
         let source = crate::registry::tests::test_source("rg_swap", "c", &["parks"]);
         let scratch = scratch_of(&source);
         let replacements = source.store.lock().await.replacement_count();
-        assert!(swap_in(&source, &scratch, replacements).await.unwrap());
+        assert_eq!(
+            swap_in(&source, &scratch, replacements, None)
+                .await
+                .unwrap(),
+            Swap::Done
+        );
         assert_eq!(tile(&source).await.as_deref(), Some(&b"regenerated"[..]));
         MbtilesStore::remove_files(&scratch);
     }
@@ -2123,7 +2386,12 @@ mod tests {
             .unwrap();
         MbtilesStore::remove_files(&other);
 
-        assert!(!swap_in(&source, &scratch, replacements).await.unwrap());
+        assert_eq!(
+            swap_in(&source, &scratch, replacements, None)
+                .await
+                .unwrap(),
+            Swap::Stale
+        );
         assert_eq!(
             tile(&source).await.as_deref(),
             Some(&b"from the watched file"[..]),
@@ -2265,7 +2533,7 @@ mod tests {
             .shared
             .clone();
         let mut catchup = Catchup::default();
-        start_catch_up(&shared, &registry, "od_drop_again", &mut catchup).await;
+        start_catch_up(&shared, &registry, "od_drop_again", &mut catchup, true).await;
         assert!(catchup.retry_at.is_some(), "not tried again");
         assert_eq!(catchup.failures, 1);
     }
@@ -2324,6 +2592,10 @@ mod tests {
             redraw_page(&shared, &registry, "rd_list", &mut catchup).await;
         }
         assert!(catchup.redraw.is_none(), "still redrawing");
+        assert!(
+            catchup.retry_at.is_some(),
+            "the catch-up given up is never tried again"
+        );
     }
 
     // --- next_batch tests ---
