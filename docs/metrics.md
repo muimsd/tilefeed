@@ -261,5 +261,5 @@ layer, so a page in the operator's browser can't read it cross-origin even thoug
 tile API allows any origin by default. On a publicly bound tile server, prefer a
 separate `[metrics] port` on an internal interface — or `enabled = false`.
 
-**Reserved paths.** `[metrics] path` may not be `/health` or `/events`; the server
+**Reserved paths.** `[metrics] path` may not be `/health`, `/events` or `/status`; the server
 reports a config error at startup rather than letting the route collide.

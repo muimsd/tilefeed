@@ -71,9 +71,51 @@ flag rather than changing its command.
 | `GET /{source}.json` | TileJSON 3.0.0 metadata |
 | `GET /events` | Server-Sent Events stream for live tile updates; optional `bbox`, `zoom`, `source` and `since` ([details](#only-the-changes-in-view)) |
 | `GET /health` | Health check (returns `ok`) |
+| `GET /status` | [Update status](#update-status) of each config file source: updates waiting, the last change, update and generation |
 | `GET /metrics` | [Prometheus metrics](metrics.md) (enabled by default, unless `[metrics] port` moves them to their own listener) |
 
-Sources added through the [admin API](admin-api.md) are served on the same routes, resolved per request: a source added is served by the next request, one removed is a 404. The preview at `/` lists only the config file's sources.
+Sources added through the [admin API](admin-api.md) are served on the same routes, resolved per request: a source added is served by the next request, one removed is a 404. The preview at `/` and `GET /status` list only the config file's sources.
+
+### Update status
+
+`GET /status` tells, for each source of the config file, whether updates are waiting and how many, when its data last changed, and when its tiles were last updated or generated. It is read from memory (nothing touches the database or the MBTiles), so it can be polled. `[serve] status = false` turns it off (`404`). Sources added through the [admin API](admin-api.md) aren't listed (their ids may identify tenants); the admin API shows the same object as `status` in each [source view](admin-api.md#update-status).
+
+```json
+{
+  "sources": [
+    {
+      "id": "parks",
+      "status": {
+        "state": "updating",
+        "pending_updates": 3,
+        "last_change_at": "2026-12-26T09:30:00.250Z",
+        "last_update_at": "2026-12-26T09:29:41.912Z",
+        "last_update_tiles": 12,
+        "last_generate_at": "2026-12-26T08:00:03.004Z",
+        "last_generate_ms": 41250
+      }
+    }
+  ]
+}
+```
+
+| Field | |
+|---|---|
+| `state` | What the source is doing, the first that applies: `catching_up` (bringing it up to date after the listener lost its connection: regenerating, redrawing its stored tiles, or applying the updates held meanwhile; see [After a lost connection](configuration.md#after-a-lost-connection)), `generating` (a `watch_files` regeneration, or a [pre-build](memory-backend.md#pre-building-an-on-demand-source)), `updating` (`pending_updates` > 0), else `idle`. |
+| `pending_updates` | Notifications heard and not yet drawn (below). `0` once every one is drawn or given up on. |
+| `last_change_at` | When the last notification for one of the source's layers was heard. It is when tilefeed heard it, not the commit time (a notification doesn't carry one). |
+| `last_update_at`, `last_update_tiles` | When the last incremental update finished, and how many tiles it covered (as an `update_complete` event's `tiles`). For an on-demand source, when rendered tiles were last dropped for an update, and the tile places it dropped (after a lost connection, when every rendered tile was dropped, and how many were stored). The low zooms a `memory` source holds back finish as an update of their own. A catch-up's redraw counts too. |
+| `last_generate_at`, `last_generate_ms` | When the last full generation finished, and how long it took: at startup (`serve` without `--skip-generate`), for a changed watched file, after a lost connection, or a finished pre-build. |
+
+Times are RFC 3339 in UTC, to the millisecond, and `null` until it happens in this process (the status starts empty at every start: `serve --skip-generate` has no `last_generate_at` until something regenerates).
+
+**What `pending_updates` counts.** Every notification routed to the source, once for each source that has its layer, duplicates included: three edits of one row inside one debounce window count 3, and all three stop counting when the batch that draws the row is written. A notification counts from when the listener hears it while it
+- waits in the source's queue or out the [debounce](configuration.md#updates) (`debounce_ms`), or is in the batch being drawn;
+- waits for a retry of its batch after a failure (each batch is retried 3 times, after 1, 2 and 4 seconds);
+- waits with the low zooms a `memory` source holds back for `low_zoom_debounce_ms` (only a change that has some: a layer whose `min_zoom` is above `low_zoom_max` doesn't);
+- is held while its source regenerates after a lost connection, or was let go by that catch-up (past its limit, or a held batch given up on): then until the catch-up that reads it from the database is done.
+
+It stops counting when its tiles are written (for an on-demand source: dropped), when its batch is given up on after its retries, when its source is removed, or when the process stops. A notification naming a layer no source has, or one that doesn't parse, never counts.
 
 ### Features
 
