@@ -58,6 +58,27 @@ pub async fn start_listener_until(
     outputs: UpdateOutputs,
     stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
+    start_listener_with(config, registry, outputs, stop, ListenTiming::default()).await
+}
+
+/// [`start_listener`] with its connection's timing changed, for tests.
+#[cfg(test)]
+pub(crate) async fn start_listener_timed(
+    config: Arc<AppConfig>,
+    registry: Arc<Registry>,
+    outputs: UpdateOutputs,
+    timing: ListenTiming,
+) -> Result<()> {
+    start_listener_with(config, registry, outputs, None, timing).await
+}
+
+async fn start_listener_with(
+    config: Arc<AppConfig>,
+    registry: Arc<Registry>,
+    outputs: UpdateOutputs,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
+    timing: ListenTiming,
+) -> Result<()> {
     let listen_db = match &config.updates.listen_database {
         Some(db) => db
             .resolve(&config.database)
@@ -74,7 +95,7 @@ pub async fn start_listener_until(
     );
     let mut stop = stop;
     tokio::select! {
-        result = listen(&listen_db, &registry, &workers) => result,
+        result = listen(&listen_db, &registry, &workers, timing) => result,
         _ = stopped(&mut stop) => {
             workers.finish().await;
             Ok(())
@@ -96,10 +117,36 @@ fn is_stopped(stop: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
     stop.as_ref().is_some_and(|rx| *rx.borrow())
 }
 
+/// How long the LISTEN connection may take to connect (TCP, TLS, startup and
+/// authentication) before the attempt fails and is retried with backoff.
+const LISTEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A LISTEN connection that stayed up this long starts the reconnect backoff
+/// over: its loss is retried after 2 s again, not after the delay the losses
+/// before it had grown to.
+const LISTEN_STABLE: Duration = Duration::from_secs(60);
+
+/// [`LISTEN_CONNECT_TIMEOUT`] and [`LISTEN_STABLE`] (shorter in tests).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListenTiming {
+    pub connect_timeout: Duration,
+    pub stable: Duration,
+}
+
+impl Default for ListenTiming {
+    fn default() -> Self {
+        Self {
+            connect_timeout: LISTEN_CONNECT_TIMEOUT,
+            stable: LISTEN_STABLE,
+        }
+    }
+}
+
 async fn listen(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
     workers: &Workers,
+    timing: ListenTiming,
 ) -> Result<()> {
     let mut retry_count: u32 = 0;
     let max_retry_delay_secs: u64 = 60;
@@ -109,15 +156,30 @@ async fn listen(
         // was written meanwhile was announced to nobody: PostgreSQL doesn't
         // keep notifications for a listener that isn't connected.
         let catch_up = retry_count > 0;
+        let mut connected_at = None;
         // The listener only stops when the connection is gone. A real shutdown
         // aborts this task instead, so neither outcome here means "we are done":
         // returning would end the process, taking the HTTP tile server with it.
-        let reason = match run_listener(listen_db, registry, workers, catch_up).await {
+        let reason = match run_listener(
+            listen_db,
+            registry,
+            workers,
+            catch_up,
+            timing.connect_timeout,
+            &mut connected_at,
+        )
+        .await
+        {
             Ok(()) => "listener stopped without an error".to_string(),
             Err(e) => format!("{:#}", e),
         };
         registry.listener.set_connected(false);
 
+        // Up for a while: this loss starts the backoff over (and still
+        // catches up, as `retry_count` is 1 again).
+        if connected_at.is_some_and(|at: Instant| at.elapsed() >= timing.stable) {
+            retry_count = 0;
+        }
         retry_count += 1;
         metrics().listener_reconnects.get().inc();
         let delay_secs = (2u64.pow(retry_count.min(6))).min(max_retry_delay_secs);
@@ -171,20 +233,26 @@ async fn fill_batch<T>(
 /// LISTEN on every source's channel and dispatch notifications until the
 /// connection is lost. With `catch_up`, once LISTEN is in place every source
 /// is brought up to date, for the notifications missed while no connection
-/// listened.
+/// listened; without it (the first connection), the on-demand sources that
+/// rendered tiles before it are. `connected_at` is set once LISTEN is in place.
 async fn run_listener(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
     workers: &Workers,
     catch_up: bool,
+    connect_timeout: Duration,
+    connected_at: &mut Option<Instant>,
 ) -> Result<()> {
     let tls = crate::pgtls::make_tls_connector(listen_db)?;
-    let (client, mut connection) = listen_db.pg_config().connect(tls).await.with_context(|| {
-        format!(
-            "Failed to connect for LISTEN/NOTIFY (sslmode={})",
-            listen_db.sslmode.as_str()
-        )
-    })?;
+    let (client, mut connection) =
+        connect_within(connect_timeout, listen_db.pg_config().connect(tls))
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to connect for LISTEN/NOTIFY (sslmode={})",
+                    listen_db.sslmode.as_str()
+                )
+            })?;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<tokio_postgres::Notification>();
 
@@ -217,6 +285,7 @@ async fn run_listener(
     let mut listening = BTreeSet::new();
     sync_channels(&client, registry, &mut listening).await?;
     registry.listener.set_connected(true);
+    *connected_at = Some(Instant::now());
     if catch_up {
         // In this order: with LISTEN in place first, a change committed from
         // here on is announced, and its notification reaches the source's
@@ -226,7 +295,7 @@ async fn run_listener(
         workers.prune(registry);
         workers.catch_up(registry, &listening);
     } else {
-        workers.catch_up_unfinished(registry, &listening);
+        workers.catch_up_unfinished(registry, &listening).await;
     }
 
     loop {
@@ -243,6 +312,22 @@ async fn run_listener(
                 workers.prune(registry);
             }
         }
+    }
+}
+
+/// `connect`, failed once `limit` has passed: a server that never answers
+/// (a dropped SYN, a stalled proxy) would otherwise hold the first attempt
+/// until the OS gives up, with nothing listening and nothing caught up.
+async fn connect_within<T, E>(
+    limit: Duration,
+    connect: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match tokio::time::timeout(limit, connect).await {
+        Ok(result) => Ok(result?),
+        Err(_) => anyhow::bail!("timed out after {}s", limit.as_secs_f64()),
     }
 }
 
@@ -284,6 +369,13 @@ async fn sync_channels(
     *listening = wanted;
     registry.listener.set_channels(listening);
     Ok(())
+}
+
+/// Whether an on-demand source has tiles stored, or a pre-build: at the
+/// first connection, they were drawn before anything listened. One that
+/// can't be read is taken to have some.
+async fn rendered_unheard(source: &LiveSource) -> bool {
+    source.build_status().is_some() || source.store.lock().await.has_tiles().unwrap_or(true)
 }
 
 /// Applies each source's updates in a task of its own, debounced per source.
@@ -395,16 +487,27 @@ impl Workers {
 
     /// At the first connection: catch up the sources on a channel in
     /// `listening` that a stopped process left catching up
-    /// ([`pending_marker`]).
-    fn catch_up_unfinished(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
+    /// ([`pending_marker`]), and the on-demand sources that rendered tiles
+    /// (or started a pre-build) before it, while nothing listened: a change
+    /// committed meanwhile was announced to nobody.
+    async fn catch_up_unfinished(&self, registry: &Arc<Registry>, listening: &BTreeSet<String>) {
         for source in registry.list() {
+            if !listening.contains(&source.channel) {
+                continue;
+            }
             if source.origin == Origin::Config
-                && listening.contains(&source.channel)
                 && std::path::Path::new(&pending_marker(&source.config)).exists()
             {
                 info!(
                     "Source '{}': an earlier run stopped before catching it up after a lost \
                      connection; catching up now",
+                    source.name()
+                );
+                self.send(registry, source.name(), Job::CatchUp);
+            } else if source.config.renders_on_demand() && rendered_unheard(&source).await {
+                info!(
+                    "Source '{}': tiles were rendered before the listener first connected; \
+                     dropping them",
                     source.name()
                 );
                 self.send(registry, source.name(), Job::CatchUp);
@@ -2487,6 +2590,47 @@ mod tests {
         let (now, later) = split_low_zooms(&areas, None);
         assert_eq!(zooms(&now), [(0, 14), (2, 3), (6, 10)]);
         assert!(later.is_empty());
+    }
+
+    /// A LISTEN connect the server never answers (a stalled proxy, a lost
+    /// SYN) fails once its timeout has passed, so the attempt is retried
+    /// with backoff and the next connection catches up.
+    #[tokio::test]
+    async fn a_listen_connect_that_hangs_times_out() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        // Accepts, and never says a word.
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = server.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let mut config = crate::admin::tests::offline_config();
+        config.database.host = "127.0.0.1".into();
+        config.database.port = port;
+        config.database.sslmode = crate::config::SslMode::Disable;
+        let config = Arc::new(config);
+        let registry = Arc::new(Registry::new());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let workers = Workers::new(config.clone(), reader, UpdateOutputs::default(), None);
+        let mut connected_at = None;
+        let attempt = run_listener(
+            &config.database,
+            &registry,
+            &workers,
+            false,
+            Duration::from_millis(200),
+            &mut connected_at,
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), attempt)
+            .await
+            .expect("the connect never gave up");
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("timed out after 0.2s"), "{error}");
+        assert!(connected_at.is_none());
+        assert!(!registry.listener.is_connected());
+        held.abort();
     }
 
     // --- catch-ups ---

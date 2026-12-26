@@ -1677,6 +1677,7 @@ const ADMIN_ONLY: &str = "[admin]\nbind = \"127.0.0.1:0\"\ncache_dir = \"{dir}/a
 struct Dynamic {
     h: crate::admin::tests::Harness,
     rx: EventRx,
+    bus: crate::events::EventSender,
     listener: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -1698,18 +1699,42 @@ impl Dynamic {
     }
 
     fn with_harness(h: crate::admin::tests::Harness) -> Self {
+        let mut d = Self::unheard(h);
+        d.listen();
+        d
+    }
+
+    /// The admin API and tile server, with nothing listening until
+    /// [`Dynamic::listen`].
+    fn unheard(h: crate::admin::tests::Harness) -> Self {
         let bus = create_event_bus();
         let rx = bus.subscribe();
-        let listener = tokio::spawn(start_listener(
-            h.config.clone(),
-            h.registry.clone(),
+        let listener = tokio::spawn(async { Ok(()) });
+        Self {
+            h,
+            rx,
+            bus,
+            listener,
+        }
+    }
+
+    /// Start the listener.
+    fn listen(&mut self) {
+        self.listen_timed(crate::updater::ListenTiming::default());
+    }
+
+    fn listen_timed(&mut self, timing: crate::updater::ListenTiming) {
+        self.listener.abort();
+        self.listener = tokio::spawn(crate::updater::start_listener_timed(
+            self.h.config.clone(),
+            self.h.registry.clone(),
             UpdateOutputs {
-                event_tx: Some(bus),
-                cache: Some(h.cache.clone()),
+                event_tx: Some(self.bus.clone()),
+                cache: Some(self.h.cache.clone()),
                 ..Default::default()
             },
+            timing,
         ));
-        Self { h, rx, listener }
     }
 
     /// Wait until the listener LISTENs on exactly `channels`.
@@ -5697,6 +5722,131 @@ async fn on_demand_sources_catch_up_after_the_listener_reconnects() {
 
     drop(d);
     db.exec("DROP SCHEMA it_rc_od CASCADE").await;
+}
+
+/// Tiles an on-demand source rendered before the listener first connected
+/// (nothing listened yet, and no attempt failed) are dropped once it LISTENs:
+/// a row changed meanwhile is drawn as it is now, from the store and the tile
+/// cache. A source that rendered nothing has nothing to drop.
+#[tokio::test]
+async fn tiles_rendered_before_the_first_connection_are_dropped() {
+    let Some(db) = TestDb::new(
+        "it_fc",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_fc_a');",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    for id in ["fc-parks", "fc-quiet"] {
+        let (status, body) =
+            d.h.put(
+                id,
+                on_demand_source(
+                    "it_fc",
+                    &[("parks", "parks")],
+                    serde_json::json!({ "channel": "it_fc_a" }),
+                ),
+            )
+            .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    }
+    // Rendered, stored and cached before anything listens; then a rename
+    // nobody hears.
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Luxembourg");
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Luxembourg");
+
+    d.listen();
+    d.listening(&["it_fc_a"]).await;
+    caught_up(&mut d.rx, &["fc-parks"]).await;
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Jardin");
+    let dropped = |id: &str| {
+        crate::metrics::metrics()
+            .reconnect_refreshes
+            .with(&[id, "dropped"])
+            .get()
+    };
+    assert_eq!(dropped("fc-parks"), 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(dropped("fc-quiet"), 0, "it rendered nothing");
+
+    // Heard from here on
+    db.exec("UPDATE parks SET name = 'Jardin 2' WHERE id = 1")
+        .await;
+    next_update(&mut d.rx, "fc-parks").await;
+    assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Jardin 2");
+
+    drop(d);
+    db.exec("DROP SCHEMA it_fc CASCADE").await;
+}
+
+/// A LISTEN connection that stayed up for a while starts the reconnect
+/// backoff over: lost again and again, each time after it had been up that
+/// long, it is back within the first delay (2 s) every time, not after 2, 4,
+/// then 8 s.
+#[tokio::test]
+async fn the_reconnect_backoff_starts_over_after_a_stable_connection() {
+    let Some(db) = TestDb::new(
+        "it_bo",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {park});",
+            park = square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::unheard(crate::admin::tests::Harness::new(db.config.clone()));
+    let (status, body) =
+        d.h.put(
+            "bo-parks",
+            on_demand_source(
+                "it_bo",
+                &[("parks", "parks")],
+                serde_json::json!({ "channel": "it_bo_a" }),
+            ),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let stable = Duration::from_millis(500);
+    d.listen_timed(crate::updater::ListenTiming {
+        stable,
+        ..Default::default()
+    });
+    for n in 1..=3 {
+        d.listening(&["it_bo_a"]).await;
+        tokio::time::sleep(stable + Duration::from_millis(200)).await;
+        kill_listener(&db, &d.h.registry, "it_bo_a").await;
+        let lost = std::time::Instant::now();
+        while !d.h.registry.listener.is_connected() {
+            assert!(
+                lost.elapsed() < Duration::from_secs(20),
+                "loss {n}: never back"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let took = lost.elapsed();
+        assert!(
+            took < Duration::from_millis(3500),
+            "loss {n}: back after {took:?}, not within the first delay"
+        );
+    }
+
+    drop(d);
+    db.exec("DROP SCHEMA it_bo CASCADE").await;
 }
 
 /// A generated source is regenerated after the listener reconnects, served
