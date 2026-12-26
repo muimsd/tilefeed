@@ -313,11 +313,29 @@ async fn export_all_layers(
 }
 
 /// Clean up temp files
-async fn cleanup_temp(geojson_files: &[ExportedLayer], temp_dir: &std::path::Path) {
-    for layer in geojson_files {
-        let _ = tokio::fs::remove_file(&layer.path).await;
+/// A directory of its own for one generation's GeoJSON exports, removed
+/// with everything in it when dropped: after the generation, and also when
+/// it fails or is cancelled. Two generations of one source running at once
+/// (a watched file's and a catch-up's) never share one.
+struct ExportDir(std::path::PathBuf);
+
+impl ExportDir {
+    async fn create(source: &str) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tilefeed-export-{source}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        tokio::fs::create_dir_all(&dir).await?;
+        Ok(Self(dir))
     }
-    let _ = tokio::fs::remove_dir(temp_dir).await;
+}
+
+impl Drop for ExportDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,13 +347,14 @@ pub(crate) async fn generate_with_tippecanoe(
     reader: &PostgisReader,
     tippecanoe_bin: Option<&str>,
 ) -> Result<()> {
-    let temp_dir = std::env::temp_dir().join(format!("tilefeed-export-{}", source.name));
-    tokio::fs::create_dir_all(&temp_dir).await?;
-
-    let geojson_files = export_all_layers(source, reader, &temp_dir, true).await?;
+    let temp_dir = ExportDir::create(&source.name).await?;
+    let geojson_files = export_all_layers(source, reader, &temp_dir.0, true).await?;
 
     let bin = tippecanoe_bin.unwrap_or("tippecanoe");
     let mut cmd = tokio::process::Command::new(bin);
+    // A generation dropped before it finishes (shutdown, a catch-up given
+    // up) must not leave Tippecanoe writing its output.
+    cmd.kill_on_drop(true);
     cmd.arg("-o").arg(&source.mbtiles_path);
     cmd.arg("--force");
     cmd.arg("--minimum-zoom").arg(source.min_zoom.to_string());
@@ -422,7 +441,6 @@ pub(crate) async fn generate_with_tippecanoe(
         source.name, source.mbtiles_path
     );
 
-    cleanup_temp(&geojson_files, &temp_dir).await;
     Ok(())
 }
 
@@ -435,10 +453,8 @@ async fn generate_with_gdal(
     reader: &PostgisReader,
     ogr2ogr_bin: Option<&str>,
 ) -> Result<()> {
-    let temp_dir = std::env::temp_dir().join(format!("tilefeed-export-{}", source.name));
-    tokio::fs::create_dir_all(&temp_dir).await?;
-
-    let geojson_files = export_all_layers(source, reader, &temp_dir, false).await?;
+    let temp_dir = ExportDir::create(&source.name).await?;
+    let geojson_files = export_all_layers(source, reader, &temp_dir.0, false).await?;
 
     // GDAL's ogr2ogr can write MBTiles directly from GeoJSON inputs
     // We merge all layers into a single MBTiles using ogr2ogr
@@ -451,6 +467,7 @@ async fn generate_with_gdal(
         let layer_name = &exported.name;
         let bin = ogr2ogr_bin.unwrap_or("ogr2ogr");
         let mut cmd = tokio::process::Command::new(bin);
+        cmd.kill_on_drop(true);
 
         if i == 0 {
             // First layer: create the MBTiles
@@ -502,7 +519,6 @@ async fn generate_with_gdal(
         source.name, source.mbtiles_path
     );
 
-    cleanup_temp(&geojson_files, &temp_dir).await;
     Ok(())
 }
 

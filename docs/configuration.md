@@ -216,16 +216,22 @@ up to date, since nothing says what changed in the gap:
   Tiles render afresh on their next request. A running
   [pre-build](memory-backend.md) writes nothing more and starts over.
 - **Sources tilefeed generates** (the config file's) are generated again with
-  their own backend into `<mbtiles_path>.catchup`, in the background, and
-  swapped into the open file in one transaction, as a
+  their own backend into a scratch file beside the MBTiles
+  (`<mbtiles_path>.catchup-<pid>-<n>`, one per run, removed after it), in the
+  background, and swapped into the open file in one transaction, as a
   [`watch_files`](#watching-source-files) change does. Tiles are served from the
   current file meanwhile, and notifications keep being applied to it; once the
-  new tiles are in, those notifications are applied again over them, so a
-  change made during the regeneration is never lost to it. One source
-  regenerates at a time (`memory` and `auto` builds also wait for `[memory]`'s
-  slots and budget). A regeneration that fails is retried with backoff, and
-  after 3 failures (Tippecanoe missing under `serve --skip-generate`, say) the
-  source is redrawn as below instead.
+  new tiles are in, those notifications (each row and old place once) are
+  applied again over them, so a change made during the regeneration is never
+  lost to it. One source regenerates at a time (`memory` and `auto` builds also
+  wait for `[memory]`'s slots and budget). Nothing is swapped in if a
+  `watch_files` regeneration replaced the file meanwhile (the source is
+  regenerated again, since that one may predate the outage), or if more than
+  10,000 distinct rows changed during the regeneration (too many to apply
+  again: the served file keeps them, and the regeneration counts as failed).
+  A regeneration that fails is retried with backoff, and after 3 failures
+  (Tippecanoe missing under `serve --skip-generate`, say) the source is
+  redrawn as below instead.
 - **Admin sources serving a file** (which tilefeed never generates) have every
   stored tile rendered again through the incremental update path, 64 at a time
   with updates applied in between. A row added during the gap where the file

@@ -5756,7 +5756,10 @@ table = "parks"
         );
     }
     assert!(
-        !db.dir.join("out.mbtiles.catchup").exists(),
+        !std::fs::read_dir(&db.dir).unwrap().flatten().any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with("out.mbtiles.catchup")),
         "scratch file left"
     );
     assert!(
@@ -5910,4 +5913,102 @@ async fn admin_file_sources_redraw_after_the_listener_reconnects() {
     );
     drop(d);
     db.exec("DROP SCHEMA it_rc_file CASCADE").await;
+}
+
+/// A generation dropped while Tippecanoe runs (shutdown, a catch-up given
+/// up) kills it and removes its GeoJSON exports, so nothing goes on
+/// writing its output after it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dropped_generation_kills_tippecanoe_and_removes_its_exports() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(db) = TestDb::new(
+        "it_kill_gen",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_kill_gen"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+generation_backend = "tippecanoe"
+
+[[sources.layers]]
+name = "it_kg_parks"
+schema = "it_kill_gen"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    // Stands in for a long Tippecanoe run: records its pid, then waits.
+    let pid_file = db.dir.join("pid");
+    let script = db.dir.join("fake-tippecanoe");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 60\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // This process's: an earlier run may have left its own.
+    let prefix = format!("tilefeed-export-it_kill_gen-{}-", std::process::id());
+    let exports = || {
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    };
+
+    let reader = db.reader().await;
+    let source = db.config.sources[0].clone();
+    let bin = script.to_string_lossy().to_string();
+    let generation =
+        tokio::spawn(async move { generate_source(&source, &reader, Some(&bin), None).await });
+    let mut pid = String::new();
+    for _ in 0..400 {
+        if let Ok(read) = std::fs::read_to_string(&pid_file) {
+            pid = read.trim().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!pid.is_empty(), "the fake tippecanoe never started");
+    assert_eq!(exports(), 1, "exported while it runs");
+
+    generation.abort();
+    let _ = generation.await;
+    let running = || {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // Gone, or a zombie not reaped yet
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    for _ in 0..200 {
+        if !running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let left = running();
+    if left {
+        let _ = std::process::Command::new("kill").arg(&pid).status();
+    }
+    assert!(
+        !left,
+        "tippecanoe {pid} kept running after its generation was dropped"
+    );
+    assert_eq!(exports(), 0, "exports left behind");
 }
