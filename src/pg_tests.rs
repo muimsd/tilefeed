@@ -8143,7 +8143,24 @@ fn stored_names_by_zoom(store: &MbtilesStore, layer: &str, max: u8) -> NamesByZo
 /// on PATH), which keeps every point, what a fresh GDAL run draws.
 #[tokio::test]
 async fn updates_keep_the_low_zooms_of_a_small_source() {
-    const LAYER: &str = "it_lz_pts";
+    low_zooms_through_updates("it_lowzoom", "it_lz_pts", "int", |i| i.to_string()).await;
+}
+
+/// [`updates_keep_the_low_zooms_of_a_small_source`] with uuid ids.
+#[tokio::test]
+async fn updates_keep_the_low_zooms_of_a_small_source_of_uuids() {
+    low_zooms_through_updates("it_lowzoom_uuid", "it_lzu_pts", "uuid", |i| {
+        format!("md5('{i}')::uuid")
+    })
+    .await;
+}
+
+async fn low_zooms_through_updates(
+    schema: &str,
+    layer: &str,
+    id_type: &str,
+    id: fn(u32) -> String,
+) {
     if !tippecanoe_available() {
         return;
     }
@@ -8159,32 +8176,37 @@ async fn updates_keep_the_low_zooms_of_a_small_source() {
         sources.push_str(&format!(
             r#"
 [[sources]]
-name = "it_lz_{backend}"
+name = "{schema}_{backend}"
 mbtiles_path = "{{dir}}/{backend}.mbtiles"
 min_zoom = 0
 max_zoom = 14
 generation_backend = "{backend}"
 
 [[sources.layers]]
-name = "{LAYER}"
-schema = "it_lowzoom"
+name = "{layer}"
+schema = "{schema}"
 table = "pts"
 properties = ["name"]
 "#
         ));
     }
     let Some(db) = TestDb::new_with_updates(
-        "it_lowzoom",
+        schema,
         &format!(
-            "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
-             INSERT INTO pts VALUES (1, 'nyc', {}), (2, 'paris', {}), (3, 'tokyo', {}),
-                 (4, 'rio', {}), (5, 'sydney', {});
+            "CREATE TABLE pts (id {id_type} PRIMARY KEY, name text, geom geometry(Point, 4326));
+             INSERT INTO pts VALUES ({}, 'nyc', {}), ({}, 'paris', {}), ({}, 'tokyo', {}),
+                 ({}, 'rio', {}), ({}, 'sydney', {});
              CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON pts
-                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('{LAYER}');",
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('{layer}');",
+            id(1),
             point(NYC),
+            id(2),
             point(PARIS),
+            id(3),
             point(TOKYO),
+            id(4),
             point(RIO),
+            id(5),
             point(SYDNEY),
         ),
         &sources,
@@ -8217,7 +8239,7 @@ properties = ["name"]
                 generate_source(&source, &reader, None, None).await.unwrap();
                 want.push(stored_names_by_zoom(
                     &MbtilesStore::open(&source.mbtiles_path).unwrap(),
-                    LAYER,
+                    layer,
                     14,
                 ));
             }
@@ -8268,7 +8290,7 @@ properties = ["name"]
         let mut all = Vec::new();
         for (backend, store) in backends.iter().zip(&stores) {
             if *backend != "on_demand" {
-                all.push(stored_names_by_zoom(&*store.lock().await, LAYER, 14));
+                all.push(stored_names_by_zoom(&*store.lock().await, layer, 14));
             }
         }
         let mut tiles = BTreeSet::new();
@@ -8288,7 +8310,7 @@ properties = ["name"]
         }
         all.insert(
             3,
-            names_by_zoom(rendered.iter().map(|(z, d)| (*z, d.as_deref())), LAYER),
+            names_by_zoom(rendered.iter().map(|(z, d)| (*z, d.as_deref())), layer),
         );
         all
     };
@@ -8316,11 +8338,17 @@ properties = ["name"]
     matches("freshly generated", first.clone()).await;
 
     // An edit that changes nothing drawn: NYC's tiles are redrawn as they were.
-    first_update(db, &mut rx, "UPDATE pts SET name = 'nyc' WHERE id = 1").await;
+    first_update(
+        db,
+        &mut rx,
+        "UPDATE pts SET name = 'nyc' WHERE name = 'nyc'",
+    )
+    .await;
     matches("after redrawing nyc", first.clone()).await;
 
     db.exec(&format!(
-        "INSERT INTO pts VALUES (6, 'auckland', {})",
+        "INSERT INTO pts VALUES ({}, 'auckland', {})",
+        id(6),
         point(AUCKLAND)
     ))
     .await;
@@ -8329,14 +8357,14 @@ properties = ["name"]
     matches("after inserting auckland", want).await;
 
     // NYC is zoom 0's point; once it's gone another takes its place.
-    db.exec("DELETE FROM pts WHERE id = 1").await;
+    db.exec("DELETE FROM pts WHERE name = 'nyc'").await;
     let want = fresh().await;
     assert!(!want[0][&0].contains("nyc") && !want[0][&0].is_empty());
     matches("after deleting nyc", want).await;
 
     // Rio moves next to Sydney.
     db.exec(&format!(
-        "UPDATE pts SET geom = {} WHERE id = 4",
+        "UPDATE pts SET geom = {} WHERE name = 'rio'",
         point(BY_SYDNEY)
     ))
     .await;
