@@ -10056,7 +10056,7 @@ generation_backend = "native"
                 // they come, and a sample of the others (a walk takes
                 // milliseconds, whatever the tile).
                 sampled[filtered] += 1;
-                if in_tile.len() <= WALK_ABOVE as usize && sampled[filtered] % 8 != 1 {
+                if in_tile.len() < WALK_ABOVE as usize && sampled[filtered] % 8 != 1 {
                     checked += 1;
                     continue;
                 }
@@ -10077,7 +10077,7 @@ generation_backend = "native"
                         "{tile:?} 3857"
                     );
                 }
-                if in_tile.len() > WALK_ABOVE as usize {
+                if in_tile.len() >= WALK_ABOVE as usize {
                     walked += 1;
                 }
                 checked += 1;
@@ -10235,7 +10235,7 @@ table = "bare"
     assert!(found > 50, "{found} first points");
 }
 
-/// A tile of more than [`crate::postgis::WALK_ABOVE`] rows walks, in the
+/// A tile of [`crate::postgis::WALK_ABOVE`] rows or more walks, in the
 /// native query and in a memory per-tile load: the layer's filter, which
 /// counts its calls, runs about once per row (the query's own pass), not
 /// twice as when the first point is scanned. And under a parallel plan,

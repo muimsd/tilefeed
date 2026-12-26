@@ -720,6 +720,19 @@ above it every feature is kept, unchanged.
   the first lying in the tile. So a tile with points always draws one, and a source
   of a handful of points shows them at every zoom much as Tippecanoe draws them:
   each alone in its tile from the zoom where they part.
+
+  Finding it costs a pass over the tile's points, about 1.7 µs a point, which at
+  zoom 0 of a large layer is seconds. So a tile of 2,048 rows or more (counted
+  by the geometry column's spatial index, before the layer's `filter`) walks the
+  quadtree instead: from the whole map down into the first quarter holding a
+  point, 31 times, each step a few index lookups, the same point in a few
+  milliseconds whatever the tile. The walk needs a table (not a view) whose
+  geometry column is in EPSG:4326 or 3857 and has a GiST or SP-GiST index of its
+  own; other layers, and label points, always take the pass. Its worst case is a
+  `filter` that rejects the points early in the quadkey order (west and north
+  first), where each step reads the rejected rows before it finds one: on a
+  million points with a filter keeping only those east of 170°, zoom 0 took 1.3
+  times as long as the pass.
 - Full generation, on-demand renders and incremental updates keep the same points,
   and a point kept at one zoom is kept at every deeper one. An edit changes which
   other points are kept only where it changes a tile's first point, in tiles that

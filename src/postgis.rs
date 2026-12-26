@@ -231,14 +231,17 @@ pub struct PostgisReader {
 /// looked up.
 type IndexCache = Arc<Mutex<HashMap<(String, String, String), (bool, Instant)>>>;
 
-/// A tile with more rows than this (counted by the column's index alone,
-/// before the layer's filter and the exact test) finds its first point by
-/// [walking](first_point_sql) the quadtree instead of scanning: the scan
-/// costs about 1.7 µs a row (the quadkey of each row, then a sort), the
-/// walk about 5 ms whatever the tile (up to 124 index probes). They cross at
-/// a few thousand rows; counting up to this costs under a millisecond.
-/// Measured on PostgreSQL 16, a million points: z0 1.7 s by scan, 6 ms by
-/// walk; z6 (240 points) 0.8 ms by scan, 4.5 ms by walk.
+/// A tile with at least this many rows (counted by the column's index
+/// alone: not the layer's filter, which may be costly, nor the exact test)
+/// finds its first point by [walking](first_point_sql) the quadtree instead
+/// of scanning. The scan costs about 1.1 µs a row (each row's quadkey, then
+/// a sort), the walk about 5 ms whatever the tile (31 steps of up to 4
+/// index probes), and counting about 0.5 µs a row up to this. So a tile
+/// just under it scans in about 4 ms and one just over walks in about 6:
+/// neither side of the line costs much, and twice the line would cost both
+/// twice as much to count. Measured on PostgreSQL 16 (JIT off), a million
+/// points, the whole tile query: z0 1.27 s scanning, 0.17 s walking (0.13 s
+/// without a first point); z3 (16,000 rows) 75 ms and 23 ms.
 pub(crate) const WALK_ABOVE: u32 = 2048;
 
 /// What a [walk](first_point_sql) needs of a point column with a spatial
@@ -279,7 +282,7 @@ impl PointWalk {
         }
     }
 
-    /// SQL: whether the tile `$1..$4` has more than [`PointWalk::above`] rows
+    /// SQL: whether the tile `$1..$4` has [`PointWalk::above`] rows or more,
     /// by the index alone.
     fn big_tile_sql(&self) -> String {
         format!(
@@ -400,15 +403,18 @@ pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
 /// polygon).
 ///
 /// With `walk` (a point column with a spatial index, and not `within`), a
-/// tile of more than [`WALK_ABOVE`] rows walks the quadtree instead of
+/// tile of [`WALK_ABOVE`] rows or more walks the quadtree instead of
 /// scanning: from the world down 31 levels, into the first child (in quadkey
 /// order) holding a row, each child asked by an `EXISTS` the index answers,
 /// then the lowest position in the cell reached. The same point as the scan,
-/// in milliseconds for any tile. Its worst case is a tile whose rows the
-/// layer's filter (or the point test, in a layer mixing points with other
-/// geometries) rejects early in quadkey order: each probe reads them before
-/// it finds a row, about one scan of the tile at worst on clustered data,
-/// more in a pathological layout.
+/// in milliseconds for any tile. Its worst case is a layer filter (or the
+/// point test, in a layer mixing points with other geometries) that rejects
+/// the rows early in quadkey order: a probe reads every rejected row of its
+/// cell before it finds one that passes, or finds none. A row is read at
+/// most once per level, and in practice about once: on a million points
+/// with a filter keeping only those east of 170°, the z0 tile took 440 ms
+/// walking and 330 ms scanning. A filter keeping one row in a thousand,
+/// spread out, walks in 94 ms (322 ms scanning).
 pub(crate) fn first_point_sql(
     id_expr: &str,
     point: &str,
