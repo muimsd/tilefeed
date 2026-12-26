@@ -10092,8 +10092,8 @@ generation_backend = "native"
 /// The walk finds the scan's first point on and past the edges of Web
 /// Mercator's square, whose cells reach past it (the north row to the pole,
 /// the last column past 180°): points at ±180°, on the latitude limit and
-/// beyond it, near the poles, and in 3857 past ±180° (drawn wrapped). Each
-/// layer leaves out the points before its own, so each is someone's first.
+/// beyond it, near the poles, in 3857 past ±180° (drawn wrapped), and on
+/// cells' edges. Each point is found alone, and with the points after it.
 #[tokio::test]
 async fn the_walk_finds_first_points_at_the_edges_of_the_map() {
     let spots = [
@@ -10107,6 +10107,12 @@ async fn the_walk_finds_first_points_at_the_edges_of_the_map() {
         (-179.9999999, 85.06),
         (0.0, 0.0),
         (90.0, -45.0),
+        // Latitudes a hair north of their cells' envelopes, as rounding
+        // computes them: found only with the probes' margin.
+        (30.0, 7.814019999996977),
+        (-60.0, 50.05851122287741),
+        (120.0, -50.31692898749565),
+        (-100.0, 25.583294451771057),
     ];
     let rows: Vec<String> = spots
         .iter()
@@ -10122,9 +10128,11 @@ async fn the_walk_finds_first_points_at_the_edges_of_the_map() {
     let mut layers = String::new();
     for table in ["pts", "pts_3857"] {
         for k in 1..=n + 1 {
-            layers.push_str(&format!(
-                "\n[[sources.layers]]\nname = \"{table}_{k}\"\nschema = \"it_walk_edges\"\ntable = \"{table}\"\nproperties = []\nfilter = \"id >= {k}\"\n"
-            ));
+            for (name, op) in [("from", ">="), ("alone", "=")] {
+                layers.push_str(&format!(
+                    "\n[[sources.layers]]\nname = \"{table}_{name}_{k}\"\nschema = \"it_walk_edges\"\ntable = \"{table}\"\nproperties = []\nfilter = \"id {op} {k}\"\n"
+                ));
+            }
         }
     }
     let Some(db) = TestDb::new(
