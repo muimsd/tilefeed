@@ -7709,25 +7709,33 @@ impl Drop for OtherSession {
 /// as long as the guard returned.
 async fn as_other_session(db: &mut TestDb, schema: &str) -> OtherSession {
     let role = format!("tilefeed_test_{schema}_{}", std::process::id());
-    let password: String = db
-        .client
-        .query_one("SELECT md5(random()::text || clock_timestamp()::text)", &[])
-        .await
-        .unwrap()
-        .get(0);
-    // Left by a run that was killed: its password was as random.
+    // The server makes the password up and sets it: it never travels in a
+    // statement, only back to the connection settings.
     db.client
         .batch_execute(&format!(
-            "DO $$ BEGIN
+            "DO $$
+             DECLARE secret text := md5(random()::text || clock_timestamp()::text);
+             BEGIN
+                 -- Left by a run that was killed: its password was as random.
                  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
                      DROP OWNED BY {role};
                      DROP ROLE {role};
                  END IF;
-             END $$;
-             CREATE ROLE {role} LOGIN PASSWORD '{password}';"
+                 EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', '{role}', secret);
+                 PERFORM set_config('tilefeed_test.login', secret, false);
+             END $$;"
         ))
         .await
         .unwrap();
+    let login: String = db
+        .client
+        .query_one(
+            "SELECT current_setting('tilefeed_test.login'), set_config('tilefeed_test.login', '', false)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
     let guard = OtherSession {
         role: role.clone(),
         admin: db.config.database.clone(),
@@ -7746,7 +7754,7 @@ async fn as_other_session(db: &mut TestDb, schema: &str) -> OtherSession {
         .await
         .unwrap();
     db.config.database.user = role;
-    db.config.database.password = password;
+    db.config.database.password = login;
     // The role's settings are what its sessions run with.
     let reader = db.reader().await;
     let client = reader.client().await.unwrap();
