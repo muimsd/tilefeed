@@ -7397,3 +7397,183 @@ id_column = "nope"
         "{missing:?}"
     );
 }
+
+/// Only an id its column's type rejects is left out of an update's lookup:
+/// a data error the rows raise (a division by zero in the filter) fails
+/// the lookup, so the batch is retried rather than its tiles left stale.
+#[tokio::test]
+async fn id_lookup_fails_on_data_errors_that_are_not_ids() {
+    let a = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let b = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+    let Some(db) = TestDb::new(
+        "it_id_errors",
+        &format!(
+            "CREATE TABLE places (id uuid PRIMARY KEY, area float8, width float8,
+                geom geometry(Point, 4326));
+             INSERT INTO places VALUES ('{a}', 2, 1, ST_Point({p}, 4326)),
+                ('{b}', 2, 1, ST_Point({p}, 4326));",
+            p = format_args!("{}, {}", PARIS.0, PARIS.1)
+        ),
+        r#"
+[[sources]]
+name = "it_id_errors"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+
+[[sources.layers]]
+name = "it_ie_places"
+schema = "it_id_errors"
+table = "places"
+filter = "area / width > 1"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let layer = &db.config.sources[0].layers[0];
+    let lookup = |ids: &[&str]| {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        let reader = &reader;
+        async move { reader.get_feature_bounds(layer, &ids).await }
+    };
+    let keys = |found: HashMap<String, Vec<Bounds>>| found.into_keys().collect::<BTreeSet<_>>();
+    assert_eq!(
+        keys(lookup(&[a, b]).await.unwrap()),
+        BTreeSet::from([a.to_string(), b.to_string()])
+    );
+    db.exec(&format!("UPDATE places SET width = 0 WHERE id = '{b}'"))
+        .await;
+    for ids in [&[b][..], &[b, "not-a-uuid"], &[a, b]] {
+        let err = lookup(ids)
+            .await
+            .expect_err("a division by zero is no rejected id");
+        assert!(format!("{err:#}").contains("division by zero"), "{err:#}");
+    }
+    // A rejected id is still left out beside a row that is fine.
+    assert_eq!(
+        keys(lookup(&[a, "not-a-uuid"]).await.unwrap()),
+        BTreeSet::from([a.to_string()])
+    );
+}
+
+/// An id type whose name needs quoting is drawn by the memory and native
+/// encoders (generation and per-tile renders) and looked up by updates, and
+/// so is an id column whose name holds `"`. The config refuses such a name
+/// (`check_identifiers`), so the test sets it after loading: every id
+/// expression escapes the name as `quote_ident` does, as the memory
+/// loader always had.
+#[tokio::test]
+async fn quoted_id_columns_and_types_are_drawn_and_looked_up() {
+    let u = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let mut sources = String::new();
+    for backend in ["memory", "native"] {
+        sources.push_str(&format!(
+            r#"
+[[sources]]
+name = "it_quoted_ids_{backend}"
+mbtiles_path = "{{dir}}/{backend}.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "{backend}"
+
+[[sources.layers]]
+name = "it_qi_uuids"
+schema = "it_quoted_ids"
+table = "uuids"
+id_column = "my_id"
+properties = ["name"]
+
+[[sources.layers]]
+name = "it_qi_ints"
+schema = "it_quoted_ids"
+table = "ints"
+id_column = "my_id"
+properties = ["name"]
+
+[[sources.layers]]
+name = "it_qi_weird"
+schema = "it_quoted_ids"
+table = "weird"
+properties = ["name"]
+"#
+        ));
+    }
+    let Some(mut db) = TestDb::new(
+        "it_quoted_ids",
+        &format!(
+            r#"CREATE TABLE uuids ("my""id" uuid PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+               INSERT INTO uuids VALUES ('{u}', 'U', {sq});
+               CREATE TABLE ints ("my""id" int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+               INSERT INTO ints VALUES (7, 'I', {sq});
+               CREATE DOMAIN "we""ird" AS text;
+               CREATE TABLE weird (id "we""ird" PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+               INSERT INTO weird VALUES ('x', 'W', {sq});"#,
+            sq = square(PARIS.0, PARIS.1, 0.002)
+        ),
+        &sources,
+    )
+    .await
+    else {
+        return;
+    };
+    for source in &mut db.config.sources {
+        for layer in &mut source.layers[..2] {
+            layer.id_column = Some(r#"my"id"#.into());
+        }
+    }
+    let hash = |sql: &'static str| {
+        let db = &db;
+        async move {
+            let h: i64 = db.client.query_one(sql, &[]).await.unwrap().get(0);
+            h as u64
+        }
+    };
+    let hu =
+        hash(r#"SELECT hashtextextended("my""id"::text, 0) & 9007199254740991 FROM uuids"#).await;
+    let hw = hash("SELECT hashtextextended(id::text, 0) & 9007199254740991 FROM weird").await;
+    db.generate().await;
+    let reader = db.reader().await;
+    let want = [
+        ("it_qi_uuids", hu, "U"),
+        ("it_qi_ints", 7, "I"),
+        ("it_qi_weird", hw, "W"),
+    ];
+    for (i, source) in db.config.sources.iter().enumerate() {
+        for z in 10..=12 {
+            let t = tile_at(PARIS.0, PARIS.1, z);
+            let stored = db.store(i).get_tile(t.z, t.x, t.y).unwrap();
+            let rendered = render_tile(source, &reader, &t).await.unwrap();
+            for (layer, id, name) in want {
+                let want = BTreeSet::from([(id, name.to_string())]);
+                assert_eq!(
+                    ids_in(stored.as_deref(), layer),
+                    want,
+                    "{} z{z} {layer} generated",
+                    source.name
+                );
+                assert_eq!(
+                    ids_in(rendered.as_deref(), layer),
+                    want,
+                    "{} z{z} {layer} rendered",
+                    source.name
+                );
+            }
+        }
+    }
+    let layers = &db.config.sources[0].layers;
+    for (layer, id) in [(&layers[0], u), (&layers[1], "7"), (&layers[2], "x")] {
+        let found = reader
+            .get_feature_bounds(layer, &[id.to_string(), "zzz".to_string()])
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e:#}", layer.name));
+        assert_eq!(
+            found.into_keys().collect::<Vec<_>>(),
+            vec![id.to_string()],
+            "{}",
+            layer.name
+        );
+    }
+}

@@ -260,7 +260,7 @@ pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
 fn point_keep_sql(id_col: &str, geom_col: Option<&str>) -> String {
     let kept = format!(
         "COALESCE({} < $5::float8, true)",
-        point_keep_position_sql(&format!(r#""{id_col}""#))
+        point_keep_position_sql(&quote_ident(id_col))
     );
     match geom_col {
         Some(g) => {
@@ -268,6 +268,11 @@ fn point_keep_sql(id_col: &str, geom_col: Option<&str>) -> String {
         }
         None => format!(" AND {kept}"),
     }
+}
+
+/// `name` as a quoted SQL identifier, any `"` in it doubled.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The `ST_Envelope` of what an update must redraw for a row: its geometry
@@ -291,18 +296,20 @@ fn update_bounds_geom(layer: &LayerConfig, geom_col: &str) -> String {
 pub(crate) fn feature_bounds_sql(layer: &LayerConfig, kind: &IdKind) -> String {
     let schema = layer.schema.as_deref().unwrap_or("public");
     let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
-    let id_col = layer.id_column.as_deref().unwrap_or("id");
+    // Quoted, `"` doubled: an id column like `my"id` (geometry and table
+    // names are written as they always were).
+    let id = quote_ident(layer.id_column.as_deref().unwrap_or("id"));
     let bounds_geom = update_bounds_geom(layer, geom_col);
     let mut query = match kind {
         IdKind::Integer | IdKind::IntegerDomain => format!(
             r#"SELECT
-                "{id_col}"::bigint as feature_id,
+                {id}::bigint as feature_id,
                 ST_XMin({bounds_geom}) as xmin,
                 ST_YMin({bounds_geom}) as ymin,
                 ST_XMax({bounds_geom}) as xmax,
                 ST_YMax({bounds_geom}) as ymax
             FROM "{schema}"."{table}"
-            WHERE "{id_col}" = ANY($1::bigint[]) AND "{geom_col}" IS NOT NULL"#,
+            WHERE {id} = ANY($1::bigint[]) AND "{geom_col}" IS NOT NULL"#,
             table = layer.table,
         ),
         IdKind::Hashed { type_name } => format!(
@@ -314,7 +321,7 @@ pub(crate) fn feature_bounds_sql(layer: &LayerConfig, kind: &IdKind) -> String {
                 ST_YMax({bounds_geom}) as ymax
             FROM unnest($1::text[]) AS tilefeed_ids(tilefeed_key)
             JOIN "{schema}"."{table}"
-              ON "{id_col}" = tilefeed_ids.tilefeed_key::{type_name}
+              ON {id} = tilefeed_ids.tilefeed_key::{type_name}
             WHERE "{geom_col}" IS NOT NULL"#,
             table = layer.table,
         ),
@@ -330,17 +337,19 @@ pub(crate) fn feature_bounds_sql(layer: &LayerConfig, kind: &IdKind) -> String {
 fn feature_bounds_by_text_sql(layer: &LayerConfig) -> String {
     let schema = layer.schema.as_deref().unwrap_or("public");
     let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
-    let id_col = layer.id_column.as_deref().unwrap_or("id");
+    // Quoted, `"` doubled: an id column like `my"id` (geometry and table
+    // names are written as they always were).
+    let id = quote_ident(layer.id_column.as_deref().unwrap_or("id"));
     let bounds_geom = update_bounds_geom(layer, geom_col);
     let mut query = format!(
         r#"SELECT
-            "{id_col}"::text as feature_key,
+            {id}::text as feature_key,
             ST_XMin({bounds_geom}) as xmin,
             ST_YMin({bounds_geom}) as ymin,
             ST_XMax({bounds_geom}) as xmax,
             ST_YMax({bounds_geom}) as ymax
         FROM "{schema}"."{table}"
-        WHERE "{id_col}"::text = ANY($1::text[]) AND "{geom_col}" IS NOT NULL"#,
+        WHERE {id}::text = ANY($1::text[]) AND "{geom_col}" IS NOT NULL"#,
         table = layer.table,
     );
     if let Some(ref filter) = layer.filter {
@@ -530,7 +539,7 @@ impl PostgisReader {
     ) -> Result<String> {
         let id_col = layer.id_column.as_deref().unwrap_or("id");
         let kind = self.id_kind(client, layer).await?;
-        Ok(kind.select_sql(&format!("\"{}\"", id_col)))
+        Ok(kind.select_sql(&quote_ident(id_col)))
     }
 
     /// How a build of `source` draws ids: [`IdKind::scheme`] of each layer.
@@ -729,7 +738,7 @@ impl PostgisReader {
                     }
                 }
             }
-            IdKind::Hashed { .. } => {
+            IdKind::Hashed { ref type_name } => {
                 let query = feature_bounds_sql(layer, &kind);
                 let rows = match client.query(&query, &[&feature_ids]).await {
                     Ok(rows) => rows,
@@ -739,21 +748,32 @@ impl PostgisReader {
                         let query = feature_bounds_by_text_sql(layer);
                         client.query(&query, &[&feature_ids]).await?
                     }
-                    // An id the type rejects: look each up alone, leaving
-                    // out the ones rejected.
+                    // Perhaps an id the type rejects: cast each alone, and
+                    // look up again without the ones rejected. Only a cast
+                    // decides that: a data error the rows raise (a
+                    // division by zero in the filter) fails the batch, as
+                    // with any other column, so it is retried.
                     Err(e) if is_data_exception(&e) => {
-                        let mut rows = Vec::new();
+                        let cast = format!("SELECT $1::text::{type_name}");
+                        let mut fit = Vec::with_capacity(feature_ids.len());
                         for key in feature_ids {
-                            match client.query(&query, &[&vec![key]]).await {
-                                Ok(r) => rows.extend(r),
-                                Err(e) if is_data_exception(&e) => warn!(
-                                    "Layer '{}': notification id {key:?} doesn't fit its id column: {e}; ignored",
+                            match client.query(&cast, &[key]).await {
+                                Ok(_) => fit.push(key.as_str()),
+                                Err(c) if is_data_exception(&c) => warn!(
+                                    "Layer '{}': notification id {key:?} doesn't fit its id column: {c}; ignored",
                                     layer.name
                                 ),
-                                Err(e) => return Err(e.into()),
+                                Err(c) => return Err(c.into()),
                             }
                         }
-                        rows
+                        if fit.len() == feature_ids.len() {
+                            return Err(e.into());
+                        }
+                        if fit.is_empty() {
+                            Vec::new()
+                        } else {
+                            client.query(&query, &[&fit]).await?
+                        }
                     }
                     Err(e) => return Err(e.into()),
                 };

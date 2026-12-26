@@ -103,7 +103,7 @@ struct LayerQuery {
 }
 
 fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    crate::postgis::quote_ident(name)
 }
 
 async fn layer_query(
