@@ -6943,3 +6943,431 @@ async fn numeric_ids_are_drawn_and_updated() {
     .await;
     w.listener.abort();
 }
+
+/// The update lookup of tilefeed before ids of any type, verbatim: integer
+/// columns must keep it.
+fn integer_lookup_before(layer: &crate::config::LayerConfig) -> String {
+    let schema = layer.schema.as_deref().unwrap_or("public");
+    let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
+    let id_col = layer.id_column.as_deref().unwrap_or("id");
+
+    let geom_4326 = layer.col_4326(geom_col);
+
+    // Affected tiles must cover the label point too, which a
+    // label_point_column may place outside the geometry.
+    let bounds_geom = match layer.active_label_column() {
+        Some(label_col) => format!(
+            "ST_Envelope(ST_Collect({geom_4326}, {}))",
+            layer.to_4326(&format!(r#"COALESCE("{label_col}", "{geom_col}")"#))
+        ),
+        None => format!("ST_Envelope({geom_4326})"),
+    };
+    let mut query = format!(
+        r#"SELECT
+                "{id_col}"::bigint as feature_id,
+                ST_XMin({bounds_geom}) as xmin,
+                ST_YMin({bounds_geom}) as ymin,
+                ST_XMax({bounds_geom}) as xmax,
+                ST_YMax({bounds_geom}) as ymax
+            FROM "{schema}"."{table}"
+            WHERE "{id_col}" = ANY($1::bigint[]) AND "{geom_col}" IS NOT NULL"#,
+        table = layer.table,
+    );
+
+    if let Some(ref filter) = layer.filter {
+        query.push_str(&format!(" AND ({})", filter));
+    }
+    query
+}
+
+/// Integer ids are drawn and looked up exactly as before: the value is the
+/// MVT id (past 2⁵³ and negative ones too), the queries select the bare
+/// column, and updates use the same lookup.
+#[tokio::test]
+async fn integer_ids_keep_their_values_and_queries() {
+    use crate::postgis::IdKind;
+    let layer = "it_int_places";
+    let Some(db) = TestDb::new(
+        "it_int_ids",
+        &format!(
+            "{}
+             CREATE TABLE smalls (id smallint PRIMARY KEY, geom geometry(Point, 4326));
+             CREATE TABLE ints (id integer PRIMARY KEY, geom geometry(Point, 4326));
+             CREATE DOMAIN gid AS integer;
+             CREATE TABLE doms (id gid PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO doms VALUES (11, 'D', {});",
+            places_table("bigint", "PRIMARY KEY", layer),
+            square(RIO.0, RIO.1, 0.002)
+        ),
+        &format!(
+            "{}
+[[sources]]
+name = \"it_int_ids_kinds\"
+mbtiles_path = \"{{dir}}/kinds.mbtiles\"
+min_zoom = 10
+max_zoom = 12
+generation_backend = \"native\"
+
+[[sources.layers]]
+name = \"it_int_smalls\"
+schema = \"it_int_ids\"
+table = \"smalls\"
+
+[[sources.layers]]
+name = \"it_int_ints\"
+schema = \"it_int_ids\"
+table = \"ints\"
+
+[[sources.layers]]
+name = \"it_int_doms\"
+schema = \"it_int_ids\"
+table = \"doms\"
+properties = [\"name\"]
+",
+            three_sources("it_int_ids", layer, "")
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let client = reader.client().await.unwrap();
+    let source = &db.config.sources[0];
+    let places = &source.layers[0];
+    let kinds = &db.config.sources[3].layers;
+    for layer in [places, &kinds[0], &kinds[1]] {
+        assert_eq!(
+            reader.id_kind(&client, layer).await.unwrap(),
+            IdKind::Integer,
+            "{}",
+            layer.name
+        );
+        assert_eq!(
+            reader.feature_id_sql(&client, layer).await.unwrap(),
+            r#""id""#
+        );
+    }
+    assert_eq!(
+        reader.id_kind(&client, &kinds[2]).await.unwrap(),
+        IdKind::IntegerDomain
+    );
+    // The same lookup, also with a filter and a label column.
+    let mut variants = vec![places.clone()];
+    let mut filtered = places.clone();
+    filtered.filter = Some("name <> 'x'".into());
+    variants.push(filtered);
+    let mut labelled = places.clone();
+    labelled.generate_label_points = true;
+    labelled.label_point_column = Some("label".into());
+    variants.push(labelled);
+    for layer in &variants {
+        assert_eq!(
+            crate::postgis::feature_bounds_sql(layer, &IdKind::Integer),
+            integer_lookup_before(layer)
+        );
+    }
+    // Point thinning hashes the id as it did.
+    assert_eq!(
+        point_keep_position_sql(r#""id""#),
+        r#"(hashtextextended(("id")::text, 0) & 9007199254740991)::float8 / 9007199254740992"#
+    );
+
+    let big = 9_007_199_254_740_993i64; // 2⁵³ + 1: not a double
+    insert_place(&db, "bigint", Some("1"), "A", PARIS).await;
+    insert_place(&db, "bigint", Some(&big.to_string()), "B", TOKYO).await;
+    insert_place(&db, "bigint", Some("-5"), "C", NYC).await;
+    db.generate().await;
+    let mut w = Watched::start(&db).await;
+    w.expect(layer, PARIS, &[(1, "A")], "id 1").await;
+    w.expect(layer, TOKYO, &[(big as u64, "B")], "id past 2^53")
+        .await;
+    w.expect(layer, NYC, &[(-5i64 as u64, "C")], "negative id")
+        .await;
+    // A domain over an integer keeps its value too.
+    let t = tile_at(RIO.0, RIO.1, 12);
+    let rio = db.store(3).get_tile(t.z, t.x, t.y).unwrap();
+    assert_eq!(
+        ids_in(rio.as_deref(), "it_int_doms"),
+        BTreeSet::from([(11, "D".to_string())])
+    );
+
+    // Updates by NOTIFY, the id a JSON number.
+    let name = source.name.clone();
+    let mut listening = false;
+    for _ in 0..15 {
+        db.exec("UPDATE places SET name = name WHERE id = 1").await;
+        if tokio::time::timeout(Duration::from_secs(2), next_update(&mut w.rx, &name))
+            .await
+            .is_ok()
+        {
+            listening = true;
+            break;
+        }
+    }
+    assert!(listening, "no update reached '{name}'");
+    let bigger = big + 2;
+    insert_place(&db, "bigint", Some(&bigger.to_string()), "E", WEST).await;
+    w.expect(layer, WEST, &[(bigger as u64, "E")], "inserted past 2^53")
+        .await;
+    db.exec(&format!(
+        "UPDATE places SET name = 'B2', geom = {} WHERE id = {big}",
+        square(SYDNEY.0, SYDNEY.1, 0.002)
+    ))
+    .await;
+    w.expect(layer, SYDNEY, &[(big as u64, "B2")], "moved")
+        .await;
+    w.expect(layer, TOKYO, &[], "moved away").await;
+    db.exec("DELETE FROM places WHERE id = -5").await;
+    w.expect(layer, NYC, &[], "deleted").await;
+    w.listener.abort();
+}
+
+/// Lookups of ids an update can't find as they are: a type without `=`
+/// compares text, ids the column's type rejects are left out (alone or
+/// beside valid ones), and an integer column takes only integers.
+#[tokio::test]
+async fn feature_bounds_of_odd_ids() {
+    let Some(db) = TestDb::new(
+        "it_odd_ids",
+        &format!(
+            "CREATE TABLE jsons (id json, geom geometry(Point, 4326));
+             INSERT INTO jsons VALUES ('{{\"a\": 1}}', ST_Point({p}, 4326));
+             CREATE TABLE uuids (id uuid PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO uuids VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', ST_Point({p}, 4326));
+             CREATE TABLE ints (id int PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO ints VALUES (3, ST_Point({p}, 4326));",
+            p = format_args!("{}, {}", PARIS.0, PARIS.1)
+        ),
+        r#"
+[[sources]]
+name = "it_odd_ids"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+
+[[sources.layers]]
+name = "it_odd_jsons"
+schema = "it_odd_ids"
+table = "jsons"
+
+[[sources.layers]]
+name = "it_odd_uuids"
+schema = "it_odd_ids"
+table = "uuids"
+
+[[sources.layers]]
+name = "it_odd_ints"
+schema = "it_odd_ids"
+table = "ints"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let layers = &db.config.sources[0].layers;
+    let found = |layer: usize, ids: &[&str]| {
+        let reader = &reader;
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        async move {
+            let found = reader.get_feature_bounds(&layers[layer], &ids).await;
+            let found = found.unwrap_or_else(|e| panic!("{}: {e:#}", layers[layer].name));
+            for boxes in found.values() {
+                assert_eq!(boxes.len(), 1);
+                assert!((boxes[0].min_lon - PARIS.0).abs() < 1e-9);
+            }
+            found.into_keys().collect::<BTreeSet<_>>()
+        }
+    };
+    assert_eq!(
+        found(0, &[r#"{"a": 1}"#, "nope"]).await,
+        BTreeSet::from([r#"{"a": 1}"#.to_string()])
+    );
+    let a = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    assert_eq!(found(1, &["not-a-uuid"]).await, BTreeSet::new());
+    assert_eq!(
+        found(1, &[a, "zzz", &a.to_uppercase()]).await,
+        BTreeSet::from([a.to_string(), a.to_uppercase()])
+    );
+    assert_eq!(
+        found(2, &["3", "03", "x", "3.0", "4"]).await,
+        BTreeSet::from(["3".to_string(), "03".to_string()])
+    );
+}
+
+/// GeoJSON exports (Tippecanoe and GDAL generation) carry the hashed ids,
+/// and Tippecanoe's tiles keep them.
+#[tokio::test]
+async fn exports_and_tippecanoe_carry_hashed_ids() {
+    let layer = "it_tc_ids_places";
+    let Some(db) = TestDb::new(
+        "it_tc_ids",
+        &places_table("uuid", "PRIMARY KEY", layer),
+        &format!(
+            r#"
+[[sources]]
+name = "it_tc_ids"
+mbtiles_path = "{{dir}}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "tippecanoe"
+
+[[sources.layers]]
+name = "{layer}"
+schema = "it_tc_ids"
+table = "places"
+properties = ["name"]
+generate_label_points = true
+"#
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let a = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    insert_place(&db, "uuid", Some(a), "A", PARIS).await;
+    let ha = hashed_id(&db, "uuid", a).await;
+    let reader = db.reader().await;
+    let layer_config = &db.config.sources[0].layers[0];
+    let path = db.dir.join("export.geojson");
+    let path = path.to_str().unwrap();
+    let ids = |path: &str| {
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        json["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_u64().expect("a numeric id"))
+            .collect::<Vec<_>>()
+    };
+    reader
+        .export_layer_geojson(layer_config, path, None)
+        .await
+        .unwrap();
+    assert_eq!(ids(path), vec![ha]);
+    reader
+        .export_derived_layer_geojson(
+            layer_config,
+            DerivedGeomType::LabelPoint(layer_config.label_point_method),
+            path,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(path), vec![ha]);
+
+    if crate::generator::check_binary("tippecanoe", None).is_err() {
+        if std::env::var_os("TILEFEED_REQUIRE_TIPPECANOE").is_some() {
+            panic!("TILEFEED_REQUIRE_TIPPECANOE is set but tippecanoe is not on PATH");
+        }
+        eprintln!("skipped: tippecanoe not on PATH");
+        return;
+    }
+    db.generate().await;
+    let t = tile_at(PARIS.0, PARIS.1, 12);
+    let data = db.store(0).get_tile(t.z, t.x, t.y).unwrap();
+    assert_eq!(
+        ids_in(data.as_deref(), layer),
+        BTreeSet::from([(ha, "A".to_string())])
+    );
+    assert_eq!(
+        ids_in(data.as_deref(), &format!("{layer}_labels")),
+        BTreeSet::from([(ha, "A".to_string())])
+    );
+}
+
+/// `validate` takes an id column of any type, still reports a missing
+/// one, and reports a trigger whose notify function predates non-integer
+/// ids (it fails every write of such a row).
+#[tokio::test]
+async fn validate_takes_any_id_type_and_reports_an_old_notify_function() {
+    // The notify function as it was: the id kept in a BIGINT.
+    let old_function = r#"
+        CREATE FUNCTION old_notify() RETURNS trigger AS $$
+        DECLARE
+            feature_id BIGINT;
+        BEGIN
+            feature_id := NEW.id;
+            PERFORM pg_notify('it_validate_ids_unheard', feature_id::text);
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;"#;
+    let Some(db) = TestDb::new(
+        "it_validate_ids",
+        &format!(
+            "{old_function}
+             CREATE TABLE fresh (id uuid PRIMARY KEY, geom geometry(Point, 4326));
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON fresh
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_vi_fresh');
+             CREATE TABLE stale (id text, geom geometry(Point, 4326));
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON stale
+                FOR EACH ROW EXECUTE FUNCTION old_notify();
+             CREATE TABLE stale_ints (id int, geom geometry(Point, 4326));
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON stale_ints
+                FOR EACH ROW EXECUTE FUNCTION old_notify();"
+        ),
+        r#"
+[[sources]]
+name = "it_validate_ids"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+
+[[sources.layers]]
+name = "it_vi_fresh"
+schema = "it_validate_ids"
+table = "fresh"
+
+[[sources.layers]]
+name = "it_vi_stale"
+schema = "it_validate_ids"
+table = "stale"
+
+[[sources.layers]]
+name = "it_vi_stale_ints"
+schema = "it_validate_ids"
+table = "stale_ints"
+
+[[sources.layers]]
+name = "it_vi_missing"
+schema = "it_validate_ids"
+table = "fresh"
+id_column = "nope"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let layers = &db.config.sources[0].layers;
+    let issues = |i: usize| {
+        let reader = &reader;
+        async move { reader.validate_layer(&layers[i]).await.unwrap() }
+    };
+    assert_eq!(issues(0).await, Vec::<String>::new(), "uuid ids");
+    let stale = issues(1).await;
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(
+        stale[0].contains("only takes integer ids") && stale[0].contains("is text"),
+        "{stale:?}"
+    );
+    // Why: the old function fails the write itself.
+    let write = db
+        .client
+        .batch_execute("INSERT INTO stale VALUES ('abc', NULL)")
+        .await;
+    assert!(write.is_err(), "the old function took a text id");
+    // Integer ids never needed the new function.
+    assert_eq!(issues(2).await, Vec::<String>::new(), "integer ids");
+    let missing = issues(3).await;
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(
+        missing[0].contains(r#"ID column "nope" does not exist"#),
+        "{missing:?}"
+    );
+}
