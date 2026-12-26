@@ -982,6 +982,13 @@ impl Metrics {
     }
 }
 
+/// Held by every test that makes a tile request panic, for as long as it
+/// does: `tile_request_panics` is process-wide, and a test that counts its
+/// own panics exactly would otherwise count another test's too.
+#[cfg(test)]
+pub(crate) static REQUEST_PANICS_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 /// Process-wide metrics registry.
 pub fn metrics() -> &'static Metrics {
     static REGISTRY: OnceLock<Metrics> = OnceLock::new();

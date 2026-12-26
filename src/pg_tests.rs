@@ -4653,6 +4653,7 @@ table = "parks"
         }
     };
     let uri = format!("/it_panic/12/{}/{}.pbf", z12.x, z12.y);
+    let _panics = crate::metrics::REQUEST_PANICS_TEST_LOCK.lock().await;
     let before = m.tile_request_panics.get().get();
     assert_eq!(
         get(uri.clone()).await,

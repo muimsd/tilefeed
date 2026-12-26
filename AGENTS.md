@@ -42,6 +42,21 @@ cargo fmt -- --check
 cargo test
 ```
 
+## Releases
+
+A `v*` tag runs `.github/workflows/release.yml`. The Linux files are linked with
+cargo-zigbuild against glibc 2.28 (`GLIBC_FLOOR`), never the runner's glibc, and
+`verify-linux` installs each on Rocky 8/9, Amazon Linux 2023, Debian 10/12/13 and
+Ubuntu 20.04/24.04 (`scripts/release-smoke-test.sh`) before the release is
+created; `build-linux` also runs the unit tests, built the same way, on
+debian:10 and rockylinux:8, so they must pass in a plain container (no
+PostGIS, no Tippecanoe, read-only checkout). Any change to the release workflow gets a dry run from its branch first,
+which builds and verifies everything but publishes nothing:
+
+```bash
+gh workflow run release.yml --ref <branch>
+```
+
 ## Running
 
 ```bash
@@ -132,6 +147,7 @@ The config defines `[[sources]]`, each producing an independent MBTiles file wit
 - **Feature ids go through `IdKind`** (`postgis.rs`): a query that selects a feature's MVT id uses `PostgisReader::feature_id_sql` (the bare column for `smallint`/`integer`/`bigint`, so their queries and ids never change; `hashed_id_sql`, 53 bits of `hashtextextended` of `IdKind::key_sql`, for any other type), never the bare `id_column`, or a uuid or text id is drawn as 0. The key is the id's text in a form the same in every session (dates and timestamps through `to_jsonb`, a `timestamptz` at UTC), and `sql/setup_notify.sql` sends exactly that, deciding by the type under any domains: change one only with the other (`notified_ids_are_the_keys_tilefeed_hashes`), and hash or thin by the key, never `id::text`. The id kind resolves domains at any depth (a recursive walk of `typbasetype`). Looking rows up by notification id goes through `get_feature_bounds`, which compares in the column's own type (`feature_bounds_sql`: the index is used) and never fails a batch on one id the type rejects (decided by casting each id alone: any other data error, a filter's division by zero, fails the batch). Every id expression quotes the column with `quote_ident`. Notification ids are text (`UpdateEvent::feature_id`, `None` for NULL); the notify function sends integers as JSON numbers, others as strings. The id kind comes from the catalog, not the config, so the build work file records it (`feature_ids` meta, `PostgisReader::id_schemes`) and a resume under another kind starts over; `forget_columns` clears it with the SRIDs.
 - **Geometry reaches EPSG:4326 only through `LayerConfig::to_4326` / `col_4326`**: never write `ST_Transform(col, 4326)` directly. It applies the layer's `srid` to geometries stored with SRID 0 (only to those: a stored SRID always wins), which a bare `ST_Transform` rejects.
 - **Server tests build the production router**: `build_router()` is what both `start_server` and the tests use. Tests must never declare their own route patterns — a test harness that did exactly that hid a startup panic through two releases.
+- **Tests that make a tile request panic hold `metrics::REQUEST_PANICS_TEST_LOCK`**: `tilefeed_tile_request_panics_total` is process-wide, and a test that counts panics exactly would count a concurrent test's too.
 
 ### Config (`config.toml`)
 

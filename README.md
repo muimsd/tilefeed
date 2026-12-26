@@ -88,12 +88,16 @@ scoop install tilefeed
 
 ### Debian / Ubuntu (.deb)
 
+Debian 10+ and Ubuntu 20.04+, amd64 (`tilefeed_amd64.deb`) or arm64 (`tilefeed_arm64.deb`):
+
 ```bash
 curl -LO https://github.com/muimsd/tilefeed/releases/latest/download/tilefeed_amd64.deb
 sudo dpkg -i tilefeed_amd64.deb
 ```
 
 ### Fedora / RHEL (.rpm)
+
+RHEL, Rocky and AlmaLinux 8+, Amazon Linux 2023 and Fedora, x86_64:
 
 ```bash
 curl -LO https://github.com/muimsd/tilefeed/releases/latest/download/tilefeed-x86_64.rpm
@@ -140,6 +144,8 @@ Download from [GitHub Releases](https://github.com/muimsd/tilefeed/releases):
 | macOS Apple Silicon | `tilefeed-aarch64-apple-darwin` |
 | macOS Intel | `tilefeed-x86_64-apple-darwin` |
 | Windows x86_64 | `tilefeed-x86_64-pc-windows-msvc` |
+
+The Linux binaries, `.deb` and `.rpm` need glibc 2.28 or later: RHEL/Rocky/AlmaLinux 8, Debian 10, Ubuntu 20.04, Amazon Linux 2023 and anything newer. Each release is tested on those and on the latest Debian and Ubuntu before it is published. Alpine and other musl distributions aren't supported; build from source or use Docker there.
 
 ## Usage
 
