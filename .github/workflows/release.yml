@@ -128,13 +128,17 @@ jobs:
           echo "$ZIG_DIR" >> "$GITHUB_PATH"
           "$ZIG_DIR/zig" version
       - name: Install protoc, cargo-zigbuild and packaging tools
-        # Pinned versions, built from crates.io with their own lockfiles
+        # Pinned versions, built from crates.io with their own lockfiles into
+        # a directory of this run (ahead on PATH): never a binary rust-cache
+        # restored into ~/.cargo/bin.
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler rpm
-          cargo install --locked cargo-zigbuild@0.25.1
-          cargo install --locked cargo-deb@3.8.0
-          if [ -n "${{ matrix.rpm }}" ]; then cargo install --locked cargo-generate-rpm@0.21.1; fi
+          TOOLS="$RUNNER_TEMP/cargo-tools"
+          cargo install --locked --root "$TOOLS" cargo-zigbuild@0.25.1
+          cargo install --locked --root "$TOOLS" cargo-deb@3.8.0
+          if [ -n "${{ matrix.rpm }}" ]; then cargo install --locked --root "$TOOLS" cargo-generate-rpm@0.21.1; fi
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
       - name: Unit tests on the glibc floor
         # The whole unit suite, built by the same toolchain for the same
         # target, on the oldest distributions: panics must unwind (the
