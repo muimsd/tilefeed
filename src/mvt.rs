@@ -18,7 +18,7 @@ pub mod vector_tile {
 use vector_tile::tile::{Feature, GeomType, Layer, Value};
 use vector_tile::Tile;
 
-const EXTENT: u32 = 4096;
+pub(crate) const EXTENT: u32 = 4096;
 
 /// Gzip magic number (RFC 1952): 0x1f 0x8b, followed by deflate method 0x08.
 ///
@@ -160,7 +160,7 @@ pub fn encode_tile_layers(
 }
 
 /// Protobuf-encode and gzip a tile.
-fn gzip_tile(tile: Tile) -> Result<Vec<u8>> {
+pub(crate) fn gzip_tile(tile: Tile) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     tile.encode(&mut buf)?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -321,7 +321,7 @@ fn rings_intact(geometry: &JsonValue) -> bool {
 }
 
 /// Compute the simplification tolerance for a given zoom level
-fn simplification_tolerance(layer_cfg: Option<&LayerConfig>, zoom: u8) -> Option<f64> {
+pub(crate) fn simplification_tolerance(layer_cfg: Option<&LayerConfig>, zoom: u8) -> Option<f64> {
     let cfg = layer_cfg?;
     let base_tolerance = cfg.simplify_tolerance?;
     // Scale tolerance: more simplification at lower zooms
@@ -330,7 +330,10 @@ fn simplification_tolerance(layer_cfg: Option<&LayerConfig>, zoom: u8) -> Option
 }
 
 /// Compute the set of property names to exclude at the given zoom level
-fn compute_excluded_properties(layer_cfg: Option<&LayerConfig>, zoom: u8) -> HashSet<&str> {
+pub(crate) fn compute_excluded_properties(
+    layer_cfg: Option<&LayerConfig>,
+    zoom: u8,
+) -> HashSet<&str> {
     let mut excluded = HashSet::new();
     if let Some(cfg) = layer_cfg {
         if let Some(rules) = &cfg.property_rules {
@@ -629,12 +632,12 @@ fn encode_ring(
 }
 
 /// MVT command encoding: id | count
-fn command(id: u32, count: u32) -> u32 {
+pub(crate) fn command(id: u32, count: u32) -> u32 {
     (id & 0x7) | (count << 3)
 }
 
 /// ZigZag encoding for signed integers
-fn zigzag(n: i32) -> u32 {
+pub(crate) fn zigzag(n: i32) -> u32 {
     ((n << 1) ^ (n >> 31)) as u32
 }
 

@@ -7,6 +7,7 @@ mod filewatch;
 mod generator;
 mod inspect;
 mod mbtiles;
+mod memory;
 mod metrics;
 mod mvt;
 mod ondemand;
@@ -18,6 +19,7 @@ mod pools;
 mod postgis;
 mod registry;
 mod server;
+mod shutdown;
 mod storage;
 mod tiles;
 mod updater;
@@ -30,7 +32,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
-use updater::start_listener;
+use updater::start_listener_until;
 
 #[derive(Parser)]
 #[command(
@@ -50,7 +52,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Generate MBTiles from PostGIS using Tippecanoe (full rebuild)
-    Generate,
+    Generate {
+        /// Resume the work files `memory` and `auto` builds left when an
+        /// earlier run stopped (was killed, crashed, or ran out of memory),
+        /// keeping the zooms, chunks and tiles they finished. Only when the
+        /// data hasn't changed since: those tiles show it as it was then.
+        #[arg(long)]
+        resume: bool,
+    },
 
     /// Watch PostgreSQL LISTEN/NOTIFY and update MBTiles incrementally
     Watch,
@@ -101,7 +110,7 @@ impl Commands {
     /// Short name used for logging and the startup metric.
     fn name(&self) -> &'static str {
         match self {
-            Commands::Generate => "generate",
+            Commands::Generate { .. } => "generate",
             Commands::Watch => "watch",
             Commands::Run { .. } => "run",
             Commands::Serve { .. } => "serve",
@@ -117,7 +126,7 @@ impl Commands {
         // Spelled out rather than `_ => false`, so a new subcommand that generates
         // has to answer this question instead of silently skipping the tool check.
         match self {
-            Commands::Generate => true,
+            Commands::Generate { .. } => true,
             Commands::Run { skip_generate } | Commands::Serve { skip_generate } => !skip_generate,
             Commands::Watch
             | Commands::Validate
@@ -171,8 +180,13 @@ async fn main() -> Result<()> {
             pmtiles::export(&input, &output)?;
         }
         _ => {
+            // From here on a signal stops the process cleanly, between steps
+            // too.
+            shutdown::install();
             // Commands that need the full config
             let app_config = Arc::new(config::load_config(&cli.config)?);
+            memory::budget::configure(&app_config.memory);
+            memory::crash::configure(&app_config.memory);
             let publisher =
                 storage::StoragePublisher::from_config(&app_config.publish)?.map(Arc::new);
 
@@ -220,11 +234,43 @@ async fn main() -> Result<()> {
                 warn!("[admin] is only served by `serve`; ignoring it");
             }
 
+            // Work files an earlier run left are never resumed (the data may
+            // have changed since), unless `generate --resume` asks.
+            let resume = matches!(cli.command, Commands::Generate { resume: true });
+            if cli.command.generates() || cli.command.watches() {
+                for source in &app_config.sources {
+                    memory::remove_stale_work(source, resume);
+                }
+            }
+            let start = memory::Start {
+                resume,
+                ..Default::default()
+            };
+
             match cli.command {
-                Commands::Generate => {
+                Commands::Generate { .. } => {
                     let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                    generate_all_sources(&app_config, &reader, &event_tx).await?;
-                    publish_after_generate(&app_config, publisher.as_deref()).await?;
+                    let generated = or_shutdown(
+                        "generation",
+                        generate_all_sources(&app_config, &reader, &event_tx, true, start),
+                    )
+                    .await?;
+                    if generated.is_none()
+                        || or_shutdown(
+                            "publishing",
+                            publish_after_generate(&app_config, publisher.as_deref()),
+                        )
+                        .await?
+                        .is_none()
+                    {
+                        // Not done: a script running it must not take it for done.
+                        error!(
+                            "`generate` was stopped by {} before it finished; \
+                             the sources it hadn't finished keep their old tiles",
+                            shutdown::signal_name()
+                        );
+                        std::process::exit(shutdown::exit_code());
+                    }
                     info!("Tile generation complete");
                 }
                 Commands::Watch => {
@@ -235,8 +281,21 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &event_tx).await?;
-                        publish_after_generate(&app_config, publisher.as_deref()).await?;
+                        if or_shutdown(
+                            "generation",
+                            generate_all_sources(&app_config, &reader, &event_tx, true, start),
+                        )
+                        .await?
+                        .is_none()
+                            || or_shutdown(
+                                "publishing",
+                                publish_after_generate(&app_config, publisher.as_deref()),
+                            )
+                            .await?
+                            .is_none()
+                        {
+                            return Ok(());
+                        }
                         info!("Tile generation complete, starting incremental watcher...");
                     }
                     watch_updates(app_config, publisher, event_tx, baseline, pools).await?;
@@ -246,11 +305,27 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, serving the existing MBTiles...");
                     } else if !app_config.sources.is_empty() {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &event_tx).await?;
-                        publish_after_generate(&app_config, publisher.as_deref()).await?;
+                        // Pre-builds run in the background once serving.
+                        if or_shutdown(
+                            "generation",
+                            generate_all_sources(&app_config, &reader, &event_tx, false, start),
+                        )
+                        .await?
+                        .is_none()
+                            || or_shutdown(
+                                "publishing",
+                                publish_after_generate(&app_config, publisher.as_deref()),
+                            )
+                            .await?
+                            .is_none()
+                        {
+                            return Ok(());
+                        }
                         info!("Tile generation complete, starting server and watcher...");
                     }
-                    serve_and_watch(app_config, publisher, event_tx, baseline, pools).await?;
+                    let prebuild = !skip_generate;
+                    serve_and_watch(app_config, publisher, event_tx, baseline, pools, prebuild)
+                        .await?;
                 }
                 Commands::Validate => {
                     let valid = validate::validate_config(&app_config, &pools).await?;
@@ -269,21 +344,106 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Run `work` (a step of startup: `what`) unless tilefeed is asked to stop
+/// first, or was already: then its builds are stopped, recorded as
+/// interrupted rather than crashed (their work files kept for a `generate
+/// --resume`). `None` when stopped.
+async fn or_shutdown<T>(
+    what: &str,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    if shutdown::is_requested() {
+        return Ok(None);
+    }
+    tokio::select! {
+        result = work => result.map(Some),
+        _ = shutdown::requested() => {
+            memory::crash::stop_all();
+            info!("Stopped during {what}");
+            Ok(None)
+        }
+    }
+}
+
+/// MBTiles a crash left open (their WAL still beside them) are checked
+/// before they are served: SQLite replays the WAL as it opens them, then
+/// `PRAGMA quick_check` and the metadata. One that fails is generated
+/// again (an on-demand source's prepared afresh).
+async fn check_left_open(
+    config: &config::AppConfig,
+    reader: &postgis::PostgisReader,
+) -> Result<()> {
+    for source in &config.sources {
+        let path = source.mbtiles_path.as_str();
+        if !mbtiles::MbtilesStore::left_open(path) {
+            continue;
+        }
+        // Its WAL is there because it's in use (a cron `generate`, another
+        // `serve`), not left behind.
+        if mbtiles::MbtilesStore::open_elsewhere(path) {
+            info!(
+                "Source '{}': {} is open in another process; not checking it",
+                source.name, path
+            );
+            continue;
+        }
+        let checked = mbtiles::MbtilesStore::open(path).and_then(|s| s.check_integrity());
+        match checked {
+            Ok(()) => info!(
+                "Source '{}': {} was not closed cleanly; checked, it is sound",
+                source.name, path
+            ),
+            // Busy or unreadable is no sign of damage: never deleted for it.
+            Err(e) if !mbtiles::is_damaged(&e) => warn!(
+                "Source '{}': can't check {}, which was not closed cleanly ({:#}); leaving it as it is",
+                source.name, path, e
+            ),
+            Err(e) => {
+                warn!(
+                    "Source '{}': {} was left damaged ({:#}); generating it again",
+                    source.name, path, e
+                );
+                mbtiles::MbtilesStore::remove_files(path);
+                let own = generation_reader(config, source)?;
+                generator::generate_source(
+                    source,
+                    own.as_ref().unwrap_or(reader),
+                    config.tippecanoe_bin.as_deref(),
+                    config.ogr2ogr_bin.as_deref(),
+                )
+                .await
+                .with_context(|| format!("Regenerating source '{}'", source.name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Generate every config source. With `prebuild`, on-demand sources with
+/// `prebuild_max_zoom` are pre-built here too, before this returns (`serve`
+/// pre-builds them in the background instead, while serving).
 async fn generate_all_sources(
     config: &config::AppConfig,
     reader: &postgis::PostgisReader,
     event_tx: &events::EventSender,
+    prebuild: bool,
+    how: memory::Start,
 ) -> Result<()> {
     for source in &config.sources {
         let start = std::time::Instant::now();
         let own = generation_reader(config, source)?;
-        let result = generator::generate_source(
+        let reader = own.as_ref().unwrap_or(reader);
+        let mut result = generator::generate_source_with(
             source,
-            own.as_ref().unwrap_or(reader),
+            reader,
             config.tippecanoe_bin.as_deref(),
             config.ogr2ogr_bin.as_deref(),
+            how,
         )
         .await;
+        if let (true, Ok(()), Some(max)) = (prebuild, &result, source.prebuild_max_zoom()) {
+            result = prebuild_now(source, reader, max).await;
+        }
 
         generator::record_generation(&source.name, start, &result);
         result?;
@@ -295,6 +455,17 @@ async fn generate_all_sources(
         });
     }
     Ok(())
+}
+
+/// Pre-build an on-demand source's low zooms into its (just prepared) MBTiles.
+async fn prebuild_now(
+    source: &config::SourceConfig,
+    reader: &postgis::PostgisReader,
+    max_zoom: u8,
+) -> Result<()> {
+    let store = mbtiles::MbtilesStore::open(&source.mbtiles_path)?;
+    let status = Arc::new(memory::status::BuildStatus::new(source.min_zoom, max_zoom));
+    memory::prebuild(source, reader, Arc::new(Mutex::new(store)), status).await
 }
 
 async fn publish_after_generate(
@@ -450,7 +621,16 @@ async fn watch_updates(
     }
     // Nothing renders on demand here; the reader is only a placeholder.
     let reader = postgis::PostgisReader::lazy(&config.database)?;
+    if or_shutdown("the startup checks", check_left_open(&config, &reader))
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
     let registry = open_registry(&config, &pools, &reader)?;
+    if shutdown::is_requested() {
+        return Ok(());
+    }
 
     info!(
         "Watching PostgreSQL notifications for {} source(s)",
@@ -467,22 +647,26 @@ async fn watch_updates(
         cache: None,
     };
     let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
-    let mut listener_task = if config.updates.listen_enabled() {
-        tokio::spawn(start_listener(config.clone(), registry, outputs))
-    } else {
-        tokio::spawn(std::future::pending::<Result<()>>())
-    };
+    // None with `[updates] listen = false`: nothing to wait for at shutdown.
+    let mut listener_task = config.updates.listen_enabled().then(|| {
+        tokio::spawn(start_listener_until(
+            config.clone(),
+            registry,
+            outputs,
+            Some(shutdown::subscribe()),
+        ))
+    });
 
     tokio::select! {
-        result = &mut listener_task => {
+        result = listener_ended(&mut listener_task) => {
             result??;
         }
         result = &mut file_watch => {
             file_watch_stopped(result)?;
         }
-        _ = shutdown_signal() => {
-            listener_task.abort();
-            let _ = listener_task.await;
+        _ = shutdown::requested() => {
+            memory::crash::stop_all();
+            finish_updates(&mut listener_task).await;
             info!("Incremental watcher shut down");
         }
     }
@@ -503,12 +687,31 @@ async fn serve_and_watch(
     event_tx: events::EventSender,
     baseline: filewatch::Baseline,
     pools: Arc<pools::Pools>,
+    prebuild: bool,
 ) -> Result<()> {
     // Lazy, like the watcher: with --skip-generate, stored tiles are served
     // even while PostgreSQL is unreachable, and rendering starts once it is.
     // Renders of sources on `[database]` use this pool of their own.
     let render_reader = postgis::PostgisReader::lazy(&config.database)?;
+    if or_shutdown(
+        "the startup checks",
+        check_left_open(&config, &render_reader),
+    )
+    .await?
+    .is_none()
+    {
+        return Ok(());
+    }
     let registry = open_registry(&config, &pools, &render_reader)?;
+    if shutdown::is_requested() {
+        return Ok(());
+    }
+    if prebuild {
+        // Into the stores just prepared; their tiles render on demand meanwhile.
+        for live in registry.list() {
+            memory::spawn_prebuild(&live);
+        }
+    }
 
     info!(
         "Starting server and watcher for {} source(s)",
@@ -542,14 +745,19 @@ async fn serve_and_watch(
     };
     let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
     let mut listener_task = if config.updates.listen_enabled() {
-        tokio::spawn(start_listener(config.clone(), registry.clone(), outputs))
+        Some(tokio::spawn(start_listener_until(
+            config.clone(),
+            registry.clone(),
+            outputs,
+            Some(shutdown::subscribe()),
+        )))
     } else {
         if config.watches_files() {
             info!("[updates] listen = false: watching only the sources' watch_files");
         } else {
             info!("[updates] listen = false: serving without watching for changes");
         }
-        tokio::spawn(std::future::pending::<Result<()>>())
+        None
     };
     // Admin sources may render on demand, so the admin API needs a renderer.
     let renderer = (config.admin.is_some() || config.sources.iter().any(|s| s.renders_on_demand()))
@@ -577,7 +785,7 @@ async fn serve_and_watch(
     };
 
     tokio::select! {
-        result = &mut listener_task => {
+        result = listener_ended(&mut listener_task) => {
             result??;
         }
         result = &mut server_task => {
@@ -589,11 +797,12 @@ async fn serve_and_watch(
         result = &mut file_watch => {
             file_watch_stopped(result)?;
         }
-        _ = shutdown_signal() => {
-            listener_task.abort();
+        _ = shutdown::requested() => {
+            // Pre-builds stop and keep their work files for the next start.
+            memory::crash::stop_all();
+            finish_updates(&mut listener_task).await;
             server_task.abort();
             admin_task.abort();
-            let _ = listener_task.await;
             let _ = server_task.await;
             let _ = admin_task.await;
             info!("Server and watcher shut down");
@@ -607,6 +816,44 @@ async fn serve_and_watch(
     }
 
     Ok(())
+}
+
+/// How long shutdown waits for the updater to apply the low-zoom changes it
+/// holds back: less than the 10 seconds `docker stop` (and most process
+/// managers) give before SIGKILL.
+const UPDATES_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+type Listener = Option<tokio::task::JoinHandle<Result<()>>>;
+
+/// The listener's end; never, without one.
+async fn listener_ended(
+    listener: &mut Listener,
+) -> std::result::Result<Result<()>, tokio::task::JoinError> {
+    match listener {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// At shutdown: let the listener (which sees the flag too) apply what it
+/// holds back, for at most [`UPDATES_GRACE`], then stop it. Without one
+/// (`[updates] listen = false`) there is nothing to wait for.
+async fn finish_updates(listener: &mut Listener) {
+    let Some(listener) = listener else {
+        return;
+    };
+    if tokio::time::timeout(UPDATES_GRACE, &mut *listener)
+        .await
+        .is_err()
+    {
+        warn!(
+            "Held-back low-zoom updates were not applied within {}s; stopping without them \
+             (those tiles are redrawn at the next change there, or the next generation)",
+            UPDATES_GRACE.as_secs()
+        );
+        listener.abort();
+        let _ = (&mut *listener).await;
+    }
 }
 
 /// The task polling `watch_files`; one that never ends when no source has
@@ -627,30 +874,6 @@ fn watch_files(
 fn file_watch_stopped(result: Result<(), tokio::task::JoinError>) -> Result<()> {
     result.context("file watcher failed")?;
     anyhow::bail!("file watcher stopped")
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => info!("Received Ctrl+C, shutting down..."),
-        _ = terminate => info!("Received SIGTERM, shutting down..."),
-    }
 }
 
 #[cfg(test)]
@@ -750,10 +973,64 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_resumes_only_when_asked() {
+        assert!(matches!(
+            parse(&["tilefeed", "generate"]).command,
+            Commands::Generate { resume: false }
+        ));
+        assert!(matches!(
+            parse(&["tilefeed", "generate", "--resume"]).command,
+            Commands::Generate { resume: true }
+        ));
+        assert!(Cli::try_parse_from(["tilefeed", "serve", "--resume"]).is_err());
+    }
+
+    #[test]
     fn test_skip_generate_is_rejected_on_non_generating_commands() {
         // `watch` never generated in the first place, so the flag would be a lie
         assert!(Cli::try_parse_from(["tilefeed", "watch", "--skip-generate"]).is_err());
         assert!(Cli::try_parse_from(["tilefeed", "generate", "--skip-generate"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_a_busy_file_left_open_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("tilefeed-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.mbtiles");
+        // Another process mid-write, in rollback-journal mode: its journal
+        // is beside the file, and it holds the file exclusively.
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE metadata (name TEXT, value TEXT);
+                 INSERT INTO metadata VALUES ('name', 'theirs');
+                 CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+                 INSERT INTO tiles VALUES (0, 0, 0, x'01');
+                 BEGIN EXCLUSIVE;
+                 INSERT INTO tiles VALUES (1, 0, 0, x'02');",
+            )
+            .unwrap();
+        assert!(mbtiles::MbtilesStore::left_open(&path.to_string_lossy()));
+        let toml = format!(
+            "[database]\nhost = \"127.0.0.1\"\nport = 1\nuser = \"u\"\npassword = \"\"\ndbname = \"d\"\n\
+             [[sources]]\nname = \"busy\"\nmbtiles_path = {:?}\nmin_zoom = 0\nmax_zoom = 2\n\
+             [[sources.layers]]\nname = \"l\"\ntable = \"l\"\n",
+            path.to_string_lossy()
+        );
+        std::fs::write(dir.join("config.toml"), toml).unwrap();
+        let config = config::load_config(&dir.join("config.toml").to_string_lossy()).unwrap();
+        let reader = postgis::PostgisReader::lazy(&config.database).unwrap();
+        // Busy is not damage: not deleted, not regenerated.
+        check_left_open(&config, &reader).await.unwrap();
+        writer.execute_batch("COMMIT").unwrap();
+        let tiles: i64 = writer
+            .query_row("SELECT COUNT(*) FROM tiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tiles, 2);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

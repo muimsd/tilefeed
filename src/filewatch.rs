@@ -231,9 +231,22 @@ pub fn spawn(
                     "Source '{}': watched files changed, regenerating",
                     source.name
                 );
+                // A pre-build of the old contents must not write them after
+                // the swap: it stops now, and the new contents are built
+                // afresh once swapped in.
+                let prebuilds = source.prebuild_max_zoom().is_some();
+                if prebuilds {
+                    if let Some(build) = live.build_status() {
+                        build.cancel();
+                    }
+                }
                 let started = std::time::Instant::now();
                 let result = regenerate(&config, reader, source, store).await;
                 crate::generator::record_generation(&source.name, started, &result);
+                if prebuilds {
+                    // After a failure too: the data changed either way.
+                    crate::memory::spawn_prebuild(&live);
+                }
                 match result {
                     Ok(()) => {
                         watch.succeeded();
@@ -270,6 +283,13 @@ async fn regenerate(
     let scratch = format!("{}.regen", source.mbtiles_path);
     let mut target = source.clone();
     target.mbtiles_path = scratch.clone();
+    // What an earlier regeneration's build left (never resumed: the files
+    // changed since) goes before and after.
+    let clean = || {
+        crate::mbtiles::MbtilesStore::remove_files(&scratch);
+        crate::memory::remove_build_work(&target);
+    };
+    clean();
 
     let mut attempt = 1;
     let result = loop {
@@ -306,9 +326,7 @@ async fn regenerate(
             .with_context(|| format!("Failed to swap in {}", scratch));
     };
 
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{scratch}{suffix}"));
-    }
+    clean();
     result
 }
 

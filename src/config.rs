@@ -28,6 +28,62 @@ pub struct AppConfig {
     /// sources), `[source_pools]`.
     #[serde(default)]
     pub source_pools: SourcePoolsConfig,
+    /// Limits shared by every in-memory build of the process (`[memory]`).
+    #[serde(default)]
+    pub memory: MemoryConfig,
+}
+
+/// `[memory]`: what in-memory builds (`generation_backend = "memory"`, and
+/// pre-builds of on-demand sources) may use between them.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Builds running at once (default 1). Others wait for a slot.
+    pub max_concurrent_builds: Option<usize>,
+    /// Memory all running builds may hold between them, in MB (default 4096).
+    /// Each build also has its own `[sources.memory] memory_limit_mb`.
+    pub memory_limit_mb: Option<u64>,
+    /// Threads cutting tiles in one build (default: every CPU core).
+    pub threads: Option<usize>,
+    /// Seconds to wait before a build that follows a crash, doubling with
+    /// each crash in a row up to ten minutes (default 5; 0: no wait).
+    pub crash_backoff_secs: Option<u64>,
+}
+
+/// Default `[memory] max_concurrent_builds`.
+pub const DEFAULT_MAX_CONCURRENT_BUILDS: usize = 1;
+/// Default `[memory] crash_backoff_secs`.
+pub const DEFAULT_CRASH_BACKOFF_SECS: u64 = 5;
+/// Default `[memory] memory_limit_mb`.
+pub const DEFAULT_PROCESS_BUILD_MEMORY_MB: u64 = 4096;
+
+impl MemoryConfig {
+    pub fn max_concurrent_builds(&self) -> usize {
+        self.max_concurrent_builds
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_BUILDS)
+            .max(1)
+    }
+
+    pub fn memory_limit_bytes(&self) -> u64 {
+        self.memory_limit_mb
+            .unwrap_or(DEFAULT_PROCESS_BUILD_MEMORY_MB)
+            .saturating_mul(1024 * 1024)
+    }
+
+    pub fn crash_backoff_secs(&self) -> u64 {
+        self.crash_backoff_secs
+            .unwrap_or(DEFAULT_CRASH_BACKOFF_SECS)
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .max(1)
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -336,7 +392,91 @@ pub enum GenerationBackend {
     /// Generate nothing up front: `serve` renders each tile from PostGIS the
     /// first time it is requested (with the native encoder) and stores it
     OnDemand,
+    /// Read each layer once into memory and cut every tile from there
+    /// (`[sources.memory]`), with the native MVT encoder's rules
+    Memory,
+    /// Estimate the data's size first, then build in memory, in memory by
+    /// chunks, or tile by tile from PostGIS: whichever fits the budget
+    Auto,
 }
+
+/// What an in-memory build does when its data would not fit in
+/// `memory_limit_mb`.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryFallback {
+    /// Stop the build with an error (default).
+    #[default]
+    Fail,
+    /// Build the same tiles one PostGIS query per tile, as `native` does.
+    Native,
+    /// Run Tippecanoe instead (not for pre-builds of on-demand sources).
+    Tippecanoe,
+}
+
+/// What happens to lines and polygons under one tile unit at zooms that
+/// reduce them (`reduce_low_zooms`).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TinyPolygons {
+    /// Leave them out, as the native encoder does (default).
+    #[default]
+    Drop,
+    /// Add up the area of the tiny polygons in a tile and draw a one-unit
+    /// square each time it reaches one unit, as Tippecanoe does, so a dense
+    /// field of small polygons stays visible.
+    Accumulate,
+}
+
+/// `[sources.memory]`: settings of the in-memory backend, and of the
+/// pre-build of an on-demand source.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SourceMemoryConfig {
+    /// The most memory this source's build may hold, in MB (default 1024).
+    pub memory_limit_mb: Option<u64>,
+    /// What to do when the data would not fit (default `fail`).
+    pub fallback: Option<MemoryFallback>,
+    /// Only read features intersecting `[west, south, east, north]` (EPSG:4326),
+    /// and only cut tiles there. Default: the data's extent.
+    pub bounds: Option<[f64; 4]>,
+    /// Pixels (of a 256-pixel tile) kept around each tile when clipping
+    /// (default: `[sources.tippecanoe] buffer`, else 5).
+    pub buffer: Option<u32>,
+    /// Below the source's max zoom, a tile over this many bytes (gzipped)
+    /// loses features until it fits (default 500000).
+    pub max_tile_bytes: Option<u64>,
+    /// Below the source's max zoom, a tile with more features than this loses
+    /// features until it fits (default 200000).
+    pub max_tile_features: Option<u64>,
+    /// Lines and polygons under one tile unit at reduced zooms (default `drop`).
+    pub tiny_polygons: Option<TinyPolygons>,
+    /// On-demand sources: build zooms `min_zoom` through this one in memory,
+    /// in the background, and keep rendering deeper zooms on demand.
+    pub prebuild_max_zoom: Option<u8>,
+}
+
+impl SourceMemoryConfig {
+    /// Whether tiles drawn by the memory encoder with `other` would look
+    /// different. The budget and fallback change how a build runs, not what
+    /// it draws; `prebuild_max_zoom` changes which tiles are built ahead.
+    fn draws_differently(&self, other: &Self) -> bool {
+        self.bounds != other.bounds
+            || self.buffer != other.buffer
+            || self.max_tile_bytes != other.max_tile_bytes
+            || self.max_tile_features != other.max_tile_features
+            || self.tiny_polygons != other.tiny_polygons
+    }
+}
+
+/// Default `[sources.memory] memory_limit_mb`.
+pub const DEFAULT_BUILD_MEMORY_MB: u64 = 1024;
+/// Default `[sources.memory] max_tile_bytes`, Tippecanoe's.
+pub const DEFAULT_MAX_TILE_BYTES: u64 = 500_000;
+/// Default `[sources.memory] max_tile_features`, Tippecanoe's.
+pub const DEFAULT_MAX_TILE_FEATURES: u64 = 200_000;
+/// Default clip buffer, in pixels of a 256-pixel tile (Tippecanoe's).
+pub const DEFAULT_BUFFER_PX: u32 = 5;
 
 /// How a polygon's label point is derived.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -481,6 +621,14 @@ pub struct SourceConfig {
     /// (default: the size of its connection pool). Further requests wait.
     #[serde(default)]
     pub max_concurrent_renders: Option<usize>,
+    /// The in-memory backend's settings, and an on-demand source's pre-build.
+    #[serde(default)]
+    pub memory: SourceMemoryConfig,
+    /// Where the source's builds keep their work file and journal: set by
+    /// the admin API (under `cache_dir/builds`); config sources keep them
+    /// next to their MBTiles.
+    #[serde(skip)]
+    pub build_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -631,6 +779,13 @@ pub struct UpdateConfig {
     /// NOTIFY doesn't cross databases: only sources whose tables live in this
     /// database are updated by notifications.
     pub listen_database: Option<SourceDatabaseConfig>,
+    /// `memory` sources redraw zooms up to this one (default 4) at most once
+    /// per `low_zoom_debounce_ms`: there one edit touches tiles that cover
+    /// everything.
+    pub low_zoom_max: Option<u8>,
+    /// How long low-zoom redraws are collected before they run, in
+    /// milliseconds (default 2000; 0 redraws them with each batch).
+    pub low_zoom_debounce_ms: Option<u64>,
 }
 
 /// The default NOTIFY channel.
@@ -652,6 +807,8 @@ impl Default for UpdateConfig {
             file_poll_secs: None,
             channel: None,
             listen_database: None,
+            low_zoom_max: None,
+            low_zoom_debounce_ms: None,
         }
     }
 }
@@ -663,6 +820,16 @@ impl UpdateConfig {
 
     pub fn file_poll_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.file_poll_secs.unwrap_or(5))
+    }
+
+    /// Deepest zoom whose redraws are coalesced (see `low_zoom_max`).
+    pub fn low_zoom_max(&self) -> u8 {
+        self.low_zoom_max.unwrap_or(4)
+    }
+
+    /// How long low-zoom redraws wait; zero redraws them at once.
+    pub fn low_zoom_debounce(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.low_zoom_debounce_ms.unwrap_or(2000))
     }
 }
 
@@ -937,6 +1104,47 @@ impl SourceConfig {
         matches!(self.generation_backend, GenerationBackend::OnDemand)
     }
 
+    /// The deepest zoom an on-demand source pre-builds in memory, when it
+    /// does (`[sources.memory] prebuild_max_zoom`), capped at `max_zoom`.
+    pub fn prebuild_max_zoom(&self) -> Option<u8> {
+        self.memory
+            .prebuild_max_zoom
+            .filter(|_| self.renders_on_demand())
+            .map(|z| z.min(self.max_zoom))
+    }
+
+    /// Whether this source's tiles are drawn by the in-memory encoder
+    /// (clipped to a buffer, size-limited), whoever draws them: a full
+    /// memory build, a pre-build, an on-demand render or an update. A tile
+    /// then looks the same however it was produced.
+    pub fn uses_memory_encoder(&self) -> bool {
+        matches!(
+            self.generation_backend,
+            GenerationBackend::Memory | GenerationBackend::Auto
+        ) || self.prebuild_max_zoom().is_some()
+    }
+
+    /// The clip buffer in tile units (of 4096): `buffer` pixels of 256.
+    pub fn memory_buffer_units(&self) -> f64 {
+        let px = self
+            .memory
+            .buffer
+            .or(self.tippecanoe.buffer)
+            .unwrap_or(DEFAULT_BUFFER_PX);
+        f64::from(px) * 16.0
+    }
+
+    pub fn memory_limit_bytes(&self) -> u64 {
+        self.memory
+            .memory_limit_mb
+            .unwrap_or(DEFAULT_BUILD_MEMORY_MB)
+            .saturating_mul(1024 * 1024)
+    }
+
+    pub fn memory_fallback(&self) -> MemoryFallback {
+        self.memory.fallback.unwrap_or_default()
+    }
+
     /// Effective zoom range of a layer: its own `min_zoom`/`max_zoom`, falling back
     /// to the source's. Derived layers (`_labels`, `_boundary`) share their
     /// parent's range.
@@ -1194,6 +1402,15 @@ impl AppConfig {
         if self.serve.max_concurrent_renders == Some(0) {
             anyhow::bail!("[serve] max_concurrent_renders must be at least 1");
         }
+        if self.memory.max_concurrent_builds == Some(0) {
+            anyhow::bail!("[memory] max_concurrent_builds must be at least 1");
+        }
+        if self.memory.memory_limit_mb == Some(0) {
+            anyhow::bail!("[memory] memory_limit_mb must be at least 1");
+        }
+        if self.memory.threads == Some(0) {
+            anyhow::bail!("[memory] threads must be at least 1");
+        }
         let pools = &self.source_pools;
         if pools.max_size == Some(0) {
             anyhow::bail!("[source_pools] max_size must be at least 1");
@@ -1275,10 +1492,63 @@ impl SourceConfig {
         if let Some(db) = &source.database {
             db.validate(&format!("source \"{}\": database", source.name))?;
         }
+        source.validate_memory()?;
         check_identifiers(source)?;
         check_source_label_point_columns(source)?;
         check_source_label_point_lists(source)?;
         check_source_unique_layer_names(source)?;
+        Ok(())
+    }
+
+    /// The checks on `[sources.memory]`.
+    fn validate_memory(&self) -> anyhow::Result<()> {
+        let m = &self.memory;
+        let name = &self.name;
+        if m.memory_limit_mb == Some(0) {
+            anyhow::bail!("source \"{name}\": [sources.memory] memory_limit_mb must be at least 1");
+        }
+        if m.max_tile_bytes.is_some_and(|b| b < 1024) {
+            anyhow::bail!(
+                "source \"{name}\": [sources.memory] max_tile_bytes must be at least 1024"
+            );
+        }
+        if m.max_tile_features == Some(0) {
+            anyhow::bail!(
+                "source \"{name}\": [sources.memory] max_tile_features must be at least 1"
+            );
+        }
+        if m.buffer.is_some_and(|b| b > 128) {
+            anyhow::bail!(
+                "source \"{name}\": [sources.memory] buffer is in pixels of a 256-pixel tile: at most 128"
+            );
+        }
+        if let Some([w, s, e, n]) = m.bounds {
+            let finite = [w, s, e, n].iter().all(|v| v.is_finite());
+            if !finite || w >= e || s >= n || w < -180.0 || e > 180.0 || s < -90.0 || n > 90.0 {
+                anyhow::bail!(
+                    "source \"{name}\": [sources.memory] bounds must be [west, south, east, north] in degrees, west < east and south < north"
+                );
+            }
+        }
+        if let Some(z) = m.prebuild_max_zoom {
+            if !self.renders_on_demand() {
+                anyhow::bail!(
+                    "source \"{name}\": [sources.memory] prebuild_max_zoom is for generation_backend = \"on_demand\" (a \"memory\" or \"auto\" source builds every zoom)"
+                );
+            }
+            if z < self.min_zoom || z > self.max_zoom {
+                anyhow::bail!(
+                    "source \"{name}\": [sources.memory] prebuild_max_zoom {z} is outside the source's zoom range {}..={}",
+                    self.min_zoom,
+                    self.max_zoom
+                );
+            }
+        }
+        if m.fallback.is_some() && self.generation_backend != GenerationBackend::Memory {
+            anyhow::bail!(
+                "source \"{name}\": [sources.memory] fallback is for generation_backend = \"memory\"; \"auto\" and pre-builds pick in memory, by chunks or tile by tile on their own"
+            );
+        }
         Ok(())
     }
 
@@ -1291,6 +1561,8 @@ impl SourceConfig {
             || self.generation_backend != other.generation_backend
             || self.layers != other.layers
             || self.tippecanoe != other.tippecanoe
+            || self.uses_memory_encoder() != other.uses_memory_encoder()
+            || (self.uses_memory_encoder() && self.memory.draws_differently(&other.memory))
             || !SourceDatabaseConfig::same_data(self.database.as_ref(), other.database.as_ref())
     }
 }
@@ -1481,6 +1753,8 @@ mod tests {
             database: None,
             channel: None,
             max_concurrent_renders: None,
+            memory: Default::default(),
+            build_dir: None,
         }
     }
 
@@ -1506,6 +1780,7 @@ mod tests {
             metrics: MetricsConfig::default(),
             admin: None,
             source_pools: SourcePoolsConfig::default(),
+            memory: MemoryConfig::default(),
         }
     }
 
@@ -2068,6 +2343,114 @@ mod tests {
             .and_then(|cfg| cfg.validate().map(|_| cfg));
         let _ = std::fs::remove_dir_all(&dir);
         result
+    }
+
+    // --- the memory backend ---
+
+    fn memory_config(backend: &str, memory: &str, top: &str) -> anyhow::Result<AppConfig> {
+        parse_config(&format!(
+            r#"
+{top}
+[database]
+host = "localhost"
+port = 5432
+user = "u"
+password = ""
+dbname = "d"
+
+[[sources]]
+name = "s"
+mbtiles_path = "/tmp/s.mbtiles"
+min_zoom = 2
+max_zoom = 12
+generation_backend = "{backend}"
+[sources.memory]
+{memory}
+
+[[sources.layers]]
+name = "l"
+table = "t"
+"#
+        ))
+    }
+
+    #[test]
+    fn memory_settings_parse_with_defaults() {
+        let cfg = memory_config("memory", "", "").unwrap();
+        let s = &cfg.sources[0];
+        assert_eq!(s.generation_backend, GenerationBackend::Memory);
+        assert!(s.uses_memory_encoder());
+        assert_eq!(s.memory_limit_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(s.memory_fallback(), MemoryFallback::Fail);
+        assert_eq!(s.memory_buffer_units(), 80.0);
+        assert_eq!(s.prebuild_max_zoom(), None);
+        assert_eq!(cfg.memory.max_concurrent_builds(), 1);
+        assert_eq!(cfg.memory.memory_limit_bytes(), 4096 * 1024 * 1024);
+        assert!(cfg.memory.threads() >= 1);
+        assert_eq!(cfg.updates.low_zoom_max(), 4);
+        assert_eq!(cfg.updates.low_zoom_debounce().as_millis(), 2000);
+
+        let cfg = memory_config(
+            "memory",
+            "memory_limit_mb = 64\nfallback = \"native\"\nbuffer = 8\nbounds = [2.0, 48.0, 3.0, 49.0]\ntiny_polygons = \"accumulate\"",
+            "[memory]\nmax_concurrent_builds = 2\nmemory_limit_mb = 256\nthreads = 3",
+        )
+        .unwrap();
+        let s = &cfg.sources[0];
+        assert_eq!(s.memory_limit_bytes(), 64 * 1024 * 1024);
+        assert_eq!(s.memory_fallback(), MemoryFallback::Native);
+        assert_eq!(s.memory_buffer_units(), 128.0);
+        assert_eq!(s.memory.tiny_polygons, Some(TinyPolygons::Accumulate));
+        assert_eq!(cfg.memory.max_concurrent_builds(), 2);
+        assert_eq!(cfg.memory.threads(), 3);
+    }
+
+    #[test]
+    fn memory_settings_are_checked() {
+        let err = |backend: &str, memory: &str, top: &str| {
+            format!("{:#}", memory_config(backend, memory, top).unwrap_err())
+        };
+        assert!(err("memory", "memory_limit_mb = 0", "").contains("memory_limit_mb"));
+        assert!(err("memory", "max_tile_bytes = 10", "").contains("max_tile_bytes"));
+        assert!(err("memory", "buffer = 300", "").contains("buffer"));
+        assert!(err("memory", "bounds = [3.0, 48.0, 2.0, 49.0]", "").contains("bounds"));
+        assert!(err("memory", "no_such = 1", "").contains("no_such"));
+        assert!(err("memory", "prebuild_max_zoom = 6", "").contains("on_demand"));
+        assert!(err("on_demand", "prebuild_max_zoom = 13", "").contains("outside"));
+        assert!(err(
+            "on_demand",
+            "prebuild_max_zoom = 6\nfallback = \"native\"",
+            ""
+        )
+        .contains("fallback is for"));
+        assert!(err("auto", "fallback = \"fail\"", "").contains("fallback is for"));
+        // auto draws with the memory encoder, takes [sources.memory]
+        let cfg = memory_config("auto", "memory_limit_mb = 768", "").unwrap();
+        assert!(cfg.sources[0].uses_memory_encoder());
+        assert_eq!(cfg.sources[0].memory_limit_bytes(), 768 * 1024 * 1024);
+        assert!(err("memory", "", "[memory]\nmax_concurrent_builds = 0")
+            .contains("max_concurrent_builds"));
+        // A pre-build draws with the memory encoder, on demand too
+        let cfg = memory_config("on_demand", "prebuild_max_zoom = 6", "").unwrap();
+        assert_eq!(cfg.sources[0].prebuild_max_zoom(), Some(6));
+        assert!(cfg.sources[0].uses_memory_encoder());
+        assert!(!memory_config("on_demand", "", "").unwrap().sources[0].uses_memory_encoder());
+    }
+
+    #[test]
+    fn memory_settings_that_draw_differently() {
+        let source =
+            |memory: &str| memory_config("on_demand", memory, "").unwrap().sources[0].clone();
+        let hybrid = source("prebuild_max_zoom = 6");
+        // The budget changes how a build runs, not its tiles
+        assert!(!hybrid.draws_differently(&source("prebuild_max_zoom = 6\nmemory_limit_mb = 10")));
+        assert!(!hybrid.draws_differently(&source("prebuild_max_zoom = 8")));
+        assert!(hybrid.draws_differently(&source("prebuild_max_zoom = 6\nbuffer = 1")));
+        assert!(hybrid.draws_differently(&source("prebuild_max_zoom = 6\nmax_tile_features = 10")));
+        // Clipped tiles against unclipped ones
+        assert!(hybrid.draws_differently(&source("")));
+        // Without the memory encoder its settings draw nothing
+        assert!(!source("").draws_differently(&source("buffer = 1")));
     }
 
     #[test]

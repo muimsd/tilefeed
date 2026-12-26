@@ -365,6 +365,45 @@ pub struct Metrics {
     pub generate_total: Family<Counter>,
     pub generate_duration: Family<Histogram>,
 
+    // --- In-memory builds ---
+    /// `result` is one of: success, failure, over_budget, cancelled.
+    pub memory_builds: Family<Counter>,
+    pub memory_build_duration: Family<Histogram>,
+    pub memory_build_rows: Family<Counter>,
+    /// Most bytes a source's last build held at once.
+    pub memory_build_peak_bytes: Family<Gauge>,
+    pub memory_build_tiles: Family<Counter>,
+    /// Features taken out of tiles over the size limits.
+    pub memory_features_dropped: Family<Counter>,
+    /// Tiles reduced to fit the size limits, and tiles still over them.
+    /// `result` is `reduced` or `oversize`.
+    pub memory_tiles_limited: Family<Counter>,
+    pub memory_builds_running: Family<Gauge>,
+    pub memory_reserved_bytes: Family<Gauge>,
+    /// The path a build took: `memory`, `chunked`, `per_tile`.
+    pub memory_build_path: Family<Counter>,
+    pub memory_build_chunks: Family<Counter>,
+    /// Loads that outgrew their estimate, after which the build re-planned.
+    pub memory_build_switches: Family<Counter>,
+    pub memory_build_estimate_bytes: Family<Gauge>,
+    /// Tiles a build cuts (or renders) at once now.
+    pub memory_build_jobs: Family<Gauge>,
+    /// Builds of the source's current definition that didn't finish.
+    pub memory_build_crashes: Family<Gauge>,
+    /// 1 while the source's pre-build is disabled after repeated crashes.
+    pub memory_prebuild_disabled: Family<Gauge>,
+    /// Finished units a build skipped because it resumed a work file.
+    pub memory_build_resumed_units: Family<Counter>,
+    /// Tile jobs that panicked, by source and what was done about it.
+    pub memory_tile_panics: Family<Counter>,
+    /// Tile requests that panicked and were answered 500.
+    pub tile_request_panics: Family<Counter>,
+    /// Render time of tiles drawn on request or by updates, by zoom only
+    /// (sources stay in `tilefeed_tile_render_duration_seconds`).
+    pub tile_render_zoom_duration: Family<Histogram>,
+    /// Low-zoom re-renders run after their debounce, by source.
+    pub low_zoom_flushes: Family<Counter>,
+
     // --- Incremental updates ---
     /// `result` is one of: routed, unknown_layer, invalid_payload.
     pub notifications: Family<Counter>,
@@ -516,6 +555,133 @@ impl Metrics {
                 || Histogram::new(SLOW_BUCKETS),
             ),
 
+            memory_builds: Family::new(
+                "tilefeed_memory_builds_total",
+                "In-memory builds (memory backend and pre-builds), by source and result.",
+                &["source", "result"],
+                Counter::default,
+            ),
+            memory_build_duration: Family::new(
+                "tilefeed_memory_build_duration_seconds",
+                "Duration of an in-memory build, loading and cutting, by source.",
+                &["source"],
+                || Histogram::new(SLOW_BUCKETS),
+            ),
+            memory_build_rows: Family::new(
+                "tilefeed_memory_build_rows_total",
+                "Rows read into memory by builds, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_build_peak_bytes: Family::new(
+                "tilefeed_memory_build_peak_bytes",
+                "Most bytes the source's last in-memory build held at once.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_build_tiles: Family::new(
+                "tilefeed_memory_build_tiles_total",
+                "Tiles written by in-memory builds, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_features_dropped: Family::new(
+                "tilefeed_memory_features_dropped_total",
+                "Features left out of tiles to keep them within max_tile_bytes and max_tile_features, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_tiles_limited: Family::new(
+                "tilefeed_memory_tiles_limited_total",
+                "Tiles over max_tile_bytes or max_tile_features, by source and result (reduced, oversize).",
+                &["source", "result"],
+                Counter::default,
+            ),
+            memory_builds_running: Family::new(
+                "tilefeed_memory_builds_running",
+                "In-memory builds running now.",
+                &[],
+                Gauge::default,
+            ),
+            memory_reserved_bytes: Family::new(
+                "tilefeed_memory_reserved_bytes",
+                "Bytes of the process-wide build memory limit reserved by running builds.",
+                &[],
+                Gauge::default,
+            ),
+            memory_build_path: Family::new(
+                "tilefeed_memory_build_path_total",
+                "Builds by the path they took: memory (everything loaded at once), chunked, per_tile.",
+                &["source", "path"],
+                Counter::default,
+            ),
+            memory_build_chunks: Family::new(
+                "tilefeed_memory_build_chunks_total",
+                "Chunks loaded and cut by chunked builds, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_build_switches: Family::new(
+                "tilefeed_memory_build_switches_total",
+                "Loads that outgrew their estimate and the budget, after which the build re-planned, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_build_estimate_bytes: Family::new(
+                "tilefeed_memory_build_estimate_bytes",
+                "Estimated size of the source's data before its last build loaded it.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_build_jobs: Family::new(
+                "tilefeed_memory_build_jobs",
+                "Tiles the source's build cuts or renders at once, as memory allows.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_build_crashes: Family::new(
+                "tilefeed_memory_build_crashes",
+                "Builds of the source's current definition that did not finish (the process died or ran out of memory), since its last finished build or reset.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_prebuild_disabled: Family::new(
+                "tilefeed_memory_prebuild_disabled",
+                "1 while the source's pre-build is disabled after repeated crashes and its tiles render on demand only.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_build_resumed_units: Family::new(
+                "tilefeed_memory_build_resumed_units_total",
+                "Zooms, chunks and tiles a build did not redo because a work file left by an earlier attempt had them, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_tile_panics: Family::new(
+                "tilefeed_memory_tile_panics_total",
+                "Tile jobs that panicked, by source and outcome (retried, per_tile, skipped).",
+                &["source", "outcome"],
+                Counter::default,
+            ),
+            tile_request_panics: Family::new(
+                "tilefeed_tile_request_panics_total",
+                "Tile requests that panicked and were answered 500.",
+                &[],
+                Counter::default,
+            ),
+            tile_render_zoom_duration: Family::new(
+                "tilefeed_tile_render_zoom_duration_seconds",
+                "Time spent rendering one tile from PostGIS (on request or for an update), by zoom.",
+                &["zoom"],
+                || Histogram::new(FAST_BUCKETS),
+            ),
+            low_zoom_flushes: Family::new(
+                "tilefeed_low_zoom_flushes_total",
+                "Debounced low-zoom re-renders run by the updater, by source.",
+                &["source"],
+                Counter::default,
+            ),
+
             notifications: Family::new(
                 "tilefeed_notifications_total",
                 "LISTEN/NOTIFY payloads received, by routing result.",
@@ -642,6 +808,8 @@ impl Metrics {
         self.webhook_failures.get().add(0);
         self.tile_cache_bytes.get().set(0);
         self.tile_cache_evictions.get().add(0);
+        self.memory_builds_running.get().set(0);
+        self.memory_reserved_bytes.get().set(0);
 
         for result in ["routed", "unknown_layer", "invalid_payload"] {
             self.notifications.with(&[result]).add(0);
@@ -679,6 +847,23 @@ impl Metrics {
         self.tile_encode_errors.forget_source(source);
         self.update_errors.forget_source(source);
         self.update_duration.forget_source(source);
+        self.memory_builds.forget_source(source);
+        self.memory_build_duration.forget_source(source);
+        self.memory_build_rows.forget_source(source);
+        self.memory_build_path.forget_source(source);
+        self.memory_build_chunks.forget_source(source);
+        self.memory_build_switches.forget_source(source);
+        self.memory_build_estimate_bytes.forget_source(source);
+        self.memory_build_jobs.forget_source(source);
+        self.memory_build_crashes.forget_source(source);
+        self.memory_prebuild_disabled.forget_source(source);
+        self.memory_build_resumed_units.forget_source(source);
+        self.memory_tile_panics.forget_source(source);
+        self.memory_build_peak_bytes.forget_source(source);
+        self.memory_build_tiles.forget_source(source);
+        self.memory_features_dropped.forget_source(source);
+        self.memory_tiles_limited.forget_source(source);
+        self.low_zoom_flushes.forget_source(source);
     }
 
     /// Seconds since the registry was created (process start, in practice).
@@ -717,6 +902,28 @@ impl Metrics {
 
         self.generate_total.encode(&mut out);
         self.generate_duration.encode(&mut out);
+
+        self.memory_builds.encode(&mut out);
+        self.memory_build_duration.encode(&mut out);
+        self.memory_build_rows.encode(&mut out);
+        self.memory_build_path.encode(&mut out);
+        self.memory_build_chunks.encode(&mut out);
+        self.memory_build_switches.encode(&mut out);
+        self.memory_build_estimate_bytes.encode(&mut out);
+        self.memory_build_jobs.encode(&mut out);
+        self.memory_build_crashes.encode(&mut out);
+        self.memory_prebuild_disabled.encode(&mut out);
+        self.memory_build_resumed_units.encode(&mut out);
+        self.memory_tile_panics.encode(&mut out);
+        self.tile_request_panics.encode(&mut out);
+        self.memory_build_peak_bytes.encode(&mut out);
+        self.memory_build_tiles.encode(&mut out);
+        self.memory_features_dropped.encode(&mut out);
+        self.memory_tiles_limited.encode(&mut out);
+        self.memory_builds_running.encode(&mut out);
+        self.memory_reserved_bytes.encode(&mut out);
+        self.tile_render_zoom_duration.encode(&mut out);
+        self.low_zoom_flushes.encode(&mut out);
 
         self.notifications.encode(&mut out);
         self.update_batches.encode(&mut out);

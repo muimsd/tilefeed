@@ -36,6 +36,10 @@ serde_json = "1"
 geo-types = "0.7"
 geo = "0.28"
 
+# In-memory tile builds: spatial index and parallel tile cutting
+rstar = "0.12"
+rayon = "1"
+
 # MVT (Mapbox Vector Tile) encoding
 prost = "0.13"
 prost-types = "0.13"
@@ -63,7 +67,7 @@ clap = { version = "4", features = ["derive"] }
 
 # HTTP server (for tile serving)
 axum = "0.8"
-tower-http = { version = "0.6", features = ["cors", "compression-gzip"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "catch-panic"] }
 
 # Hashing (for ETags and HMAC signing)
 sha2 = "0.10"
@@ -88,6 +92,10 @@ assets = [
     { source = "target/release/tilefeed", dest = "/usr/bin/tilefeed", mode = "0755" },
     { source = "README.md", dest = "/usr/share/doc/tilefeed/README.md", mode = "0644" },
 ]
+
+[target.'cfg(unix)'.dependencies]
+# flock and fcntl: whether another process holds a work file or an MBTiles.
+libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

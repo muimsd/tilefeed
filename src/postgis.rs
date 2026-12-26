@@ -50,7 +50,7 @@ fn geojson_feature(
 /// other spatial columns would land as hex WKB strings). The whole row is
 /// referenced as `"schema"."table".*`: a bare `"table"` would resolve to a
 /// column of the same name, if the table has one.
-fn properties_sql(layer: &LayerConfig, schema: &str) -> String {
+pub(crate) fn properties_sql(layer: &LayerConfig, schema: &str) -> String {
     match &layer.properties {
         Some(props) => {
             let cols = props
@@ -147,7 +147,7 @@ fn bbox_prefilter(col: &str, srid: Option<i32>) -> String {
 /// must not change result type", and a statement can go missing on the
 /// server (a pooler that moved the session, `DISCARD ALL`): either way that
 /// statement is dropped and prepared again, once.
-async fn query_cached(
+pub(crate) async fn query_cached(
     client: &deadpool_postgres::Object,
     query: &str,
     params: &[&(dyn ToSql + Sync)],
@@ -350,8 +350,13 @@ impl PostgisReader {
         }
     }
 
+    /// A connection from the pool.
+    pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object> {
+        Ok(self.pool.get().await?)
+    }
+
     /// [`bbox_prefilter`] for a layer's column.
-    async fn layer_prefilter(
+    pub(crate) async fn layer_prefilter(
         &self,
         client: &deadpool_postgres::Object,
         layer: &LayerConfig,
@@ -513,19 +518,27 @@ impl PostgisReader {
         let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
 
         // A label_point_column may place points outside the polygons'
-        // extent, so it widens the extent too.
-        let extent_geom = match layer.active_label_column() {
-            Some(label_col) => format!(
-                "ST_Collect({}, {})",
-                layer.col_4326(geom_col),
-                layer.to_4326(&format!(r#"COALESCE("{label_col}", "{geom_col}")"#))
+        // extent, so it widens the extent too, also for a row whose geometry
+        // is NULL: its label point is drawn (and a build in memory counts it
+        // in the extent too).
+        let (extent_geom, has) = match layer.active_label_column() {
+            Some(label_col) => (
+                format!(
+                    "ST_Collect({}, {})",
+                    layer.col_4326(geom_col),
+                    layer.to_4326(&format!(r#"COALESCE("{label_col}", "{geom_col}")"#))
+                ),
+                format!(r#"("{geom_col}" IS NOT NULL OR "{label_col}" IS NOT NULL)"#),
             ),
-            None => layer.col_4326(geom_col),
+            None => (
+                layer.col_4326(geom_col),
+                format!(r#""{geom_col}" IS NOT NULL"#),
+            ),
         };
         let mut inner = format!(
             r#"SELECT ST_Extent({extent_geom}) AS e
             FROM "{schema}"."{table}"
-            WHERE "{geom_col}" IS NOT NULL"#,
+            WHERE {has}"#,
             table = layer.table,
         );
         if let Some(ref filter) = layer.filter {
@@ -933,7 +946,7 @@ impl PostgisReader {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Bounds {
     pub min_lon: f64,
     pub min_lat: f64,

@@ -9,8 +9,9 @@ Dynamic vector tiles from PostGIS and GDAL files: **MBTiles generation + increme
 
 ```
 PostGIS ───┬──┬── Tippecanoe ──┐
-OGR_FDW ───┤  ├── GDAL ────────┤── MBTiles ─────────────┬── Built-in HTTP server
-           │  └── Native Rust ─┘                        ├── Local copy
+OGR_FDW ───┤  ├── GDAL ────────┤
+           │  ├── Native Rust ─┤── MBTiles ─────────────┬── Built-in HTTP server
+           │  └── In memory ───┘                        ├── Local copy
            │                                            ├── S3 upload
            └── LISTEN/NOTIFY ── Debounce ── MVT encode ─├── Mapbox Studio
                                                         ├── Custom command
@@ -21,7 +22,7 @@ OGR_FDW ───┤  ├── GDAL ────────┤── MBTiles �
 Every stage ──────────────────────────────────────────────── Prometheus /metrics
 ```
 
-Full generation exports PostGIS layers through one of three backends (Tippecanoe, GDAL, or native Rust) to produce MBTiles. Incremental updates listen for PostgreSQL notifications, debounce and deduplicate affected tiles, re-encode them as MVT protobuf, and write them into the existing MBTiles file. The built-in HTTP server serves tiles directly from MBTiles with ETag caching and TileJSON metadata.
+Full generation exports PostGIS layers through one of four backends (Tippecanoe, GDAL, native Rust querying tile by tile, or in memory: each layer read once and every tile cut from RAM) to produce MBTiles. Incremental updates listen for PostgreSQL notifications, debounce and deduplicate affected tiles, re-encode them as MVT protobuf, and write them into the existing MBTiles file. The built-in HTTP server serves tiles directly from MBTiles with ETag caching and TileJSON metadata.
 
 ## Why tilefeed?
 
@@ -35,7 +36,8 @@ Full generation exports PostGIS layers through one of three backends (Tippecanoe
 ## Features
 
 - Cross-platform: Linux, macOS, and Windows
-- Three generation backends: [Tippecanoe](docs/tippecanoe.md), GDAL (ogr2ogr), and native Rust MVT encoder
+- Four generation backends: [Tippecanoe](docs/tippecanoe.md), GDAL (ogr2ogr), the native Rust MVT encoder, and [in memory](docs/memory-backend.md)
+- [Memory backend](docs/memory-backend.md): `generation_backend = "memory"` reads each layer from PostGIS once and cuts every tile from RAM in parallel, within a memory budget (with a fallback to native or Tippecanoe when the data doesn't fit), holding low-zoom tiles to a size and feature limit; `generation_backend = "auto"` (recommended) builds in memory when the data fits and by chunks or tile by tile when it doesn't, with as many tiles at once as memory allows; it can also pre-build an on-demand source's low zooms in the background
 - [Tiles on demand](docs/configuration.md#on-demand): `generation_backend = "on_demand"` skips generation and renders each tile from PostGIS the first time it is requested, for datasets too large to tile up front
 - Multiple sources: separate MBTiles outputs with independent layers and zoom ranges
 - [Sources at runtime](#sources-at-runtime-admin-api): an opt-in admin API adds, replaces and removes sources while `serve` runs, each with its own database role and NOTIFY channel, for one process serving many tenants
@@ -68,7 +70,7 @@ Full generation exports PostGIS layers through one of three backends (Tippecanoe
 - PostgreSQL with [PostGIS](https://postgis.net/) extension
 - [Tippecanoe](https://github.com/felt/tippecanoe) — only if using `generation_backend = "tippecanoe"` (default)
 - [GDAL](https://gdal.org/) — only if using `generation_backend = "gdal"`
-- Neither needed for `generation_backend = "native"` or `"on_demand"`
+- Neither needed for `generation_backend = "native"`, `"memory"` or `"on_demand"`
 
 ### Homebrew (macOS / Linux)
 
@@ -145,6 +147,7 @@ Download from [GitHub Releases](https://github.com/muimsd/tilefeed/releases):
 
 ```bash
 tilefeed generate            # full tile generation from PostGIS
+tilefeed generate --resume   # resume memory/auto builds a killed run left (data unchanged)
 tilefeed watch               # watch LISTEN/NOTIFY for incremental updates
 tilefeed run                 # generate then watch
 tilefeed serve               # generate, start HTTP server, and watch
@@ -212,6 +215,7 @@ mbtiles_path = "./basemap.mbtiles"
 min_zoom = 0
 max_zoom = 14
 # generation_backend = "native"  # no external tools needed
+# generation_backend = "auto"    # in memory, by chunks or tile by tile, as it fits
 # generation_backend = "on_demand"  # render tiles when requested, nothing up front
 
 [[sources.layers]]
@@ -292,6 +296,7 @@ codes and errors.
 |-----|-------------|
 | [Configuration Reference](docs/configuration.md) | All config fields, sections, and generation backends |
 | [Tippecanoe Settings](docs/tippecanoe.md) | Fine-tuning Tippecanoe tile generation |
+| [Memory Backend](docs/memory-backend.md) | Generating in memory: `auto`, budgets, jobs, tile limits, pre-building on-demand sources |
 | [Tile Serving](docs/serving.md) | Built-in HTTP server, SSE, webhooks, and external alternatives |
 | [Admin API](docs/admin-api.md) | Adding, replacing and removing sources at runtime |
 | [Metrics](docs/metrics.md) | Prometheus metrics, scrape setup, and example queries |

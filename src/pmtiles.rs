@@ -19,7 +19,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::collections::HashMap;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::mbtiles::MbtilesStore;
 
@@ -636,6 +636,17 @@ pub fn export_mbtiles(input: &str, output: &str) -> Result<ExportStats> {
     let metadata: HashMap<String, String> = store.get_all_metadata()?.into_iter().collect();
 
     let staging_path = format!("{}.tiles-staging", output);
+    // The archive is written beside the output and moved over it once
+    // verified, so a crash never leaves a truncated archive in its place;
+    // what a crashed export left of either file goes now.
+    let partial_path = format!("{}.partial", output);
+    for stale in [&staging_path, &partial_path] {
+        if std::path::Path::new(stale).exists() {
+            warn!("Removing {}, left by an export that didn't finish", stale);
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+    let _partial = StagingFile(partial_path.clone());
     let staging = std::fs::File::create(&staging_path)
         .with_context(|| format!("Failed to create staging file {}", staging_path))?;
     // Whatever happens next, don't leave the staging file behind
@@ -763,8 +774,8 @@ pub fn export_mbtiles(input: &str, output: &str) -> Result<ExportStats> {
     };
 
     {
-        let out = std::fs::File::create(output)
-            .with_context(|| format!("Failed to create {}", output))?;
+        let out = std::fs::File::create(&partial_path)
+            .with_context(|| format!("Failed to create {}", partial_path))?;
         let mut out = BufWriter::new(out);
         out.write_all(&header.to_bytes())?;
         out.write_all(&root)?;
@@ -774,10 +785,13 @@ pub fn export_mbtiles(input: &str, output: &str) -> Result<ExportStats> {
         let mut staged = std::fs::File::open(&staging_path)?;
         std::io::copy(&mut staged, &mut out)?;
         out.flush()?;
+        out.get_ref().sync_all()?;
     }
 
     let bytes_written = data_offset + data_len;
-    let tiles_verified = verify_against_source(output, &store, &sample_tile_ids(&entries))?;
+    let tiles_verified = verify_against_source(&partial_path, &store, &sample_tile_ids(&entries))?;
+    std::fs::rename(&partial_path, output)
+        .with_context(|| format!("Failed to move {} to {}", partial_path, output))?;
 
     Ok(ExportStats {
         addressed_tiles,
@@ -1293,6 +1307,29 @@ mod tests {
 
         let _ = std::fs::remove_file(&input);
         let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn test_export_replaces_the_output_whole_and_clears_what_a_crash_left() {
+        let input = fixture_mbtiles();
+        let output = temp_path(".pmtiles");
+        std::fs::write(&output, b"the archive before").unwrap();
+        std::fs::write(format!("{output}.partial"), b"half an archive").unwrap();
+        std::fs::write(format!("{output}.tiles-staging"), b"tiles").unwrap();
+        export_mbtiles(&input, &output).unwrap();
+        open_archive(&output).verify().unwrap();
+        assert!(!std::path::Path::new(&format!("{output}.partial")).exists());
+        assert!(!std::path::Path::new(&format!("{output}.tiles-staging")).exists());
+
+        // A failed export leaves the archive there as it was.
+        let empty = temp_path(".mbtiles");
+        MbtilesStore::create(&empty).unwrap();
+        assert!(export_mbtiles(&empty, &output).is_err());
+        open_archive(&output).verify().unwrap();
+        assert!(!std::path::Path::new(&format!("{output}.partial")).exists());
+        for p in [&input, &output, &empty] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

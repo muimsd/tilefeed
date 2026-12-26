@@ -147,6 +147,7 @@ async fn publish_to_s3(source_path: &str, destination: &str, args: &[String]) ->
         .args(args);
 
     let output = cmd
+        .kill_on_drop(true)
         .output()
         .await
         .context("Failed to run aws CLI for S3 publish. Is aws installed and configured?")?;
@@ -167,6 +168,7 @@ async fn run_publish_command(command: &str, source_path: &str, reason: &str) -> 
         .arg(command)
         .env("TILEFEED_MBTILES_PATH", source_path)
         .env("TILEFEED_PUBLISH_REASON", reason)
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("Failed to run publish command '{}'", command))?;
@@ -177,6 +179,7 @@ async fn run_publish_command(command: &str, source_path: &str, reason: &str) -> 
         .arg(command)
         .env("TILEFEED_MBTILES_PATH", source_path)
         .env("TILEFEED_PUBLISH_REASON", reason)
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("Failed to run publish command '{}'", command))?;
@@ -248,6 +251,7 @@ async fn publish_to_mapbox(source_path: &str, tileset_id: &str, token: &str) -> 
         .env("AWS_SESSION_TOKEN", &creds.session_token);
 
     let output = cmd
+        .kill_on_drop(true)
         .output()
         .await
         .context("Failed to run aws CLI for Mapbox staging upload. Is aws installed?")?;

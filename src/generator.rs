@@ -16,6 +16,24 @@ pub async fn generate_source(
     tippecanoe_bin: Option<&str>,
     ogr2ogr_bin: Option<&str>,
 ) -> Result<()> {
+    generate_source_with(
+        source,
+        reader,
+        tippecanoe_bin,
+        ogr2ogr_bin,
+        crate::memory::Start::default(),
+    )
+    .await
+}
+
+/// [`generate_source`]; a `memory` or `auto` build starts as `start` says.
+pub async fn generate_source_with(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    tippecanoe_bin: Option<&str>,
+    ogr2ogr_bin: Option<&str>,
+    start: crate::memory::Start,
+) -> Result<()> {
     // A regeneration is how a changed table is picked up: don't prefilter
     // its queries with an SRID looked up before the change.
     reader.forget_srids();
@@ -26,6 +44,10 @@ pub async fn generate_source(
         GenerationBackend::Gdal => generate_with_gdal(source, reader, ogr2ogr_bin).await,
         GenerationBackend::Native => generate_with_native(source, reader).await,
         GenerationBackend::OnDemand => prepare_on_demand(source, reader).await,
+        GenerationBackend::Memory => {
+            crate::memory::generate(source, reader, tippecanoe_bin, start).await
+        }
+        GenerationBackend::Auto => crate::memory::generate_auto(source, reader, start).await,
     }
 }
 
@@ -89,6 +111,23 @@ pub async fn render_tile(
     reader: &PostgisReader,
     tile: &TileCoord,
 ) -> Result<Option<Vec<u8>>> {
+    let started = std::time::Instant::now();
+    let result = render_tile_with_encoder(source, reader, tile).await;
+    crate::metrics::metrics()
+        .tile_render_zoom_duration
+        .with(&[&tile.z.to_string()])
+        .observe_since(started);
+    result
+}
+
+async fn render_tile_with_encoder(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    tile: &TileCoord,
+) -> Result<Option<Vec<u8>>> {
+    if source.uses_memory_encoder() {
+        return crate::memory::render_tile(source, reader, tile).await;
+    }
     let tile_layers = source.tile_layers_at_zoom(tile.z);
     let features = fetch_tile_features(reader, tile, &tile_layers).await?;
     if features.is_empty() {
@@ -117,7 +156,7 @@ fn reduced_layers(tile_layers: &[TileLayer<'_>]) -> HashSet<String> {
 /// Whether any of the tile's layers has a row in it before point thinning.
 /// Thinning can empty a tile whose children still hold points, so the walk
 /// must not decide where to descend from the thinned rows alone.
-async fn has_unthinned_features(
+pub(crate) async fn has_unthinned_features(
     reader: &PostgisReader,
     tile_layers: &[TileLayer<'_>],
     tile: &TileCoord,
@@ -161,9 +200,12 @@ pub fn check_required_tools(
     tippecanoe_bin: Option<&str>,
     ogr2ogr_bin: Option<&str>,
 ) -> Result<()> {
-    let needs_tippecanoe = sources
-        .iter()
-        .any(|s| matches!(s.generation_backend, GenerationBackend::Tippecanoe));
+    // A memory build that falls back to Tippecanoe needs it too.
+    let needs_tippecanoe = sources.iter().any(|s| {
+        matches!(s.generation_backend, GenerationBackend::Tippecanoe)
+            || (matches!(s.generation_backend, GenerationBackend::Memory)
+                && s.memory_fallback() == crate::config::MemoryFallback::Tippecanoe)
+    });
     let needs_gdal = sources
         .iter()
         .any(|s| matches!(s.generation_backend, GenerationBackend::Gdal));
@@ -282,7 +324,7 @@ async fn cleanup_temp(geojson_files: &[ExportedLayer], temp_dir: &std::path::Pat
 // Tippecanoe backend
 // ---------------------------------------------------------------------------
 
-async fn generate_with_tippecanoe(
+pub(crate) async fn generate_with_tippecanoe(
     source: &SourceConfig,
     reader: &PostgisReader,
     tippecanoe_bin: Option<&str>,
@@ -483,7 +525,10 @@ fn gdal_layer_zoom_args(zoom_override: Option<(u8, u8)>) -> Vec<String> {
 // Native Rust backend (no external dependencies)
 // ---------------------------------------------------------------------------
 
-async fn generate_with_native(source: &SourceConfig, reader: &PostgisReader) -> Result<()> {
+pub(crate) async fn generate_with_native(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+) -> Result<()> {
     info!(
         "Generating MBTiles natively for source '{}' (zoom {}-{})",
         source.name, source.min_zoom, source.max_zoom
@@ -629,7 +674,7 @@ async fn fetch_tile_features(
 
 /// Whether any of `layers` has a feature (or label point) in the tile. Used for
 /// layers that start deeper, to decide which tiles the walk descends into.
-async fn any_layer_has_features(
+pub(crate) async fn any_layer_has_features(
     reader: &PostgisReader,
     layers: &[&LayerConfig],
     tile: &TileCoord,
@@ -661,6 +706,8 @@ mod tests {
             database: None,
             channel: None,
             max_concurrent_renders: None,
+            memory: Default::default(),
+            build_dir: None,
         }
     }
 
@@ -714,6 +761,16 @@ mod tests {
         let sources = vec![sample_source(GenerationBackend::Gdal)];
         let result = check_required_tools(&sources, None, Some("nonexistent_xyz_12345"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_check_required_tools_memory_needs_tippecanoe_only_to_fall_back_to_it() {
+        let mut source = sample_source(GenerationBackend::Memory);
+        assert!(
+            check_required_tools(&[source.clone()], Some("nonexistent_xyz_12345"), None).is_ok()
+        );
+        source.memory.fallback = Some(crate::config::MemoryFallback::Tippecanoe);
+        assert!(check_required_tools(&[source], Some("nonexistent_xyz_12345"), None).is_err());
     }
 
     #[test]
