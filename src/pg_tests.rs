@@ -6126,6 +6126,81 @@ table = "parks"
     listener.abort();
 }
 
+/// A redraw page rendered for a definition that is replaced (same file,
+/// same open store) before the page is written is never stored: those are
+/// the old definition's tiles. The new definition catches up itself.
+#[tokio::test]
+async fn a_redraw_never_writes_a_replaced_definitions_page() {
+    let Some(db) = TestDb::new(
+        "it_rc_rdswap",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('parks', '', 'it_rc_rdswap');",
+            square(PARIS.0, PARIS.1, 0.002),
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut d = Dynamic::start(&db);
+    let definition = |renders: usize| {
+        serde_json::json!({
+            "name": "rc-rdswap",
+            "generation_backend": "native",
+            "mbtiles_path": "rc-rdswap.mbtiles",
+            "channel": "it_rc_rdswap",
+            "min_zoom": 10,
+            "max_zoom": 12,
+            "max_concurrent_renders": renders,
+            "layers": [{ "name": "parks", "schema": "it_rc_rdswap", "table": "parks" }],
+        })
+    };
+    let mut built: crate::config::SourceConfig = serde_json::from_value(definition(2)).unwrap();
+    built.mbtiles_path = d.h.dir.join("rc-rdswap.mbtiles").to_string_lossy().into();
+    generate_source(&built, &db.reader().await, None, None)
+        .await
+        .unwrap();
+    let (status, body) = d.h.put("rc-rdswap", definition(2)).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    d.listening(&["it_rc_rdswap"]).await;
+    let stored = || async {
+        let source = d.h.registry.get("rc-rdswap").unwrap();
+        let store = source.store.lock().await;
+        names_at(&store, "parks", PARIS, 12)
+    };
+    assert_eq!(stored().await, BTreeSet::from(["Luxembourg".to_string()]));
+
+    let first = crate::updater::test::hold_next_redraw_write("rc-rdswap");
+    kill_listener(&db, &d.h.registry, "it_rc_rdswap").await;
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), first.started.notified())
+        .await
+        .expect("no redraw");
+    // Rendered for the old definition; replaced before it is written.
+    let (status, body) = d.h.put("rc-rdswap", definition(3)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let second = crate::updater::test::hold_next_redraw_write("rc-rdswap");
+    first.go.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), second.started.notified())
+        .await
+        .expect("the new definition doesn't catch up");
+    assert_eq!(
+        stored().await,
+        BTreeSet::from(["Luxembourg".to_string()]),
+        "the replaced definition's page was written"
+    );
+    second.go.notify_one();
+    caught_up(&mut d.rx, &["rc-rdswap"]).await;
+    assert_eq!(stored().await, BTreeSet::from(["Jardin".to_string()]));
+    drop(d);
+    db.exec("DROP SCHEMA it_rc_rdswap CASCADE").await;
+}
+
 /// An admin source serving a file tilefeed doesn't generate has its stored
 /// tiles redrawn after the listener reconnects.
 #[tokio::test]
