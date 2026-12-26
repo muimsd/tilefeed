@@ -5776,6 +5776,13 @@ table = "parks"
             .get()
             >= 1
     );
+    // Its status: regenerated, and no longer catching up.
+    let status = status_until(&registry, "it_rc_gen", 5, |s| {
+        s.state == crate::status::State::Idle
+    })
+    .await;
+    assert!(status.last_generate_at.is_some(), "{status:?}");
+    assert!(status.last_generate_ms.is_some(), "{status:?}");
     listener.abort();
 }
 
