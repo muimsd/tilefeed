@@ -28,8 +28,10 @@ jobs:
     strategy:
       matrix:
         include:
-          # Pinned: in v0.18.0 this job waited ~15 minutes for a macos-latest
-          # runner and was cancelled three times (macos-14 is retired).
+          # macos-15 rather than macos-latest: v0.18.0's job was cancelled
+          # three times after ~15 minutes without a macos-latest runner
+          # (macos-14 is retired). No guarantee of a runner either: if it is
+          # cancelled waiting, re-run the failed jobs.
           - os: macos-15
             target: aarch64-apple-darwin
             artifact: tilefeed
