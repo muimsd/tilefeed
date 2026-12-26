@@ -507,8 +507,9 @@ fn cell_y_sql(g: &str) -> String {
 }
 
 /// The EPSG:4326 envelope of quadkey cell (`level`, `cx`, `cy`), as SQL,
-/// grown by 1e-9° so a point on its edge is never lost to rounding (the
-/// exact cell test follows). A cell on the square's edge reaches past it,
+/// grown by 1e-9° so a point that rounding puts in the cell meets it (the
+/// exact cell test follows): a point at 3e-15° north lands in the row south
+/// of the equator, whose envelope ends at 0. A cell on the square's edge reaches past it,
 /// as far as the clamped cells of [`cell_x_sql`] and [`cell_y_sql`] do: the
 /// north row to the pole and beyond, and so on.
 fn cell_envelope_sql(level: &str, cx: &str, cy: &str) -> String {

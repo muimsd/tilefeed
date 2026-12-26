@@ -10107,12 +10107,16 @@ async fn the_walk_finds_first_points_at_the_edges_of_the_map() {
         (-179.9999999, 85.06),
         (0.0, 0.0),
         (90.0, -45.0),
-        // Latitudes a hair north of their cells' envelopes, as rounding
-        // computes them: found only with the probes' margin.
+        // A hair outside their cells' envelopes, as rounding computes the
+        // cells: a hair off a float4 box (the index's, rounded outward)...
         (30.0, 7.814019999996977),
         (-60.0, 50.05851122287741),
         (120.0, -50.31692898749565),
         (-100.0, 25.583294451771057),
+        // ... and off 0, which float4 holds exactly: found only with the
+        // probes' margin.
+        (-77.63457177707363, 3e-15),
+        (-3e-15, 20.0),
     ];
     let rows: Vec<String> = spots
         .iter()
