@@ -5396,3 +5396,100 @@ async fn statement_timeout_and_application_name_reach_the_server() {
         settings("45s", "it-session-admin")
     );
 }
+
+// --- `[database]` passwords ------------------------------------------------
+
+/// `database_toml()` without the lines setting `keys`.
+fn database_toml_without(keys: &[&str]) -> String {
+    database_toml()
+        .unwrap()
+        .lines()
+        .filter(|line| !keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// A `tilefeed generate` job with `database` as its `[database]` table and
+/// one native source drawing `schema.parks`, its `[sources.database]` table
+/// being `own` (none when empty); loaded as `generate` loads it, generated
+/// through `generate`'s path, and the park's features at z12 returned.
+async fn generate_job(db: &TestDb, schema: &str, database: &str, own: &str) -> usize {
+    let out = db.dir.join(format!("{schema}.mbtiles"));
+    let own = if own.is_empty() {
+        String::new()
+    } else {
+        format!("[sources.database]\n{own}\n")
+    };
+    let toml = format!(
+        "{database}\n[[sources]]\nname = {schema:?}\nmbtiles_path = {:?}\nmin_zoom = 10\n\
+         max_zoom = 12\ngeneration_backend = \"native\"\n\n{own}\n[[sources.layers]]\n\
+         name = \"{schema}_parks\"\nschema = {schema:?}\ntable = \"parks\"\n",
+        out.to_str().unwrap()
+    );
+    let path = db.dir.join(format!("{schema}.toml"));
+    std::fs::write(&path, toml).unwrap();
+    let job = load_config(path.to_str().unwrap()).expect("job config");
+    let reader = crate::default_generation_reader(&job)
+        .await
+        .expect("[database] reader");
+    crate::generate_all_sources(&job, &reader, &create_event_bus(), true, Default::default())
+        .await
+        .expect("generate");
+    let store = MbtilesStore::open(out.to_str().unwrap()).unwrap();
+    layers_at(&store, PARIS.0, PARIS.1, 12)
+        .get(&format!("{schema}_parks"))
+        .map_or(0, Vec::len)
+}
+
+async fn parks_db(schema: &str) -> Option<TestDb> {
+    TestDb::new(
+        schema,
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        ADMIN_ONLY,
+    )
+    .await
+}
+
+/// A builder's job where every source has its own `database` (its password
+/// from `password_env`) needs nothing from `[database]`: `generate` must not
+/// connect through it. Here it couldn't: no password and no such database.
+#[tokio::test]
+async fn generate_with_every_source_on_its_own_database_never_connects_default() {
+    let schema = "it_dbpass_own";
+    let Some(db) = parks_db(schema).await else {
+        return;
+    };
+    // A variable no other test sets.
+    let var = "TILEFEED_TEST_PG_OWN_DATABASE_PASSWORD";
+    std::env::set_var(var, &db.config.database.password);
+    let database = format!(
+        "{}password = \"\"\ndbname = \"tilefeed_no_such_database\"\n",
+        database_toml_without(&["password", "dbname"])
+    );
+    let own = format!(
+        "dbname = {:?}\npassword_env = \"{var}\"",
+        db.config.database.dbname
+    );
+    assert_eq!(generate_job(&db, schema, &database, &own).await, 1);
+}
+
+/// `[database] password_env` instead of `password`: the job connects with
+/// the variable's value.
+#[tokio::test]
+async fn database_password_env_connects() {
+    let schema = "it_dbpass_env";
+    let Some(db) = parks_db(schema).await else {
+        return;
+    };
+    let var = "TILEFEED_TEST_PG_DATABASE_PASSWORD_ENV";
+    std::env::set_var(var, &db.config.database.password);
+    let database = format!(
+        "{}password_env = \"{var}\"\n",
+        database_toml_without(&["password"])
+    );
+    assert_eq!(generate_job(&db, schema, &database, "").await, 1);
+}

@@ -1984,6 +1984,7 @@ mod tests {
             port: 1,
             user: "u".into(),
             password: String::new(),
+            password_env: None,
             dbname: "d".into(),
             pool_size: Some(1),
             sslmode: crate::config::SslMode::Disable,

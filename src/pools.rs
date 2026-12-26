@@ -170,6 +170,7 @@ mod tests {
             port: 1,
             user: user.to_string(),
             password: password.to_string(),
+            password_env: None,
             dbname: "tenant".to_string(),
             pool_size: None,
             sslmode: SslMode::Disable,

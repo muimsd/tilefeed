@@ -1,6 +1,6 @@
 # Configuration Reference
 
-tilefeed reads a TOML configuration file (default: `config.toml`). All fields can be overridden with environment variables using the `TILES_` prefix and `__` as section separator.
+tilefeed reads a TOML configuration file (default: `config.toml`). All fields can be overridden with environment variables using the `TILES_` prefix and `__` between a section and its keys (`TILES_DATABASE__PASSWORD` is `[database] password`; a top-level key is `TILES_` and its name, e.g. `TILES_TIPPECANOE_BIN`). A variable takes precedence over the file.
 
 ## Environment Variables
 
@@ -10,6 +10,16 @@ export TILES_DATABASE__PORT=5432
 export TILES_DATABASE__USER=myuser
 export TILES_DATABASE__PASSWORD=secret
 export TILES_DATABASE__DBNAME=geodata
+```
+
+Or keep only the password out of the file with `[database] password_env`,
+which names the variable to read it from:
+
+```toml
+[database]
+host = "db.example.com"
+user = "myuser"
+password_env = "GEODATA_PASSWORD"
 ```
 
 You can also use a `.env` file in the project directory.
@@ -115,7 +125,8 @@ min_zoom = 6   # only in tiles at zoom 6-14 (the source's max_zoom)
 | `host` | string | yes | PostgreSQL host |
 | `port` | int | yes | PostgreSQL port |
 | `user` | string | yes | Database user |
-| `password` | string | yes | Database password |
+| `password` | string | no | Database password. Unset (or `""`): none, for trust, peer or certificate authentication. Not with `password_env`. |
+| `password_env` | string | no | Read the password from this environment variable instead, when the config is loaded (a missing variable is an error then). Setting both it and a non-empty `password` is an error, including a `password` from `TILES_DATABASE__PASSWORD`. Like the password, it isn't part of what a build's work file and crash journal are matched by. |
 | `dbname` | string | yes | Database name |
 | `pool_size` | int | no | Connection pool size |
 | `sslmode` | string | no | TLS mode, libpq semantics: `"disable"`, `"prefer"` (default), `"require"`, `"verify-ca"`, `"verify-full"` |
@@ -249,6 +260,11 @@ A source's own connection settings. Every key left out comes from `[database]`.
 | `host`, `port`, `dbname`, `user`, `sslmode`, `sslrootcert`, `statement_timeout_ms`, `application_name` | | As in `[database]` |
 | `password` | string | The password. Not with `password_env`. |
 | `password_env` | string | Read the password from this environment variable instead (for admin API definitions it must start with `[admin] password_env_prefix`) |
+
+A `generate` (and `run` or `serve` when they generate) whose every source has
+its own `database` never connects through `[database]`, so a job file for a
+separate builder can leave `[database]`'s password out and give each source
+`password_env`.
 
 With neither `password` nor `password_env`, `[database]`'s password is used only
 when `host`, `port`, `user`, `sslmode` and `sslrootcert` are all `[database]`'s; otherwise none is sent

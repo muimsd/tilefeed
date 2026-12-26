@@ -91,7 +91,16 @@ pub struct DatabaseConfig {
     pub host: String,
     pub port: u16,
     pub user: String,
+    /// The password. Optional: none (trust, peer or certificate
+    /// authentication), or read from `password_env`. Once loaded it holds the
+    /// password whichever way it was given.
+    #[serde(default)]
     pub password: String,
+    /// Name of an environment variable holding the password, so the password
+    /// needn't be in the file. `load_config` reads it into `password` and
+    /// unsets this. Not with a non-empty `password`.
+    #[serde(default)]
+    pub password_env: Option<String>,
     pub dbname: String,
     pub pool_size: Option<usize>,
     /// TLS mode for PostgreSQL connections, with libpq semantics:
@@ -123,6 +132,7 @@ impl std::fmt::Debug for DatabaseConfig {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &REDACTED)
+            .field("password_env", &self.password_env)
             .field("dbname", &self.dbname)
             .field("pool_size", &self.pool_size)
             .field("sslmode", &self.sslmode)
@@ -215,6 +225,17 @@ pub fn check_session_settings(
     Ok(())
 }
 
+/// `password_env` must be a variable's name (letters, digits and `_`).
+fn check_password_env(var: &str, what: &str) -> anyhow::Result<()> {
+    let ok = !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok {
+        anyhow::bail!(
+            "{what}: password_env must name an environment variable (letters, digits and _)"
+        );
+    }
+    Ok(())
+}
+
 impl SourceDatabaseConfig {
     /// Static checks, run with the rest of the config's validation.
     pub fn validate(&self, what: &str) -> anyhow::Result<()> {
@@ -222,12 +243,7 @@ impl SourceDatabaseConfig {
             anyhow::bail!("{what}: set password or password_env, not both");
         }
         if let Some(var) = &self.password_env {
-            let ok = !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !ok {
-                anyhow::bail!(
-                    "{what}: password_env must name an environment variable (letters, digits and _)"
-                );
-            }
+            check_password_env(var, what)?;
         }
         if self.host.as_deref().is_some_and(|h| h.trim().is_empty()) {
             anyhow::bail!("{what}: host is empty");
@@ -278,6 +294,7 @@ impl SourceDatabaseConfig {
             port,
             user,
             password,
+            password_env: None,
             dbname: self
                 .dbname
                 .clone()
@@ -1133,6 +1150,18 @@ pub fn statement_timeout_option(ms: u64) -> String {
 }
 
 impl DatabaseConfig {
+    /// Read `password_env` into `password`, leaving `password_env` unset so
+    /// that the loaded config passes `validate` again (run by `load_config`,
+    /// after `validate`). The error names the variable, never its value.
+    pub fn read_password_env(&mut self) -> anyhow::Result<()> {
+        if let Some(var) = self.password_env.take() {
+            self.password = std::env::var(&var).map_err(|_| {
+                anyhow::anyhow!("[database] password_env: environment variable {var} is not set")
+            })?;
+        }
+        Ok(())
+    }
+
     /// Build a tokio-postgres config. Values are set field by field, so
     /// passwords containing spaces or quotes need no escaping.
     pub fn pg_config(&self) -> tokio_postgres::Config {
@@ -1440,14 +1469,29 @@ impl WebhookConfig {
 }
 
 pub fn load_config(path: &str) -> anyhow::Result<AppConfig> {
+    load_config_with(path, environment())
+}
+
+/// [`load_config`], with `env` as the environment layer.
+fn load_config_with(path: &str, env: config::Environment) -> anyhow::Result<AppConfig> {
     let settings = config::Config::builder()
         .add_source(config::File::with_name(path))
-        .add_source(config::Environment::with_prefix("TILES"))
+        .add_source(env)
         .build()?;
 
-    let cfg: AppConfig = settings.try_deserialize()?;
+    let mut cfg: AppConfig = settings.try_deserialize()?;
     cfg.validate()?;
+    cfg.database.read_password_env()?;
     Ok(cfg)
+}
+
+/// The environment layer over the config file: `TILES_` then the key, with
+/// `__` between nested keys (`TILES_DATABASE__PASSWORD` is `[database]
+/// password`, `TILES_TIPPECANOE_BIN` is `tippecanoe_bin`).
+fn environment() -> config::Environment {
+    config::Environment::with_prefix("TILES")
+        .prefix_separator("_")
+        .separator("__")
 }
 
 impl AppConfig {
@@ -1484,6 +1528,12 @@ impl AppConfig {
             self.database.application_name.as_deref(),
             "[database]",
         )?;
+        if let Some(var) = &self.database.password_env {
+            check_password_env(var, "[database]")?;
+            if !self.database.password.is_empty() {
+                anyhow::bail!("[database]: set password or password_env, not both");
+            }
+        }
         if let Some(db) = &self.updates.listen_database {
             db.validate("[updates] listen_database")?;
         }
@@ -1783,6 +1833,7 @@ mod tests {
             port: 5432,
             user: "tiles".into(),
             password: "default-pw".into(),
+            password_env: None,
             dbname: "geo".into(),
             pool_size: Some(4),
             sslmode: SslMode::VerifyFull,
@@ -1862,6 +1913,7 @@ mod tests {
                 port: 5432,
                 user: "postgres".to_string(),
                 password: "secret".to_string(),
+                password_env: None,
                 dbname: "testdb".to_string(),
                 pool_size: None,
                 sslmode: SslMode::default(),
@@ -2241,6 +2293,7 @@ mod tests {
             port: 6543,
             user: "u".to_string(),
             password: "has space'quote".to_string(),
+            password_env: None,
             dbname: "d".to_string(),
             pool_size: None,
             sslmode: SslMode::Require,
@@ -2556,6 +2609,106 @@ mod tests {
             .and_then(|cfg| cfg.validate().map(|_| cfg));
         let _ = std::fs::remove_dir_all(&dir);
         result
+    }
+
+    // --- [database] password and the environment layer ---
+
+    /// `load_config`, with `env` instead of the process's `TILES_*`.
+    fn load_with_env(toml: &str, env: &[(&str, &str)]) -> anyhow::Result<AppConfig> {
+        let dir = std::env::temp_dir().join(format!(
+            "tilefeed-cfg-env-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        let map: config::Map<String, String> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let result = load_config_with(path.to_str().unwrap(), environment().source(Some(map)));
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    const ONE_SOURCE: &str = "[[sources]]\nname = \"s\"\nmbtiles_path = \"/tmp/s.mbtiles\"\n\
+        min_zoom = 0\nmax_zoom = 4\n\n[[sources.layers]]\nname = \"l\"\ntable = \"t\"\n";
+
+    #[test]
+    fn nested_keys_are_overridden_by_double_underscore_variables() {
+        let toml = format!(
+            "tippecanoe_bin = \"tippecanoe\"\n\n[database]\nhost = \"db\"\nport = 5432\n\
+             user = \"u\"\npassword = \"from-file\"\ndbname = \"d\"\n\n{ONE_SOURCE}"
+        );
+        let cfg = load_with_env(
+            &toml,
+            &[
+                ("TILES_DATABASE__PASSWORD", "from-env"),
+                ("TILES_DATABASE__PORT", "6543"),
+                ("TILES_TIPPECANOE_BIN", "/opt/tippecanoe"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.database.password, "from-env");
+        assert_eq!(cfg.database.port, 6543);
+        assert_eq!(cfg.database.host, "db");
+        // A top-level key with `_` in its name is still one key.
+        assert_eq!(cfg.tippecanoe_bin.as_deref(), Some("/opt/tippecanoe"));
+    }
+
+    #[test]
+    fn database_password_is_optional_and_read_from_password_env() {
+        let db = "[database]\nhost = \"db\"\nport = 5432\nuser = \"u\"\ndbname = \"d\"\n";
+        // No password at all: none (trust, peer or certificate authentication).
+        let cfg = load_with_env(&format!("{db}\n{ONE_SOURCE}"), &[]).unwrap();
+        assert_eq!(cfg.database.password, "");
+
+        // A variable no other test sets, so parallel tests can't race on it.
+        let var = "TILEFEED_TEST_CONFIG_DATABASE_PASSWORD_ENV";
+        std::env::set_var(var, "pw-from-env");
+        let with_env = format!("{db}password_env = \"{var}\"\n\n{ONE_SOURCE}");
+        let cfg = load_with_env(&with_env, &[]).unwrap();
+        assert_eq!(cfg.database.password, "pw-from-env");
+        assert_eq!(
+            cfg.database.pg_config().get_password(),
+            Some(&b"pw-from-env"[..])
+        );
+        let debug = format!("{:?}", cfg.database);
+        assert!(!debug.contains("pw-from-env"), "{debug}");
+        // Read once: the loaded config validates again.
+        assert_eq!(cfg.database.password_env, None);
+        cfg.validate().unwrap();
+        // A source on the same server and role inherits it, as it would `password`.
+        let source = SourceDatabaseConfig {
+            dbname: Some("other".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            source.resolve(&cfg.database).unwrap().password,
+            "pw-from-env"
+        );
+        assert_eq!(source.resolve(&cfg.database).unwrap().password_env, None);
+
+        // `password = ""` counts as unset (configs had to write it before).
+        let empty = format!("{db}password = \"\"\npassword_env = \"{var}\"\n\n{ONE_SOURCE}");
+        assert_eq!(
+            load_with_env(&empty, &[]).unwrap().database.password,
+            "pw-from-env"
+        );
+
+        let both = format!("{db}password = \"x\"\npassword_env = \"{var}\"\n\n{ONE_SOURCE}");
+        let err = load_with_env(&both, &[]).unwrap_err().to_string();
+        assert!(err.contains("not both"), "{err}");
+
+        let bad = format!("{db}password_env = \"NOT-A-NAME\"\n\n{ONE_SOURCE}");
+        let err = load_with_env(&bad, &[]).unwrap_err().to_string();
+        assert!(err.contains("must name an environment variable"), "{err}");
+
+        let unset = "TILEFEED_TEST_CONFIG_DATABASE_PASSWORD_ENV_UNSET";
+        let missing = format!("{db}password_env = \"{unset}\"\n\n{ONE_SOURCE}");
+        let err = load_with_env(&missing, &[]).unwrap_err().to_string();
+        assert!(err.contains(unset) && err.contains("not set"), "{err}");
     }
 
     // --- the memory backend ---

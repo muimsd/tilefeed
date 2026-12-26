@@ -868,6 +868,7 @@ mod tests {
                 port: 5432,
                 user: "postgres".to_string(),
                 password: "secret".to_string(),
+                password_env: None,
                 dbname: "test".to_string(),
                 pool_size: None,
                 sslmode: SslMode::default(),

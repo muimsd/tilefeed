@@ -249,7 +249,7 @@ async fn main() -> Result<()> {
 
             match cli.command {
                 Commands::Generate { .. } => {
-                    let reader = postgis::PostgisReader::connect(&app_config.database).await?;
+                    let reader = default_generation_reader(&app_config).await?;
                     let generated = or_shutdown(
                         "generation",
                         generate_all_sources(&app_config, &reader, &event_tx, true, start),
@@ -280,7 +280,7 @@ async fn main() -> Result<()> {
                     if skip_generate {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
-                        let reader = postgis::PostgisReader::connect(&app_config.database).await?;
+                        let reader = default_generation_reader(&app_config).await?;
                         if or_shutdown(
                             "generation",
                             generate_all_sources(&app_config, &reader, &event_tx, true, start),
@@ -304,7 +304,7 @@ async fn main() -> Result<()> {
                     if skip_generate {
                         info!("Skipping generation, serving the existing MBTiles...");
                     } else if !app_config.sources.is_empty() {
-                        let reader = postgis::PostgisReader::connect(&app_config.database).await?;
+                        let reader = default_generation_reader(&app_config).await?;
                         // Pre-builds run in the background once serving.
                         if or_shutdown(
                             "generation",
@@ -485,6 +485,20 @@ async fn publish_after_generate(
     }
 
     Ok(())
+}
+
+/// `[database]`'s reader for `generate_all_sources`: connected (so a wrong
+/// setting fails before anything is built) when some source is generated
+/// through it, else lazy and never used. A builder whose every source has its
+/// own `database` may leave `[database]` without a usable password.
+pub(crate) async fn default_generation_reader(
+    config: &config::AppConfig,
+) -> Result<postgis::PostgisReader> {
+    if config.sources.iter().any(|s| s.database.is_none()) {
+        postgis::PostgisReader::connect(&config.database).await
+    } else {
+        postgis::PostgisReader::lazy(&config.database)
+    }
 }
 
 /// The reader a config source with its own `database` is generated through

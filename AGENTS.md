@@ -104,7 +104,7 @@ The config defines `[[sources]]`, each producing an independent MBTiles file wit
 - **`metrics.rs`** — Prometheus registry (counters, gauges, histograms) and text exposition format, plus a dedicated listener for commands with no tile server. Process-wide singleton via `metrics()`. Labels must stay low-cardinality and must never carry request-supplied values.
 - **`storage.rs`** — Publishing abstraction for MBTiles artifact sync to local filesystem, S3 (`aws s3 cp`), Mapbox Studio, or custom shell command.
 - **`tiles.rs`** — Tile math: XYZ coordinate ↔ lon/lat bounds conversion, tiles-for-bounds enumeration, quadtree child expansion (`children_within`).
-- **`config.rs`** — Config deserialization from TOML + env vars (prefix `TILES_`).
+- **`config.rs`** — Config deserialization from TOML + env vars (prefix `TILES_`, `__` between nested keys: `TILES_DATABASE__PASSWORD`).
 - **`pmtiles.rs`** — PMTiles v3 writer: Hilbert tile IDs, varint directories with leaf fallback, content dedup and run collapsing. Archives are verified by re-reading before `export` reports success.
 - **`inspect.rs`** — MBTiles inspection (metadata, tile counts per zoom, sizes).
 - **`validate.rs`** — Config validation against database (tables, columns, triggers).
@@ -136,7 +136,7 @@ The config defines `[[sources]]`, each producing an independent MBTiles file wit
 
 Sources are defined under `[[sources]]` with: `name`, `mbtiles_path`, `min_zoom`, `max_zoom`, `generation_backend`, `watch_files`.
 Layers within each source are defined under `[[sources.layers]]` with: `name`, `table`, `schema`, `geometry_column`, `geometry_columns`, `id_column`, `srid`, `properties`, `filter`, `simplify_tolerance`, `property_rules`, `generate_label_points`, `label_point_method`, `label_point_column`, `generate_boundary_lines`, `min_zoom`, `max_zoom` (per-layer zoom range inside the source's; derived layers inherit it; validated by `AppConfig::validate()` in `load_config`). The `name` field must match the trigger argument in `sql/setup_notify.sql`.
-Database settings live under `[database]` (`host`, `port`, `user`, `password`, `dbname`, `pool_size`, `sslmode`, `sslrootcert`).
+Database settings live under `[database]` (`host`, `port`, `user`, `password`, `password_env` (read into `password` by `load_config`), `dbname`, `pool_size`, `sslmode`, `sslrootcert`).
 Incremental settings live under `[updates]` (`debounce_ms`, `worker_concurrency`, `listen`, `file_poll_secs`).
 Publishing settings live under `[publish]` (`backend`, `destination`, `command`, `args`, `publish_on_generate`, `publish_on_update`).
 HTTP serve settings live under `[serve]` (`host`, `port`, `cors_origins`, `max_age_secs`, `preview`, `public_url`), the tile cache under `[serve.cache]` (`enabled`, `max_size_mb`, `ttl_secs`).
