@@ -465,6 +465,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A regeneration's scratch files (a catch-up's `.catchup`, a watched
+    /// file's `.regen`) have one stable name per source, and what one left
+    /// when the process died goes at the next start, or before the next
+    /// attempt, except the memory build's crash journal: a build killed
+    /// there (an OOM, say) steps the next attempt down.
+    #[test]
+    fn scratch_files_go_but_their_crash_journals_stay() {
+        let dir = temp_dir("scratch");
+        let source: SourceConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                &format!(
+                    r#"
+name = "fw_scratch"
+mbtiles_path = "{}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+generation_backend = "memory"
+
+[[layers]]
+name = "parks"
+table = "parks"
+"#,
+                    dir.display()
+                ),
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        let catchup = crate::updater::catchup_scratch(&source);
+        assert_eq!(
+            catchup,
+            crate::updater::catchup_scratch(&source),
+            "one name per source"
+        );
+        let leave = |scratch: &str| {
+            MbtilesStore::create(scratch).unwrap();
+            let work = format!("{scratch}.build");
+            std::fs::write(&work, b"work").unwrap();
+            std::fs::write(format!("{work}.json"), b"{}").unwrap();
+        };
+        let left = |scratch: &str| {
+            [
+                scratch.to_string(),
+                format!("{scratch}.build"),
+                format!("{scratch}.build.json"),
+            ]
+            .map(|p| std::path::Path::new(&p).exists())
+        };
+        let regen = format!("{}.regen", source.mbtiles_path);
+        for scratch in [&catchup, &regen] {
+            leave(scratch);
+        }
+        remove_stale_scratch(&source);
+        for scratch in [&catchup, &regen] {
+            assert_eq!(left(scratch), [false, false, true], "{scratch}");
+        }
+        // Before an attempt, as at startup; after a finished one, all of it.
+        leave(&catchup);
+        remove_scratch(&source, &catchup, false);
+        assert_eq!(left(&catchup), [false, false, true]);
+        remove_scratch(&source, &catchup, true);
+        assert_eq!(left(&catchup), [false, false, false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn sig(n: u64) -> Signature {
         vec![("a".to_string(), n, None)]
     }
