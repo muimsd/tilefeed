@@ -211,9 +211,10 @@ Each notification names a layer and a row. `sql/setup_notify.sql` sends JSON:
  "old_bounds": {"min_lon": 2.3, "min_lat": 48.8, "max_lon": 2.4, "max_lat": 48.9}}
 ```
 
-`id` is a number for an integer id column and a string for any other type
-(`"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"`), or `null`; it is looked up as the
-layer's id column needs ([Feature ids](#feature-ids)). `old_bounds`, on
+`id` is a number for an integer id column (or a domain over one) and a
+string for any other type (`"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"`), the
+id's [key](#feature-ids), or `null`; it is looked up as the layer's id column
+needs ([Feature ids](#feature-ids)). `old_bounds`, on
 updates and deletes, is where the row was, which is redrawn (or cleared) too.
 A plain `layer:id` payload works as well, the id being everything after the
 first `:`.
@@ -488,11 +489,12 @@ endpoint reports each layer's range as `minzoom`/`maxzoom` in `vector_layers`.
 Every feature in a tile has an MVT id, taken from the layer's `id_column`,
 which may be of any type:
 
-- **`smallint`, `integer`, `bigint`** (and domains over them): the id is the
-  value, exactly as in every earlier version (a negative one as its 64-bit
-  two's complement).
+- **`smallint`, `integer`, `bigint`** (and domains over them, or over such a
+  domain, at any depth): the id is the value, exactly as in every earlier
+  version (a negative one as its 64-bit two's complement).
 - **Any other type** (uuid, text, varchar, numeric, …): the id is the low 53
-  bits of `hashtextextended(id::text, 0)`, computed in PostgreSQL, so every
+  bits of `hashtextextended(key, 0)` of the id's key (below), computed in
+  PostgreSQL, so every
   backend (native, memory, on demand, Tippecanoe and GDAL through the
   GeoJSON export), every update and every PostgreSQL version give a row the
   same id, and a client that keeps ids in a double (JavaScript, MapLibre's
@@ -503,6 +505,25 @@ which may be of any type:
   feature state in a client that keys state by id. Use a property (or
   `promoteId`) when a client must tell every feature apart for certain.
   Point thinning uses the same hash, so it is unchanged by the id type.
+
+An id's **key** is its text, the same in every session, so that a
+notification written under one session's settings finds its row in
+tilefeed's, and the hash doesn't change with them:
+
+| Type (or a domain over it) | Key | Example |
+|---|---|---|
+| `date`, `timestamp` | `to_jsonb(id) #>> '{}'`: ISO 8601, whatever the `DateStyle` | `2024-02-03`, `2024-02-03T04:05:06.5` |
+| `timestamptz` | `to_jsonb(id AT TIME ZONE 'UTC') #>> '{}'`: at UTC, without an offset, whatever the `TimeZone` | `2024-02-03T04:05:06.5` |
+| any other | `id::text` | `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`, `1.50`, `04:05:06.5` |
+
+The text of most types is the same in every session already (uuid, text,
+numeric, `time`, `timetz`). That of `real`, `double precision`
+(`extra_float_digits`), `interval` (`IntervalStyle`), `money`
+(`lc_monetary`) and `bytea` (`bytea_output`) is not, and they have no key
+of their own: an update written by a session with another setting than
+tilefeed's misses its row, and their MVT ids change with tilefeed's
+settings. `tilefeed validate` reports such an id column; use an integer,
+uuid or text id instead.
 
 A row whose id is NULL is drawn with id 0, as before. It can't be looked up
 by id, so its insert or update is drawn when its tiles are redrawn for
@@ -518,7 +539,9 @@ Incremental updates find a changed row by the id its notification gives:
 - Any other type is compared in the column's own type (each id text cast to
   it, as `format_type` names it with the column's modifier), so the
   column's index is used and another spelling of the same value finds the
-  row: an upper-case uuid, or `1.5` for a numeric `1.50`. An id the type
+  row: an upper-case uuid, or `1.5` for a numeric `1.50`. A `timestamptz`
+  id is read at UTC, unless it ends in an offset (`2024-02-03 04:05:06+05:30`,
+  `…Z`). An id the type
   rejects (a malformed uuid, or one a domain's `CHECK` refuses) is ignored
   with a warning, without holding up the rest of its batch; whether it does
   is decided by casting each id alone. Any other error of the lookup (a
@@ -527,8 +550,10 @@ Incremental updates find a changed row by the id its notification gives:
   operator (`json`) is compared as text, which no index answers.
 
 The notify function of [`sql/setup_notify.sql`](../sql/setup_notify.sql)
-sends an integer id as a JSON number, unchanged, and any other as a JSON
-string of its text, which survives quotes, backslashes and any Unicode. A
+sends an integer id as a JSON number, unchanged (a domain over an integer
+too, through domains over domains: an earlier tilefeed reads it as it always
+did), and any other as a JSON string of its key, which survives quotes,
+backslashes and any Unicode. A
 table whose id isn't an integer needs this version of the function: the one
 before kept the id in a `BIGINT` and failed every write of such a row
 (`tilefeed validate` reports a trigger running it). The id text counts

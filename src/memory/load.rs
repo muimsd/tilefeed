@@ -115,12 +115,13 @@ async fn layer_query(
 ) -> Result<LayerQuery> {
     let schema = layer.schema.as_deref().unwrap_or("public");
     let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
-    let id_col = layer.id_column.as_deref().unwrap_or("id");
     let geom_4326 = layer.col_4326(geom_col);
     let g = quote(geom_col);
     let label_col = layer.active_label_column();
     // The MVT id, as the native backend selects it.
     let id_sql = reader.feature_id_sql(client, layer).await?;
+    // The input of point thinning's hash, as the native queries hash it.
+    let id_key = reader.id_key_sql(client, layer).await?;
 
     // Label points: one column per distinct expression (several label
     // layers on a label column all read the column).
@@ -140,7 +141,7 @@ async fn layer_query(
         id_sql.to_string(),
         format!("ST_AsBinary({geom_4326})"),
         properties_sql(layer, schema),
-        point_keep_position_sql(&quote(id_col)),
+        point_keep_position_sql(&id_key),
     ];
     for expr in &exprs {
         select.push(format!("ST_AsBinary({expr})"));
@@ -198,7 +199,7 @@ async fn layer_query(
             // a boundary needs every row the geometry selects.
             let kept = format!(
                 "COALESCE({} < $5::float8, true)",
-                point_keep_position_sql(&quote(id_col))
+                point_keep_position_sql(&id_key)
             );
             if point_keep.is_some() && !boundary {
                 reads_keep = true;

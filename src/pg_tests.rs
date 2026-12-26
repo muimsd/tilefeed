@@ -6617,15 +6617,29 @@ impl Watched {
     }
 }
 
+/// The key of an id of `id_type` as SQL over `id`, by the rule the
+/// notify trigger and tilefeed share: the text, but ISO 8601 for dates and
+/// timestamps (at UTC for a `timestamptz`, or a domain `tz_*` over one).
+fn key_of(id_type: &str) -> &'static str {
+    match id_type {
+        "date" | "timestamp" => "to_jsonb(id) #>> '{}'",
+        t if t == "timestamptz" || t.starts_with("tz_") => {
+            "to_jsonb(id AT TIME ZONE 'UTC') #>> '{}'"
+        }
+        _ => "id::text",
+    }
+}
+
 /// The MVT id tilefeed must give the row with id `id` (as text) of
-/// `places`: its id's 53-bit hash.
+/// `places`: its id's key's 53-bit hash.
 async fn hashed_id(db: &TestDb, id_type: &str, id: &str) -> u64 {
     let row = db
         .client
         .query_one(
             &format!(
-                "SELECT hashtextextended(id::text, 0) & 9007199254740991 FROM places
-                 WHERE id = $1::text::{id_type} LIMIT 1"
+                "SELECT hashtextextended({}, 0) & 9007199254740991 FROM places
+                 WHERE id = $1::text::{id_type} LIMIT 1",
+                key_of(id_type)
             ),
             &[&id],
         )
@@ -6773,7 +6787,14 @@ fn places_table(id_type: &str, key: &str, layer: &str) -> String {
 }
 
 /// The query an update finds rows with must use the id column's index.
-async fn assert_lookup_uses_index(db: &TestDb, layer: usize, kind_of: &str, id: &str, index: &str) {
+async fn assert_lookup_uses_index(
+    db: &TestDb,
+    layer: usize,
+    kind_of: &str,
+    base: &str,
+    id: &str,
+    index: &str,
+) {
     let reader = db.reader().await;
     let client = reader.client().await.unwrap();
     let layer = &db.config.sources[0].layers[layer];
@@ -6781,7 +6802,8 @@ async fn assert_lookup_uses_index(db: &TestDb, layer: usize, kind_of: &str, id: 
     assert_eq!(
         kind,
         crate::postgis::IdKind::Hashed {
-            type_name: kind_of.into()
+            type_name: kind_of.into(),
+            base: base.into(),
         }
     );
     // Rows without a geometry, never drawn, and announced to nobody.
@@ -6841,7 +6863,7 @@ async fn uuid_ids_are_drawn_and_updated() {
     )
     .await;
     w.listener.abort();
-    assert_lookup_uses_index(&db, 0, "uuid", a, "places_pkey").await;
+    assert_lookup_uses_index(&db, 0, "uuid", "uuid", a, "places_pkey").await;
 }
 
 #[tokio::test]
@@ -6911,7 +6933,7 @@ async fn text_ids_with_any_characters_are_drawn_and_updated() {
         .await;
     w.listener.abort();
 
-    assert_lookup_uses_index(&db, 0, "text", a, "places_id_idx").await;
+    assert_lookup_uses_index(&db, 0, "text", "text", a, "places_id_idx").await;
 }
 
 #[tokio::test]
@@ -6995,9 +7017,13 @@ async fn integer_ids_keep_their_values_and_queries() {
              CREATE TABLE ints (id integer PRIMARY KEY, geom geometry(Point, 4326));
              CREATE DOMAIN gid AS integer;
              CREATE TABLE doms (id gid PRIMARY KEY, name text, geom geometry(Polygon, 4326));
-             INSERT INTO doms VALUES (11, 'D', {});",
+             INSERT INTO doms VALUES (11, 'D', {});
+             CREATE DOMAIN gid2 AS gid;
+             CREATE TABLE doms2 (id gid2 PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO doms2 VALUES (12, 'D2', {});",
             places_table("bigint", "PRIMARY KEY", layer),
-            square(RIO.0, RIO.1, 0.002)
+            square(RIO.0, RIO.1, 0.002),
+            square(SYDNEY.0, SYDNEY.1, 0.002)
         ),
         &format!(
             "{}
@@ -7022,6 +7048,12 @@ table = \"ints\"
 name = \"it_int_doms\"
 schema = \"it_int_ids\"
 table = \"doms\"
+properties = [\"name\"]
+
+[[sources.layers]]
+name = \"it_int_doms2\"
+schema = \"it_int_ids\"
+table = \"doms2\"
 properties = [\"name\"]
 ",
             three_sources("it_int_ids", layer, "")
@@ -7048,10 +7080,15 @@ properties = [\"name\"]
             r#""id""#
         );
     }
-    assert_eq!(
-        reader.id_kind(&client, &kinds[2]).await.unwrap(),
-        IdKind::IntegerDomain
-    );
+    // A domain over an integer, and a domain over that.
+    for layer in &kinds[2..4] {
+        assert_eq!(
+            reader.id_kind(&client, layer).await.unwrap(),
+            IdKind::IntegerDomain,
+            "{}",
+            layer.name
+        );
+    }
     // The same lookup, also with a filter and a label column.
     let mut variants = vec![places.clone()];
     let mut filtered = places.clone();
@@ -7090,6 +7127,12 @@ properties = [\"name\"]
     assert_eq!(
         ids_in(rio.as_deref(), "it_int_doms"),
         BTreeSet::from([(11, "D".to_string())])
+    );
+    let t = tile_at(SYDNEY.0, SYDNEY.1, 12);
+    let sydney = db.store(3).get_tile(t.z, t.x, t.y).unwrap();
+    assert_eq!(
+        ids_in(sydney.as_deref(), "it_int_doms2"),
+        BTreeSet::from([(12, "D2".to_string())])
     );
 
     // Updates by NOTIFY, the id a JSON number.
@@ -7334,7 +7377,12 @@ async fn validate_takes_any_id_type_and_reports_an_old_notify_function() {
                 FOR EACH ROW EXECUTE FUNCTION old_notify();
              CREATE TABLE stale_ints (id int, geom geometry(Point, 4326));
              CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON stale_ints
-                FOR EACH ROW EXECUTE FUNCTION old_notify();"
+                FOR EACH ROW EXECUTE FUNCTION old_notify();
+             CREATE DOMAIN f_d1 AS float8;
+             CREATE DOMAIN f_d2 AS f_d1;
+             CREATE TABLE floats (id f_d2, geom geometry(Point, 4326));
+             CREATE TABLE spans (id interval, geom geometry(Point, 4326));
+             CREATE TABLE stamps (id timestamptz, geom geometry(Point, 4326));"
         ),
         r#"
 [[sources]]
@@ -7363,6 +7411,21 @@ name = "it_vi_missing"
 schema = "it_validate_ids"
 table = "fresh"
 id_column = "nope"
+
+[[sources.layers]]
+name = "it_vi_floats"
+schema = "it_validate_ids"
+table = "floats"
+
+[[sources.layers]]
+name = "it_vi_spans"
+schema = "it_validate_ids"
+table = "spans"
+
+[[sources.layers]]
+name = "it_vi_stamps"
+schema = "it_validate_ids"
+table = "stamps"
 "#,
     )
     .await
@@ -7395,6 +7458,26 @@ id_column = "nope"
     assert!(
         missing[0].contains(r#"ID column "nope" does not exist"#),
         "{missing:?}"
+    );
+    // Ids whose text depends on the session, under domains too (no
+    // trigger on these: that issue aside).
+    let floats = issues(4).await;
+    assert!(
+        floats
+            .iter()
+            .any(|i| i.contains("f_d2, whose text depends on the session's extra_float_digits")),
+        "{floats:?}"
+    );
+    let spans = issues(5).await;
+    assert!(
+        spans.iter().any(|i| i.contains("IntervalStyle")),
+        "{spans:?}"
+    );
+    // A timestamptz has a key of its own.
+    let stamps = issues(6).await;
+    assert!(
+        stamps.iter().all(|i| i.contains("No tile_update trigger")),
+        "{stamps:?}"
     );
 }
 
@@ -7575,5 +7658,341 @@ properties = ["name"]
             "{}",
             layer.name
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ids the same in every session
+// ---------------------------------------------------------------------------
+
+/// Switch `db`'s tilefeed connections to a role whose sessions write dates
+/// day first, in Auckland's time zone, with SQL-standard intervals, unlike
+/// the test's own (`writer_session`), and let it read `schema`.
+async fn as_other_session(db: &mut TestDb, schema: &str) {
+    const ROLE: &str = "tilefeed_other_session";
+    const PASSWORD: &str = "other-session";
+    db.client
+        .batch_execute(&format!(
+            "BEGIN;
+             SELECT pg_advisory_xact_lock(7418);
+             DO $$ BEGIN
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ROLE}') THEN
+                     CREATE ROLE {ROLE} LOGIN PASSWORD '{PASSWORD}';
+                 END IF;
+             END $$;
+             ALTER ROLE {ROLE} SET DateStyle = 'SQL, DMY';
+             ALTER ROLE {ROLE} SET TimeZone = 'Pacific/Auckland';
+             ALTER ROLE {ROLE} SET IntervalStyle = 'sql_standard';
+             COMMIT;
+             GRANT USAGE ON SCHEMA {schema} TO {ROLE};
+             GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {ROLE};
+             -- information_schema.triggers shows only tables a role has
+             -- more than SELECT on (`validate` reads it).
+             GRANT TRIGGER ON ALL TABLES IN SCHEMA {schema} TO {ROLE};"
+        ))
+        .await
+        .unwrap();
+    db.config.database.user = ROLE.into();
+    db.config.database.password = PASSWORD.into();
+    // The role's settings are what its sessions run with.
+    let reader = db.reader().await;
+    let client = reader.client().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT current_setting('DateStyle'), current_setting('TimeZone')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, String>(0), row.get::<_, String>(1)),
+        ("SQL, DMY".to_string(), "Pacific/Auckland".to_string())
+    );
+}
+
+/// The writer's session: German dates, India's time zone (whose
+/// abbreviation, IST, reads back as Israel's), ISO 8601 intervals.
+const WRITER_SESSION: &str = "SET DateStyle = 'German, DMY';
+     SET TimeZone = 'Asia/Kolkata';
+     SET IntervalStyle = 'iso_8601';
+     SET extra_float_digits = 0;";
+
+/// [`any_type_ids_round_trip`] for a date or time id, written by a session
+/// with other settings than tilefeed's: the MVT ids are the hashes of the
+/// keys, the same in both, and every update finds its row.
+async fn ids_of_every_session(
+    schema: &str,
+    id_type: &str,
+    sql_type: &str,
+    domains: &str,
+    ids: [&str; 3],
+    another_form: &str,
+) {
+    let layer = format!("{schema}_places");
+    let Some(mut db) = TestDb::new(
+        schema,
+        &format!("{domains}{}", places_table(sql_type, "PRIMARY KEY", &layer)),
+        &three_sources(schema, &layer, ""),
+    )
+    .await
+    else {
+        return;
+    };
+    as_other_session(&mut db, schema).await;
+    db.exec(WRITER_SESSION).await;
+    let quiet = format!(
+        "SELECT pg_notify('tile_update', json_build_object('layer', '{layer}', 'id', '{another_form}')::text);"
+    );
+    let bad = format!(
+        "SELECT pg_notify('tile_update', json_build_object('layer', '{layer}', 'id', 'no date')::text);"
+    );
+    let w = any_type_ids_round_trip(&db, id_type, &layer, ids, &quiet, Some(&bad)).await;
+    w.listener.abort();
+}
+
+#[tokio::test]
+async fn date_ids_are_the_same_in_every_session() {
+    ids_of_every_session(
+        "it_ses_date",
+        "date",
+        "date",
+        "",
+        // 2024-02-03 is 03.02.2024 to the writer, and 3 Feb to tilefeed
+        // only read day first.
+        ["2024-02-03", "1999-12-31", "2024-11-05"],
+        "2024-02-03 00:00:00",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn timestamp_ids_are_the_same_in_every_session() {
+    ids_of_every_session(
+        "it_ses_ts",
+        "timestamp",
+        "timestamp",
+        "",
+        [
+            "2024-02-03T04:05:06.5",
+            "1999-12-31T23:59:59",
+            "2024-11-05T00:00:00.000001",
+        ],
+        "2024-02-03 04:05:06.500",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn timestamptz_ids_are_the_same_in_every_session() {
+    ids_of_every_session(
+        "it_ses_tstz",
+        "timestamptz",
+        "timestamptz",
+        "",
+        [
+            "2024-02-03T04:05:06.5+00",
+            "1999-12-31T23:59:59-08",
+            "2024-11-05T00:00:00.000001+05:30",
+        ],
+        // The instant, in another zone.
+        "2024-02-03 15:05:06.5+11",
+    )
+    .await;
+}
+
+/// A domain over a domain over a `timestamptz` is keyed as one.
+#[tokio::test]
+async fn timestamptz_domain_ids_are_the_same_in_every_session() {
+    ids_of_every_session(
+        "it_ses_tzd",
+        "tz_d2",
+        "tz_d2",
+        "CREATE DOMAIN tz_d1 AS timestamptz; CREATE DOMAIN tz_d2 AS tz_d1;",
+        [
+            "2024-02-03T04:05:06.5+00",
+            "1999-12-31T23:59:59-08",
+            "2024-11-05T00:00:00.000001+05:30",
+        ],
+        "2024-02-03T04:05:06.5",
+    )
+    .await;
+}
+
+/// The `id` of each notification on `channel` while `sql` runs, in order.
+async fn notified_ids(db: &TestDb, channel: &str, sql: &str) -> Vec<serde_json::Value> {
+    use futures_util::StreamExt;
+    let tls = crate::pgtls::make_tls_connector(&db.config.database).unwrap();
+    let (client, mut connection) = db.config.database.pg_config().connect(tls).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = tokio::spawn(async move {
+        let mut stream = futures_util::stream::poll_fn(move |cx| connection.poll_message(cx));
+        while let Some(Ok(message)) = stream.next().await {
+            if let tokio_postgres::AsyncMessage::Notification(n) = message {
+                let _ = tx.send(n.payload().to_string());
+            }
+        }
+    });
+    client
+        .batch_execute(&format!("LISTEN {channel}; {WRITER_SESSION} {sql}"))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Ok(Some(payload)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        ids.push(v["id"].clone());
+    }
+    conn.abort();
+    ids
+}
+
+/// The ids the notify trigger sends, from a writer with other settings than
+/// tilefeed's, and the keys tilefeed hashes in its own session: integers and
+/// domains over them (at any depth) as JSON numbers; dates and timestamps in
+/// ISO 8601, a `timestamptz` at UTC; other types as their text.
+#[tokio::test]
+async fn notified_ids_are_the_keys_tilefeed_hashes() {
+    let types = [
+        // (table, column type, id written, the id notified)
+        ("i_d2", "int_d2", "11", serde_json::json!(11)),
+        (
+            "i_big",
+            "bigint",
+            "9007199254740993",
+            serde_json::json!(9007199254740993i64),
+        ),
+        ("d", "date", "2024-02-03", serde_json::json!("2024-02-03")),
+        (
+            "ts",
+            "timestamp",
+            "2024-02-03 04:05:06.5",
+            serde_json::json!("2024-02-03T04:05:06.5"),
+        ),
+        (
+            "tz",
+            "timestamptz",
+            "2024-02-03 04:05:06.5+00",
+            serde_json::json!("2024-02-03T04:05:06.5"),
+        ),
+        (
+            "tz_inf",
+            "timestamptz",
+            "infinity",
+            serde_json::json!("infinity"),
+        ),
+        (
+            "tz_d",
+            "tz_d2",
+            "2024-02-03 09:35:06.5+05:30",
+            serde_json::json!("2024-02-03T04:05:06.5"),
+        ),
+        (
+            "d_bc",
+            "date",
+            "0044-03-15 BC",
+            serde_json::json!("0044-03-15 BC"),
+        ),
+        ("t", "time", "04:05:06.5", serde_json::json!("04:05:06.5")),
+        (
+            "ttz",
+            "timetz",
+            "04:05:06.5+02:30",
+            serde_json::json!("04:05:06.5+02:30"),
+        ),
+        (
+            "u",
+            "uuid",
+            "5f1e7b3c-0000-4000-8000-000000000001",
+            serde_json::json!("5f1e7b3c-0000-4000-8000-000000000001"),
+        ),
+        ("n", "numeric", "1.50", serde_json::json!("1.50")),
+    ];
+    let mut sql = String::from(
+        "CREATE DOMAIN int_d1 AS integer; CREATE DOMAIN int_d2 AS int_d1;
+         CREATE DOMAIN tz_d1 AS timestamptz; CREATE DOMAIN tz_d2 AS tz_d1;",
+    );
+    let mut sources = String::from(
+        r#"
+[[sources]]
+name = "it_keys"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+"#,
+    );
+    for (table, id_type, _, _) in &types {
+        sql.push_str(&format!(
+            "CREATE TABLE {table} (id {id_type}, geom geometry(Point, 4326));
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON {table}
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('{table}', '', 'it_keys');"
+        ));
+        sources.push_str(&format!(
+            "\n[[sources.layers]]\nname = \"{table}\"\nschema = \"it_keys\"\ntable = \"{table}\"\n"
+        ));
+    }
+    let Some(mut db) = TestDb::new("it_keys", &sql, &sources).await else {
+        return;
+    };
+    let writes: String = types
+        .iter()
+        .map(|(table, id_type, id, _)| {
+            format!("INSERT INTO it_keys.{table} VALUES ('{id}'::{id_type}, NULL);")
+        })
+        .collect();
+    let deletes: String = types
+        .iter()
+        .map(|(table, _, _, _)| format!("DELETE FROM it_keys.{table};"))
+        .collect();
+    let want: Vec<_> = types.iter().map(|t| t.3.clone()).collect();
+    // Search path aside: the domains are the schema's.
+    let ids = notified_ids(
+        &db,
+        "it_keys",
+        &format!("SET search_path = it_keys, public; {writes}"),
+    )
+    .await;
+    assert_eq!(ids, want, "inserts");
+    // A delete sends the old row's id.
+    assert_eq!(
+        notified_ids(&db, "it_keys", &deletes).await,
+        want,
+        "deletes"
+    );
+
+    // tilefeed, in a session of its own settings, hashes what was sent.
+    db.exec(&format!("SET search_path = it_keys, public; {writes}"))
+        .await;
+    as_other_session(&mut db, "it_keys").await;
+    let reader = db.reader().await;
+    let client = reader.client().await.unwrap();
+    for (layer, (table, _, _, sent)) in db.config.sources[0].layers.iter().zip(&types) {
+        let kind = reader.id_kind(&client, layer).await.unwrap();
+        let row = client
+            .query_one(
+                &format!(
+                    "SELECT {}::text, {} FROM it_keys.{table}",
+                    kind.key_sql(r#""id""#),
+                    kind.select_sql(r#""id""#)
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let key: String = row.get(0);
+        let id: i64 = row.get(1);
+        match sent {
+            // Integers, and domains over them, keep their values.
+            serde_json::Value::Number(n) => {
+                assert_eq!(Some(id), n.as_i64(), "{table}");
+            }
+            _ => {
+                assert_eq!(Some(key.as_str()), sent.as_str(), "{table}");
+                let hash: i64 = client
+                    .query_one("SELECT hashtextextended($1, 0) & 9007199254740991", &[&key])
+                    .await
+                    .unwrap()
+                    .get(0);
+                assert_eq!(id, hash, "{table}");
+            }
+        }
     }
 }

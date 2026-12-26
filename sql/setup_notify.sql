@@ -13,27 +13,66 @@
 -- carries no old_bounds, so tiles at a moved or deleted feature's old place
 -- are not cleared, but the write itself still succeeds.
 --
--- The row's `id` may be of any type. A smallint, integer or bigint id is
--- sent as a JSON number, as it always was; any other (uuid, text, numeric,
--- ...) as a JSON string of its text, which tilefeed casts back to the
--- column's type to find the row. Tables whose id isn't an integer need this
--- version of the function: an older one stored the id in a BIGINT and
--- failed the write. (`tilefeed validate` reports such a trigger.)
+-- The row's `id` may be of any type. A smallint, integer or bigint id, or a
+-- domain over one (at any depth), is sent as a JSON number, as it always
+-- was; any other (uuid, text, numeric, ...) as a JSON string, which
+-- tilefeed casts back to the column's type to find the row. The string is
+-- the same in every session: the id's text, except that a date or a
+-- timestamp is written in ISO 8601 as JSON writes it (2024-02-03,
+-- 2024-02-03T04:05:06.5), whatever the DateStyle, and a timestamptz at UTC
+-- without an offset, whatever the TimeZone. Tables whose id isn't an
+-- integer need this version of the function: an older one stored the id
+-- in a BIGINT and failed the write. (`tilefeed validate` reports such a
+-- trigger.)
 CREATE OR REPLACE FUNCTION notify_tile_update()
 RETURNS trigger AS $$
 DECLARE
     payload TEXT;
     layer_name TEXT;
     feature_id JSONB;
+    id_type regtype;
+    id_json JSONB;
+    id_text TEXT;
+    is_domain boolean;
+    base_oid oid;
     old_geom geometry;
     old_box geometry;
 BEGIN
     -- The layer name is passed via TG_ARGV[0]
     layer_name := TG_ARGV[0];
 
+    IF TG_OP = 'DELETE' THEN
+        id_type := pg_typeof(OLD.id);
+        id_json := to_jsonb(OLD.id);
+        id_text := OLD.id::text;
+    ELSE
+        id_type := pg_typeof(NEW.id);
+        id_json := to_jsonb(NEW.id);
+        id_text := NEW.id::text;
+    END IF;
+    -- A domain's base type, through domains over domains (the common
+    -- types need no lookup).
+    IF id_type NOT IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype,
+                       'uuid'::regtype, 'text'::regtype, 'character varying'::regtype,
+                       'numeric'::regtype, 'date'::regtype,
+                       'timestamp without time zone'::regtype,
+                       'timestamp with time zone'::regtype) THEN
+        LOOP
+            SELECT t.typtype = 'd', t.typbasetype INTO is_domain, base_oid
+            FROM pg_catalog.pg_type t WHERE t.oid = id_type;
+            EXIT WHEN is_domain IS NOT TRUE;
+            id_type := base_oid;
+        END LOOP;
+    END IF;
+    feature_id := CASE
+        WHEN id_type IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype,
+                         'date'::regtype, 'timestamp without time zone'::regtype)
+            THEN id_json
+        WHEN id_type = 'timestamp with time zone'::regtype
+            THEN to_jsonb((id_json #>> '{}')::timestamptz AT TIME ZONE 'UTC')
+        ELSE to_jsonb(id_text) END;
+
     IF TG_OP = 'INSERT' THEN
-        feature_id := CASE WHEN pg_typeof(NEW.id) IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
-            THEN to_jsonb(NEW.id) ELSE to_jsonb(NEW.id::text) END;
         payload := json_build_object(
             'layer', layer_name,
             'id', feature_id,
@@ -42,14 +81,6 @@ BEGIN
     ELSE
         -- UPDATE and DELETE include the old bounds, so tiles at the old
         -- location are refreshed (or cleared) too
-        IF TG_OP = 'DELETE' THEN
-            feature_id := CASE WHEN pg_typeof(OLD.id) IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
-                THEN to_jsonb(OLD.id) ELSE to_jsonb(OLD.id::text) END;
-        ELSE
-            feature_id := CASE WHEN pg_typeof(NEW.id) IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
-                THEN to_jsonb(NEW.id) ELSE to_jsonb(NEW.id::text) END;
-        END IF;
-
         old_geom := OLD.geom;
         IF old_geom IS NOT NULL AND ST_SRID(old_geom) = 0 THEN
             IF TG_NARGS > 1 AND TG_ARGV[1] <> '' THEN

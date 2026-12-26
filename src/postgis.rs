@@ -95,15 +95,36 @@ pub(crate) enum IdKind {
     /// (read as it always was), and updates look rows up as `bigint`. Also
     /// a column that isn't there: its queries fail naming it.
     Integer,
-    /// A domain over one of those: the value cast to `bigint`.
+    /// A domain over one of those (or over a domain over one, at any
+    /// depth): the value cast to `bigint`.
     IntegerDomain,
     /// Any other type (uuid, text, numeric, …): the MVT id is
-    /// [`hashed_id_sql`] of the id's text, and updates compare in the
-    /// column's own type, `type_name` (`format_type` with the column's
-    /// modifier: `character` alone is `character(1)`, and a cast to it would
-    /// cut ids to one letter), so its index is used.
-    Hashed { type_name: String },
+    /// [`hashed_id_sql`] of the id's [key](IdKind::key_sql), and updates
+    /// compare in the column's own type, `type_name` (`format_type` with the
+    /// column's modifier: `character` alone is `character(1)`, and a cast to
+    /// it would cut ids to one letter), so its index is used. `base` is the
+    /// type under any domains (`pg_type.typname`: `timestamptz`, `uuid`, …),
+    /// which decides the key's form.
+    Hashed { type_name: String, base: String },
 }
+
+/// A time of day followed by a UTC offset, at the end of a text (a POSIX
+/// regular expression, without backslashes for any
+/// `standard_conforming_strings`).
+const TIME_WITH_OFFSET: &str =
+    "[0-9]:[0-9]{2}(:[0-9]{2}([.][0-9]*)?)?[[:space:]]*(Z|z|[+-][0-9]{2}(:?[0-9]{2}){0,2})$";
+
+/// Base types (`typname`) whose text depends on the session's settings,
+/// and have no form of their own ([`IdKind::key_sql`]): a notification
+/// written under other settings misses its row, and the hash changes with
+/// them. `tilefeed validate` reports such id columns.
+pub(crate) const SESSION_DEPENDENT_ID_TYPES: &[(&str, &str)] = &[
+    ("float4", "extra_float_digits"),
+    ("float8", "extra_float_digits"),
+    ("interval", "IntervalStyle"),
+    ("money", "lc_monetary"),
+    ("bytea", "bytea_output"),
+];
 
 impl IdKind {
     /// What a work file of a build records, so a resumed build never mixes
@@ -112,7 +133,40 @@ impl IdKind {
     pub(crate) fn scheme(&self) -> String {
         match self {
             IdKind::Integer | IdKind::IntegerDomain => "int".to_string(),
-            IdKind::Hashed { type_name } => format!("hash:{type_name}"),
+            IdKind::Hashed { type_name, .. } => format!("hash:{type_name}"),
+        }
+    }
+
+    /// The id's key, as SQL text for the quoted column `id`: what the
+    /// notification trigger sends for a non-integer id (sql/setup_notify.sql)
+    /// and what is hashed, the same in every session. Most types' text
+    /// already is: integers, uuid, text, numeric, time. Dates and timestamps
+    /// are written in their text form of JSON (ISO 8601, whatever the
+    /// `DateStyle`), and a `timestamptz` at UTC first (no offset, whatever
+    /// the `TimeZone`): `2024-02-03`, `2024-02-03T04:05:06.5`.
+    pub(crate) fn key_sql(&self, id: &str) -> String {
+        let base = match self {
+            IdKind::Hashed { base, .. } => base.as_str(),
+            _ => "",
+        };
+        match base {
+            "date" | "timestamp" => format!("(to_jsonb({id}) #>> '{{}}')"),
+            "timestamptz" => format!("(to_jsonb(({id}) AT TIME ZONE 'UTC') #>> '{{}}')"),
+            _ => id.to_string(),
+        }
+    }
+
+    /// SQL turning a key (text, [`IdKind::key_sql`]) back into a value of the
+    /// column's type, `type_name`. A `timestamptz` key is read at UTC,
+    /// unless it ends in an offset (`+05:30`, `Z`), as `to_jsonb` writes one
+    /// in the session's time zone: either way, whatever tilefeed's own.
+    fn value_from_key_sql(&self, key: &str, type_name: &str) -> String {
+        match self {
+            IdKind::Hashed { base, .. } if base == "timestamptz" => format!(
+                "(CASE WHEN ({key}) ~ '{TIME_WITH_OFFSET}' THEN ({key})::timestamptz \
+                 ELSE ({key})::timestamp AT TIME ZONE 'UTC' END)::{type_name}"
+            ),
+            _ => format!("({key})::{type_name}"),
         }
     }
 
@@ -122,7 +176,7 @@ impl IdKind {
         match self {
             IdKind::Integer => id.to_string(),
             IdKind::IntegerDomain => format!("({id})::bigint"),
-            IdKind::Hashed { .. } => hashed_id_sql(id),
+            IdKind::Hashed { .. } => hashed_id_sql(&self.key_sql(id)),
         }
     }
 }
@@ -250,17 +304,20 @@ async fn query_tile(
 /// one, and an edit never changes which other points are kept. NULL for a
 /// NULL id. `hashtextextended` is stable across PostgreSQL versions (hash
 /// partitioning depends on it); 53 bits of it fill a float8 exactly.
+///
+/// `id_expr` is the id's key ([`IdKind::key_sql`]).
 pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
     format!("{}::float8 / 9007199254740992", hashed_id_sql(id_expr))
 }
 
 /// `AND …` keeping the points whose [`point_keep_position_sql`] is below
-/// `$5`, and points without an id. With `geom_col`, rows that aren't points
-/// pass untouched; without it (label points) every row is a point.
-fn point_keep_sql(id_col: &str, geom_col: Option<&str>) -> String {
+/// `$5`, and points without an id, for the id's key `id_key`
+/// ([`IdKind::key_sql`]). With `geom_col`, rows that aren't points pass
+/// untouched; without it (label points) every row is a point.
+fn point_keep_sql(id_key: &str, geom_col: Option<&str>) -> String {
     let kept = format!(
         "COALESCE({} < $5::float8, true)",
-        point_keep_position_sql(&quote_ident(id_col))
+        point_keep_position_sql(id_key)
     );
     match geom_col {
         Some(g) => {
@@ -312,7 +369,7 @@ pub(crate) fn feature_bounds_sql(layer: &LayerConfig, kind: &IdKind) -> String {
             WHERE {id} = ANY($1::bigint[]) AND "{geom_col}" IS NOT NULL"#,
             table = layer.table,
         ),
-        IdKind::Hashed { type_name } => format!(
+        IdKind::Hashed { type_name, .. } => format!(
             r#"SELECT
                 tilefeed_ids.tilefeed_key as feature_key,
                 ST_XMin({bounds_geom}) as xmin,
@@ -321,9 +378,10 @@ pub(crate) fn feature_bounds_sql(layer: &LayerConfig, kind: &IdKind) -> String {
                 ST_YMax({bounds_geom}) as ymax
             FROM unnest($1::text[]) AS tilefeed_ids(tilefeed_key)
             JOIN "{schema}"."{table}"
-              ON {id} = tilefeed_ids.tilefeed_key::{type_name}
+              ON {id} = {value}
             WHERE "{geom_col}" IS NOT NULL"#,
             table = layer.table,
+            value = kind.value_from_key_sql("tilefeed_ids.tilefeed_key", type_name),
         ),
     };
     if let Some(ref filter) = layer.filter {
@@ -332,24 +390,25 @@ pub(crate) fn feature_bounds_sql(layer: &LayerConfig, kind: &IdKind) -> String {
     query
 }
 
-/// [`feature_bounds_sql`] for a type without `=`: the ids compared as text
-/// (`feature_key`, the column's text), which no index answers.
-fn feature_bounds_by_text_sql(layer: &LayerConfig) -> String {
+/// [`feature_bounds_sql`] for a type without `=`: the ids compared as keys
+/// (`feature_key`, [`IdKind::key_sql`]), which no index answers.
+fn feature_bounds_by_text_sql(layer: &LayerConfig, kind: &IdKind) -> String {
     let schema = layer.schema.as_deref().unwrap_or("public");
     let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
     // Quoted, `"` doubled: an id column like `my"id` (geometry and table
     // names are written as they always were).
     let id = quote_ident(layer.id_column.as_deref().unwrap_or("id"));
     let bounds_geom = update_bounds_geom(layer, geom_col);
+    let key = kind.key_sql(&id);
     let mut query = format!(
         r#"SELECT
-            {id}::text as feature_key,
+            ({key})::text as feature_key,
             ST_XMin({bounds_geom}) as xmin,
             ST_YMin({bounds_geom}) as ymin,
             ST_XMax({bounds_geom}) as xmax,
             ST_YMax({bounds_geom}) as ymax
         FROM "{schema}"."{table}"
-        WHERE {id}::text = ANY($1::text[]) AND "{geom_col}" IS NOT NULL"#,
+        WHERE ({key})::text = ANY($1::text[]) AND "{geom_col}" IS NOT NULL"#,
         table = layer.table,
     );
     if let Some(ref filter) = layer.filter {
@@ -495,18 +554,31 @@ impl PostgisReader {
                 return Ok(kind.clone());
             }
         }
-        // 20, 21, 23: int8, int2, int4.
+        // The column's type and the type under its domains, through
+        // domains over domains. 20, 21, 23: int8, int2, int4.
         let row = client
             .query_opt(
-                "SELECT a.atttypid::oid IN (20, 21, 23),
-                        t.typtype = 'd' AND t.typbasetype IN (20, 21, 23),
-                        format_type(a.atttypid, a.atttypmod)
-                 FROM pg_attribute a
-                 JOIN pg_class c ON c.oid = a.attrelid
-                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                 JOIN pg_type t ON t.oid = a.atttypid
-                 WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
-                   AND a.attnum > 0 AND NOT a.attisdropped",
+                "WITH RECURSIVE col AS (
+                     SELECT a.atttypid, format_type(a.atttypid, a.atttypmod) AS type_name
+                     FROM pg_attribute a
+                     JOIN pg_class c ON c.oid = a.attrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
+                       AND a.attnum > 0 AND NOT a.attisdropped
+                 ), base(oid, typtype, typbasetype, typname) AS (
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typname::text
+                     FROM pg_type t JOIN col ON t.oid = col.atttypid
+                     UNION ALL
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typname::text
+                     FROM pg_type t JOIN base b ON t.oid = b.typbasetype
+                     WHERE b.typtype = 'd'
+                 )
+                 SELECT col.atttypid::oid IN (20, 21, 23),
+                        b.oid::oid IN (20, 21, 23),
+                        col.type_name,
+                        b.typname
+                 FROM col, base b
+                 WHERE b.typtype <> 'd'",
                 &[&key.0, &key.1, &key.2],
             )
             .await
@@ -521,6 +593,7 @@ impl PostgisReader {
             Some(row) if row.get::<_, bool>(1) => IdKind::IntegerDomain,
             Some(row) => IdKind::Hashed {
                 type_name: row.get(2),
+                base: row.get(3),
             },
             None => IdKind::Integer,
         };
@@ -540,6 +613,18 @@ impl PostgisReader {
         let id_col = layer.id_column.as_deref().unwrap_or("id");
         let kind = self.id_kind(client, layer).await?;
         Ok(kind.select_sql(&quote_ident(id_col)))
+    }
+
+    /// The layer's id key, the input of point thinning's hash
+    /// ([`IdKind::key_sql`]).
+    pub(crate) async fn id_key_sql(
+        &self,
+        client: &deadpool_postgres::Object,
+        layer: &LayerConfig,
+    ) -> Result<String> {
+        let id_col = layer.id_column.as_deref().unwrap_or("id");
+        let kind = self.id_kind(client, layer).await?;
+        Ok(kind.key_sql(&quote_ident(id_col)))
     }
 
     /// How a build of `source` draws ids: [`IdKind::scheme`] of each layer.
@@ -738,14 +823,14 @@ impl PostgisReader {
                     }
                 }
             }
-            IdKind::Hashed { ref type_name } => {
+            IdKind::Hashed { ref type_name, .. } => {
                 let query = feature_bounds_sql(layer, &kind);
                 let rows = match client.query(&query, &[&feature_ids]).await {
                     Ok(rows) => rows,
                     // No `=` for the type: compare the text.
                     Err(e) if e.code() == Some(&SqlState::UNDEFINED_FUNCTION) => {
                         debug!("Layer '{}': ids compared as text ({e})", layer.name);
-                        let query = feature_bounds_by_text_sql(layer);
+                        let query = feature_bounds_by_text_sql(layer, &kind);
                         client.query(&query, &[&feature_ids]).await?
                     }
                     // Perhaps an id the type rejects: cast each alone, and
@@ -754,7 +839,8 @@ impl PostgisReader {
                     // division by zero in the filter) fails the batch, as
                     // with any other column, so it is retried.
                     Err(e) if is_data_exception(&e) => {
-                        let cast = format!("SELECT $1::text::{type_name}");
+                        let cast =
+                            format!("SELECT {}", kind.value_from_key_sql("$1::text", type_name));
                         let mut fit = Vec::with_capacity(feature_ids.len());
                         for key in feature_ids {
                             match client.query(&cast, &[key]).await {
@@ -908,7 +994,6 @@ impl PostgisReader {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
         let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
-        let id_col = layer.id_column.as_deref().unwrap_or("id");
 
         let props_sql = properties_sql(layer, schema);
         let geom_4326 = layer.col_4326(geom_col);
@@ -933,7 +1018,8 @@ impl PostgisReader {
             query.push_str(&format!(" AND ({})", filter));
         }
         if point_keep.is_some() {
-            query.push_str(&point_keep_sql(id_col, Some(geom_col)));
+            let key = self.id_key_sql(&client, layer).await?;
+            query.push_str(&point_keep_sql(&key, Some(geom_col)));
         }
 
         let rows = query_tile(&client, &query, bounds, point_keep).await?;
@@ -1058,7 +1144,6 @@ impl PostgisReader {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
         let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
-        let id_col = layer.id_column.as_deref().unwrap_or("id");
 
         let props_sql = properties_sql(layer, schema);
         let geom_4326 = layer.col_4326(geom_col);
@@ -1095,7 +1180,8 @@ impl PostgisReader {
         let point_keep =
             point_keep.filter(|_| matches!(derived_type, DerivedGeomType::LabelPoint(_)));
         if point_keep.is_some() {
-            query.push_str(&point_keep_sql(id_col, None));
+            let key = self.id_key_sql(&client, layer).await?;
+            query.push_str(&point_keep_sql(&key, None));
         }
 
         let rows = query_tile(&client, &query, bounds, point_keep).await?;
@@ -1230,7 +1316,17 @@ impl PostgisReader {
         // it kept the id in a BIGINT, which fails every write of a row
         // whose id isn't an integer.
         if id_exists {
-            if let IdKind::Hashed { type_name } = self.id_kind(&client, layer).await? {
+            if let IdKind::Hashed { type_name, base } = self.id_kind(&client, layer).await? {
+                // Ids whose text depends on the session: the trigger's
+                // differs from the lookup's under other settings.
+                if let Some((_, setting)) =
+                    SESSION_DEPENDENT_ID_TYPES.iter().find(|(t, _)| *t == base)
+                {
+                    issues.push(format!(
+                        "The id column \"{}\" of \"{}\".\"{}\" is {}, whose text depends on the session's {}: an update written by a session with another setting is missed, and the MVT ids change with it; use an integer, uuid or text id",
+                        id_col, schema, layer.table, type_name, setting
+                    ));
+                }
                 let old_function: bool = client
                     .query_one(
                         r"SELECT EXISTS(SELECT 1 FROM pg_trigger t
@@ -1278,7 +1374,7 @@ mod tests {
 
     #[test]
     fn point_keep_sql_only_thins_points() {
-        let sql = point_keep_sql("gid", Some("geom"));
+        let sql = point_keep_sql(r#""gid""#, Some("geom"));
         assert!(
             sql.starts_with(" AND (GeometryType(\"geom\") NOT IN ('POINT', 'MULTIPOINT') OR "),
             "{sql}"
@@ -1289,7 +1385,7 @@ mod tests {
         );
         // A point without an id is kept.
         assert!(sql.ends_with("< $5::float8, true))"), "{sql}");
-        assert!(point_keep_sql("gid", None).ends_with("< $5::float8, true)"));
+        assert!(point_keep_sql(r#""gid""#, None).ends_with("< $5::float8, true)"));
     }
 
     #[test]
