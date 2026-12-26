@@ -7666,8 +7666,9 @@ properties = ["name"]
 // ---------------------------------------------------------------------------
 
 /// Switch `db`'s tilefeed connections to a role whose sessions read and
-/// write dates month first, in Auckland's time zone, with SQL-standard intervals, unlike
-/// the test's own (`writer_session`), and let it read `schema`.
+/// write dates month first, in Auckland's time zone, with SQL-standard
+/// intervals, unlike the writer's ([`WRITER_SESSION`]), and let it read
+/// `schema`.
 async fn as_other_session(db: &mut TestDb, schema: &str) {
     const ROLE: &str = "tilefeed_other_session";
     const PASSWORD: &str = "other-session";
