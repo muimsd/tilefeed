@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Feature ids of any type.** `id_column` may now be a uuid, text, numeric or any other type, not only an integer: such a layer used to draw every feature with id 0, and its updates failed (the lookup cast the id to `bigint`, and the notify function stored it in a `BIGINT`, failing the write itself). A non-integer id's MVT id is the low 53 bits of `hashtextextended(key, 0)` of its key, computed in PostgreSQL, so every backend, render and update agrees and JavaScript clients see it exactly; the key is the id's text, the same in every session (a date or timestamp in ISO 8601 whatever the `DateStyle`, a `timestamptz` at UTC whatever the `TimeZone`), and the notify function sends it, so a writer with other settings than tilefeed's still finds its row; `tilefeed validate` reports id types whose text depends on settings and have no key (`real`, `double precision`, `interval`, `money`, `bytea`); collisions are possible (about n²/2⁵⁴ among n rows) and only make two features share an id hint. Updates look the row up in the column's own type, so its index is used and another spelling of the value (an upper-case uuid) finds it; an id the type rejects is skipped without failing its batch, and a type without `=` is compared as text. Integer ids are unchanged: the same MVT ids, queries, lookup and notification payload, for domains over integers too (at any depth). Rows sharing an id now each have their old place and new place redrawn (before, only one row's), and a notification with a NULL id still clears the row's old place. `sql/setup_notify.sql` sends a non-integer id as a JSON string, so reinstall it for such tables; `tilefeed validate` reports a trigger still running the old function. `generate --resume` starts over if a layer's id column changed between an integer and another type. See [Feature ids](docs/configuration.md#feature-ids).
+
 ## [0.18.0] - 2026-12-26
 
 ### Added

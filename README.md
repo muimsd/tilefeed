@@ -181,6 +181,8 @@ CREATE TRIGGER tile_update_trigger
 ```
 
 The trigger layer name must match a `[[sources.layers]].name` in config.
+The table's `id` column may be of any type (integer, uuid, text, …); see
+[Feature ids](docs/configuration.md#feature-ids).
 
 ### 2. Configure
 
