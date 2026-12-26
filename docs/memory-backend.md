@@ -353,14 +353,16 @@ definition that keeps crashing the process stops being tried the same way.
 
 **Work files.** A build never writes into the file a source serves. A
 generation writes `<mbtiles_path>.build` beside its output. Once complete,
-its tiles replace the output's in one transaction on the output itself, as
+the work file is checked (`PRAGMA quick_check`, metadata): a damaged one
+is deleted and the generation fails, leaving the output as it was (the
+next build starts afresh). Then its tiles replace the output's in one transaction on the output itself, as
 a [watched file's](configuration.md#watching-source-files) regeneration does, so a `serve` or
 `watch` that has the file open sees the new tiles at once (and clears its
 cache, as for any write by another process) and keeps writing its updates
 to the file it serves; the work file is then deleted. When there is no
-output yet, or the output isn't an MBTiles at all, or it is damaged (fails
-`quick_check`, has no metadata, SQLITE_CORRUPT) and no other process has
-it open, the work file is renamed to it. The swap writes the tiles once
+output yet, or the output isn't an MBTiles at all, or the output itself is
+damaged (fails `quick_check`, has no metadata, SQLITE_CORRUPT) and no
+other process has it open, the work file is renamed to it. The swap writes the tiles once
 more, through the output's WAL, so it needs that much free disk for a
 moment. An output another connection is writing to (SQLITE_BUSY) is waited
 for (5 seconds, three times), and a damaged one another process has open

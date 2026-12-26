@@ -226,6 +226,20 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
     // Closing folds the WAL in and removes it.
     drop(store);
     let work_name = work.to_string_lossy().to_string();
+    // The work file itself first: one damaged (a bad disk, a write lost)
+    // must neither go into the output nor be taken for damage of the
+    // output. It is deleted, so the next build starts afresh; the output
+    // stays as it is.
+    if let Err(e) = MbtilesStore::open(&work_name).and_then(|w| w.check_integrity()) {
+        if crate::mbtiles::is_damaged(&e) {
+            MbtilesStore::remove_files(&work_name);
+            return Err(e.context(format!(
+                "The finished work file {work_name} is damaged; {target} is left as it was, \
+                 and the next build starts afresh"
+            )));
+        }
+        return Err(e.context(format!("Can't check the finished work file {work_name}")));
+    }
     if Path::new(target).exists() {
         let mut tries = 0;
         let swapped = loop {
@@ -262,12 +276,11 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
                 return Err(e.context(format!("{target} stayed busy; {}", kept())));
             }
             Err(e) => {
-                let damaged = crate::mbtiles::is_damaged(&e) || {
-                    // A swap can fail on a damaged file in ways that don't
-                    // say so (no metadata table): ask it.
-                    let checked = MbtilesStore::open(target).and_then(|t| t.check_integrity());
-                    matches!(&checked, Err(c) if crate::mbtiles::is_damaged(c))
-                };
+                // Asked of the target itself: the swap's error may be the
+                // work file's (read through ATTACH), or not say what is
+                // wrong (no metadata table).
+                let checked = MbtilesStore::open(target).and_then(|t| t.check_integrity());
+                let damaged = matches!(&checked, Err(c) if crate::mbtiles::is_damaged(c));
                 if !damaged {
                     return Err(e.context(format!(
                         "Failed to put the new tiles into {target}; {}",
@@ -550,6 +563,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A work file with a page of its tiles scribbled over.
+    fn damaged_work(d: &Path, name: &str) -> (MbtilesStore, PathBuf) {
+        let work = d.join(name);
+        {
+            let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+            store.begin_transaction().unwrap();
+            for x in 0..512 {
+                store.put_tile(9, x, 0, &[7u8; 2048]).unwrap();
+            }
+            store.commit_transaction().unwrap();
+            store.checkpoint().unwrap();
+        }
+        let mut bytes = std::fs::read(&work).unwrap();
+        let mid = bytes.len() / 2 / 4096 * 4096;
+        for b in &mut bytes[mid..mid + 4096] {
+            *b = 0xA5;
+        }
+        std::fs::write(&work, bytes).unwrap();
+        // Damaged after it was opened: as a build holds it.
+        let store = MbtilesStore::open(&work.to_string_lossy()).unwrap();
+        (store, work)
+    }
+
+    #[test]
+    fn a_damaged_work_file_never_reaches_or_removes_the_output() {
+        let d = dir("finish-bad-work");
+        let target = d.join("out.mbtiles");
+        let path = target.to_string_lossy().to_string();
+        // No output yet: none is made from it.
+        let (store, work) = damaged_work(&d, "out.mbtiles.build");
+        finish_into(store, &work, &path).unwrap_err();
+        assert!(!target.exists(), "a damaged work file was moved into place");
+
+        // A sound output, served.
+        {
+            let old = MbtilesStore::create(&path).unwrap();
+            old.write_default_metadata("s", "d").unwrap();
+            old.put_tile(0, 0, 0, b"old").unwrap();
+            old.checkpoint().unwrap();
+        }
+        let before = std::fs::read(&target).unwrap();
+        let (store, work) = damaged_work(&d, "out.mbtiles.build");
+        let e = finish_into(store, &work, &path).unwrap_err();
+        assert!(format!("{e:#}").contains("is damaged"), "{e:#}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            before,
+            "the output changed"
+        );
+        let served = MbtilesStore::open(&path).unwrap();
+        served.check_integrity().unwrap();
+        assert_eq!(served.get_tile(0, 0, 0).unwrap().unwrap(), b"old");
+        drop(served);
+        // The next build starts afresh.
+        assert!(!work.exists());
+        let (_, progress) = open(&work, "fp", "s", "d", false).unwrap();
+        assert_eq!(progress.units(), 0);
+        MbtilesStore::remove_files(&work.to_string_lossy());
+
         let _ = std::fs::remove_dir_all(&d);
     }
 
