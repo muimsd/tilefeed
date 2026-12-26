@@ -270,11 +270,14 @@ pub fn spawn(
 
 /// How many times a regeneration is redone because an incremental update
 /// committed while it ran (and would be lost by the swap).
-const MAX_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_ATTEMPTS: u32 = 3;
 
 /// Generate `source` into a scratch file next to its MBTiles and swap the
-/// result in through the open store.
-async fn regenerate(
+/// result in through the open store. Updates that keep landing make the
+/// last attempt swap in anyway, but never over a catch-up's writes after a
+/// reconnect (newer than what it read): then it fails, and is retried with
+/// the usual backoff, reading the database afresh.
+pub(crate) async fn regenerate(
     config: &AppConfig,
     reader: &PostgisReader,
     source: &SourceConfig,
@@ -286,12 +289,19 @@ async fn regenerate(
     };
 
     let mut attempt = 1;
+    // Built, but not swapped in over a catch-up.
+    let mut refused = false;
     let result = loop {
-        let before = store.lock().await.commit_count();
+        let (before, catch_ups) = {
+            let store = store.lock().await;
+            (store.commit_count(), store.catch_up_writes())
+        };
         let started = std::time::Instant::now();
         if let Err(e) = generate_into(config, reader, source, &scratch, &lock).await {
             break Err(e);
         }
+        #[cfg(test)]
+        crate::updater::test::at_flush(&format!("watch:{}", source.name)).await;
         let store = store.lock().await;
         if store.commit_count() != before {
             if attempt < MAX_ATTEMPTS {
@@ -301,6 +311,16 @@ async fn regenerate(
                     source.name
                 );
                 continue;
+            }
+            if store.catch_up_writes() != catch_ups {
+                // A catch-up after a reconnect wrote what this attempt read
+                // before: swapping it in would take that back, and the
+                // caught-up source would never look again.
+                refused = true;
+                break Err(anyhow::anyhow!(
+                    "a catch-up after a reconnect wrote to it while it regenerated; \
+                     not swapping in tiles read before that"
+                ));
             }
             warn!(
                 "Source '{}': updates kept landing during regeneration; \
@@ -321,7 +341,7 @@ async fn regenerate(
 
     // The journal goes only with a finished build: one that crashed steps
     // the next down.
-    remove_scratch(source, &scratch, result.is_ok());
+    remove_scratch(source, &scratch, result.is_ok() || refused);
     result
 }
 

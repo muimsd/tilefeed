@@ -124,6 +124,11 @@ pub struct MbtilesStore {
     /// When the generation behind the last swap started reading the
     /// database, if whoever swapped said ([`Self::note_replacement_read_since`]).
     replacement_read_since: std::cell::Cell<Option<std::time::Instant>>,
+    /// Writes of a catch-up after a reconnect (a swap, a redraw page, a
+    /// drop), noted before each: a watched file's regeneration that has to
+    /// swap in over commits made meanwhile doesn't, when one of them was a
+    /// catch-up's ([`Self::note_catch_up_write`]).
+    catch_up_writes: std::cell::Cell<u64>,
 }
 
 /// SQL true for a `tiles` row that is a tile of `zooms`: integer
@@ -221,6 +226,7 @@ impl MbtilesStore {
             commits: Default::default(),
             replacements: Default::default(),
             replacement_read_since: Default::default(),
+            catch_up_writes: Default::default(),
         })
     }
 
@@ -279,6 +285,7 @@ impl MbtilesStore {
             commits: Default::default(),
             replacements: Default::default(),
             replacement_read_since: Default::default(),
+            catch_up_writes: Default::default(),
         })
     }
 
@@ -352,6 +359,7 @@ impl MbtilesStore {
             commits: Default::default(),
             replacements: Default::default(),
             replacement_read_since: Default::default(),
+            catch_up_writes: Default::default(),
         })
     }
 
@@ -713,6 +721,17 @@ impl MbtilesStore {
     /// When the generation behind the last swap started reading, if known.
     pub fn replacement_read_since(&self) -> Option<std::time::Instant> {
         self.replacement_read_since.get()
+    }
+
+    /// A catch-up after a reconnect is about to write: what it writes is
+    /// newer than a regeneration that read the database before it.
+    pub fn note_catch_up_write(&self) {
+        self.catch_up_writes.set(self.catch_up_writes.get() + 1);
+    }
+
+    /// How many catch-up writes were noted ([`Self::note_catch_up_write`]).
+    pub fn catch_up_writes(&self) -> u64 {
+        self.catch_up_writes.get()
     }
 
     /// How many times `replace_contents_from` has swapped in a new file.

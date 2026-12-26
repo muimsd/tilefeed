@@ -5779,6 +5779,100 @@ table = "parks"
     listener.abort();
 }
 
+/// A watched file's regeneration whose updates keep landing swaps in its
+/// last attempt anyway, but not over a catch-up that wrote meanwhile: that
+/// attempt read the database before the reconnect, and the caught-up source
+/// would never look again. The source stays caught up, and the watched
+/// regeneration is retried (reading afresh).
+#[tokio::test]
+async fn a_forced_watched_swap_never_goes_over_a_catch_up() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_rc_force",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_rcf_parks', '', 'it_rc_force');",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_rc_force"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_rcf_parks"
+schema = "it_rc_force"
+table = "parks"
+"#,
+        "channel = \"it_rc_force\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let (registry, mut rx, listener) = listen_to_config_sources(
+        &db,
+        HashMap::from([("it_rc_force".to_string(), store.clone())]),
+    );
+    let names = |store: &MbtilesStore, at| names_at(store, "it_rcf_parks", at, 12);
+
+    let watch = {
+        let config = db.config.clone();
+        let source = config.sources[0].clone();
+        let reader = db.reader().await;
+        let watched = store.clone();
+        let mut gate = crate::updater::test::hold_next_flush("watch:it_rc_force");
+        let watch = tokio::spawn(async move {
+            crate::filewatch::regenerate(&config, &reader, &source, &watched).await
+        });
+        // Something commits during every attempt but the last, which has to
+        // swap in anyway.
+        for _ in 1..crate::filewatch::MAX_ATTEMPTS {
+            gate.started.notified().await;
+            {
+                let store = store.lock().await;
+                store.begin_transaction().unwrap();
+                store.commit_transaction().unwrap();
+            }
+            let next = crate::updater::test::hold_next_flush("watch:it_rc_force");
+            gate.go.notify_one();
+            gate = next;
+        }
+        // The last attempt has read 'Luxembourg' in Paris; now the listener
+        // drops, the row moves, and the catch-up swaps it in.
+        gate.started.notified().await;
+        kill_listener(&db, &registry, "it_rc_force").await;
+        db.exec(&format!(
+            "UPDATE parks SET name = 'Yoyogi', geom = {} WHERE id = 1",
+            square(TOKYO.0, TOKYO.1, 0.002)
+        ))
+        .await;
+        caught_up(&mut rx, &["it_rc_force"]).await;
+        assert_eq!(
+            names(&*store.lock().await, TOKYO),
+            BTreeSet::from(["Yoyogi".into()]),
+            "not caught up"
+        );
+        gate.go.notify_one();
+        watch
+    };
+    let result = tokio::time::timeout(Duration::from_secs(30), watch)
+        .await
+        .expect("the watched regeneration never ended")
+        .unwrap();
+    assert!(result.is_err(), "swapped in over the catch-up");
+    let store = store.lock().await;
+    assert!(names(&store, PARIS).is_empty(), "the old tile came back");
+    assert_eq!(names(&store, TOKYO), BTreeSet::from(["Yoyogi".into()]));
+    listener.abort();
+}
+
 /// A notification that arrives while a catch-up regeneration runs waits in
 /// the source's worker: the served file doesn't change under it, and once
 /// the regenerated tiles are swapped in it is applied over them (the
