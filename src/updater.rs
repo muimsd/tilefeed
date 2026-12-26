@@ -2181,6 +2181,85 @@ mod tests {
         source.retire();
     }
 
+    /// Publishing after a catch-up runs with the store unlocked: an upload
+    /// can take minutes, and tile reads and updates wait on that lock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_catch_up_publishes_without_the_store_lock() {
+        let source = crate::registry::tests::test_source("cu_publish", "c", &["parks"]);
+        let dir = std::env::temp_dir().join(format!("tilefeed-cu-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = dir.join("started");
+        let outputs = UpdateOutputs {
+            publisher: Some(Arc::new(StoragePublisher::Command {
+                command: format!("touch '{}'; sleep 2", started.display()),
+            })),
+            ..Default::default()
+        };
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let shared = Workers::new(config, reader, outputs, None).shared.clone();
+        let publishing = async {
+            caught_up(
+                &shared,
+                &source,
+                CatchupKind::Redraw,
+                0,
+                std::time::Instant::now(),
+            )
+            .await
+        };
+        let probe = async {
+            for _ in 0..200 {
+                if started.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(started.exists(), "the publish command never ran");
+            source.store.try_lock().is_ok()
+        };
+        let ((), unlocked) = tokio::join!(publishing, probe);
+        assert!(unlocked, "the store stayed locked while publishing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A drop that fails (the store refuses the delete) is tried again by
+    /// the source's catch-up: rendered tiles left behind would be served
+    /// again once the cache misses.
+    #[tokio::test]
+    async fn a_failed_drop_is_tried_again() {
+        let base = crate::registry::tests::test_source("od_drop_again", "c", &["parks"]);
+        let mut config = base.config.clone();
+        config.generation_backend = crate::config::GenerationBackend::OnDemand;
+        let registry = Registry::new();
+        registry.insert(Arc::new(LiveSource::new(crate::registry::SourceParts {
+            config,
+            store: base.store.clone(),
+            reader: base.reader.clone(),
+            pool: None,
+            origin: Origin::Admin,
+            channel: "c".to_string(),
+            render_timeout: None,
+        })));
+        base.store
+            .lock()
+            .await
+            .conn()
+            .execute_batch("DROP TABLE tiles")
+            .unwrap();
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let mut catchup = Catchup::default();
+        start_catch_up(&shared, &registry, "od_drop_again", &mut catchup).await;
+        assert!(catchup.retry_at.is_some(), "not tried again");
+        assert_eq!(catchup.failures, 1);
+    }
+
     /// A source that keeps overflowing gets more room each time, up to a
     /// bound, and its full room back once a regeneration held everything.
     #[test]
