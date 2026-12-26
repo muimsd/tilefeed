@@ -1148,6 +1148,12 @@ async fn render(
     reader: &PostgisReader,
     tile: TileCoord,
 ) -> Result<(Option<Vec<u8>>, bool, usize, usize)> {
+    if let Some(b) = plan::configured_bounds(source) {
+        // A build cuts no tile outside its bounds.
+        if intersect(&tile.bounds(), &b).is_none() {
+            return Ok((None, false, 0, 0));
+        }
+    }
     let store = load(source, reader, Area::Tile(tile), None, None).await?;
     if store.rows == 0 {
         return Ok((None, false, 0, store.bytes()));

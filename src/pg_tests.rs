@@ -2801,11 +2801,121 @@ table = "pts"
     let tiles = renamed(all_features(&db.store(1)), "it_ab_tiles");
     assert!(memory.len() > 10, "{} tiles", memory.len());
     assert_eq!(memory, tiles);
+    // Rendered on its own (on demand, by an update), a tile outside the
+    // bounds is empty, and one crossing them holds only what is inside.
+    let reader = db.reader().await;
+    let outside = tile_at(2.55, 48.9, 11);
+    assert!(
+        crate::memory::render_tile(&db.config.sources[0], &reader, &outside)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let edge = tile_at(2.3, 48.9, 8);
+    let data = crate::memory::render_tile(&db.config.sources[0], &reader, &edge)
+        .await
+        .unwrap()
+        .expect("a tile");
+    assert!(features(&data)["it_ab_memory_pts"]
+        .iter()
+        .all(|(id, _)| id % 60 <= 30));
     // Only points within the bounds: ids with i % 60 <= 30
     assert!(memory
         .values()
         .flat_map(|l| l.values().flatten())
         .all(|(id, _)| id % 60 <= 30));
+}
+
+/// The memory encoder tiles polygons reaching the poles as the native
+/// backend does, whichever way `auto` builds them.
+#[tokio::test]
+async fn memory_and_auto_tile_the_poles_like_native() {
+    use crate::memory::plan::{test::set, test::Override, Estimate};
+    use crate::memory::status::{BuildStatus, Mode};
+    let envelope = |[w, s, e, n]: [f64; 4]| format!("ST_MakeEnvelope({w}, {s}, {e}, {n}, 4326)");
+    let sql = format!(
+        "CREATE TABLE regions (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+         INSERT INTO regions VALUES (1, 'south', {}), (2, 'north', {});",
+        envelope([-62.0, -90.0, -38.0, -70.0]),
+        envelope([38.0, 70.0, 62.0, 90.0]),
+    );
+    let names = [
+        "it_mp_native",
+        "it_mp_memory",
+        "it_mp_chunks",
+        "it_mp_tiles",
+    ];
+    let sources = names
+        .iter()
+        .map(|n| {
+            let backend = match *n {
+                "it_mp_native" => "native",
+                "it_mp_memory" => "memory",
+                _ => "auto",
+            };
+            format!(
+                r#"
+[[sources]]
+name = "{n}"
+mbtiles_path = "{{dir}}/{n}.mbtiles"
+min_zoom = 0
+max_zoom = 4
+generation_backend = "{backend}"
+[[sources.layers]]
+name = "{n}_regions"
+schema = "it_mem_polar"
+table = "regions"
+"#
+            )
+        })
+        .collect::<String>();
+    let Some(db) = TestDb::new("it_mem_polar", &sql, &sources).await else {
+        return;
+    };
+    let reader = db.reader().await;
+    let data = Estimate::of(&db.config.sources[0], &reader)
+        .await
+        .expect("an estimate")
+        .data as f64;
+    // The whole data far over the budget, a chunk's estimate under it.
+    let scale = 1e6;
+    set(
+        "it_mp_chunks",
+        Override {
+            estimate_scale: Some(scale),
+            chunk_scale: Some(1e9 / (data * scale)),
+            ..Override::default()
+        },
+    );
+    set(
+        "it_mp_tiles",
+        Override {
+            limit_bytes: Some(1),
+            ..Override::default()
+        },
+    );
+    let mut views = Vec::new();
+    for source in &db.config.sources {
+        if source.generation_backend == crate::config::GenerationBackend::Auto {
+            let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+            crate::memory::build::generate_auto_into(source, &reader, status.clone())
+                .await
+                .unwrap();
+            views.push(status.view());
+        } else {
+            generate_source(source, &reader, None, None).await.unwrap();
+        }
+    }
+    let native = renamed(all_features(&db.store(0)), "it_mp_native");
+    // Both polygons, in the top and bottom rows
+    assert!(native.keys().any(|(z, _, y)| *z == 4 && *y == 0));
+    assert!(native.keys().any(|(z, _, y)| *z == 4 && *y == 15));
+    for (i, name) in names.iter().enumerate().skip(1) {
+        assert_same_features(&native, &renamed(all_features(&db.store(i)), name), name);
+    }
+    assert_eq!(views[0].mode, Mode::Chunked, "{:?}", views[0].plan);
+    assert!(views[0].plan.chunks_done >= 1, "{:?}", views[0].plan);
+    assert_eq!(views[1].mode, Mode::PerTile, "{:?}", views[1].plan);
 }
 
 /// A build that doesn't fit its budget stops loading and fails, leaving the
