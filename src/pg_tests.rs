@@ -3320,8 +3320,33 @@ table = "parks"
     assert_eq!(name_at(PARIS, 13).await, "Luxembourg");
     assert_eq!(store.lock().await.tile_count().unwrap(), 5);
 
+    // The listener's first connection: what was drawn before it, while
+    // nothing listened, is dropped, and the pre-build starts over.
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let listener = tokio::spawn(start_listener(
+        Arc::new(db.config.clone()),
+        registry.clone(),
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+    ));
+    caught_up(&mut rx, &[&source.name]).await;
+    let rebuilt = live.build_status().expect("a pre-build");
+    assert!(
+        !Arc::ptr_eq(&rebuilt, &status),
+        "the pre-build started over"
+    );
+    let view = finished(&rebuilt).await;
+    assert_eq!(view.state, crate::memory::status::Phase::Done, "{view:?}");
+    assert_eq!(
+        store.lock().await.tile_count().unwrap(),
+        4,
+        "z13 dropped, z10-11 built again"
+    );
+
     // A change drops the built and the rendered tiles it touched
-    let (mut rx, listener) = start_watch_on(&db, store.clone()).await;
     first_update(
         &db,
         &mut rx,
