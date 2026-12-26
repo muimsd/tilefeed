@@ -28,6 +28,7 @@
 set -euo pipefail
 
 NETWORK=tilefeed-smoke
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PG_IMAGE=tilefeed-smoke-pg
 
 die() {
@@ -100,8 +101,13 @@ EOF
         sleep 1
     done
 
-    docker exec -i pg psql -q -v ON_ERROR_STOP=1 -U postgres <<'EOF'
-CREATE EXTENSION postgis;
+    # validate wants the NOTIFY triggers: the function as sql/setup_notify.sql
+    # defines it (its example trigger cut off), then one per table.
+    {
+        echo "CREATE EXTENSION postgis;"
+        sed '/^-- Example: attach the trigger/,$d' "$ROOT/sql/setup_notify.sql"
+        cat <<'EOF'
+
 CREATE TABLE places (id int PRIMARY KEY, name text, kind text, geom geometry(Point, 4326));
 INSERT INTO places
 SELECT i, 'place ' || i, CASE WHEN i % 3 = 0 THEN 'city' ELSE 'town' END,
@@ -111,7 +117,12 @@ CREATE TABLE areas (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326))
 INSERT INTO areas
 SELECT id, name, ST_Buffer(geom, 1.5, 4)::geometry(Polygon, 4326)
 FROM places WHERE id <= 500;
+CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON places
+    FOR EACH ROW EXECUTE FUNCTION notify_tile_update('places');
+CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON areas
+    FOR EACH ROW EXECUTE FUNCTION notify_tile_update('areas');
 EOF
+    } | docker exec -i pg psql -q -v ON_ERROR_STOP=1 -U postgres
 
     cat >config.toml <<'EOF'
 [database]
