@@ -614,6 +614,24 @@ enum Finished {
 /// gives up (a pre-build is disabled before that).
 const MAX_RETRIES: u32 = 6;
 
+/// A tile's cutting panicked (on a blocking thread of its own): an error,
+/// so a request or an update answers it as one, which a build retries as
+/// the panic it was.
+#[derive(Debug)]
+pub(crate) struct Panicked(String);
+
+impl std::fmt::Display for Panicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cutting the tile panicked: {}", self.0)
+    }
+}
+
+impl std::error::Error for Panicked {}
+
+pub(crate) fn is_panicked(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Panicked>().is_some())
+}
+
 fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     panic
         .downcast_ref::<String>()
@@ -761,6 +779,22 @@ async fn drive(
                 journal.finish(State::Stopped, Some(format!("{e:#}")));
                 retries += 1;
                 warn!(
+                    "Source '{name}': {e:#}; trying again with {}",
+                    Step::after(journal.crashes(), prebuild).describe()
+                );
+            }
+            // A panic on a blocking thread of the build, come back as an
+            // error: a crash all the same.
+            Ok(Err(e)) if is_panicked(&e) => {
+                journal.finish(State::Crashed, Some(format!("{e:#}")));
+                if retries >= MAX_RETRIES {
+                    return Err(e.context(format!(
+                        "the build of '{name}' panicked {retries} times; giving up"
+                    )));
+                }
+                status.add_panic();
+                retries += 1;
+                error!(
                     "Source '{name}': {e:#}; trying again with {}",
                     Step::after(journal.crashes(), prebuild).describe()
                 );
@@ -1472,14 +1506,21 @@ async fn render_guarded(
     let m = metrics();
     for round in 0..2 {
         let (s, r) = (source.clone(), reader.clone());
-        match tokio::spawn(async move { render(&s, &r, tile).await }).await {
-            Ok(result) => {
+        let rendered = tokio::spawn(async move { render(&s, &r, tile).await }).await;
+        // A panic in the render itself, or in its cutting.
+        let panicked = match &rendered {
+            Ok(Err(e)) => is_panicked(e),
+            Err(e) => e.is_panic(),
+            Ok(Ok(_)) => false,
+        };
+        match rendered {
+            Ok(result) if !panicked => {
                 if round > 0 {
                     m.memory_tile_panics.with(&[&name, "retried"]).inc();
                 }
                 return result.map(Some);
             }
-            Err(e) if e.is_panic() => {
+            _ if panicked => {
                 status.add_panic();
                 error!(
                     "Source '{}': rendering tile {}/{}/{} panicked{}",
@@ -1495,6 +1536,7 @@ async fn render_guarded(
                 );
             }
             Err(e) => return Err(e).context("the tile's render task failed"),
+            Ok(_) => unreachable!("handled above"),
         }
     }
     m.memory_tile_panics.with(&[&name, "skipped"]).inc();
@@ -1705,9 +1747,6 @@ async fn render(
     reader: &PostgisReader,
     tile: TileCoord,
 ) -> Result<Rendered> {
-    if plan::test::should_panic(source, tile) {
-        panic!("test panic rendering tile {}/{}/{}", tile.z, tile.x, tile.y);
-    }
     plan::test::render_delay(source).await;
     if let Some(b) = plan::configured_bounds(source) {
         // A build cuts no tile outside its bounds.
@@ -1726,9 +1765,22 @@ async fn render(
     }
     let plan = ZoomPlan::new(source, &store, tile.z);
     let held = store.bytes();
-    let cut = tokio::task::spawn_blocking(move || cut(&store, &plan, tile, Select::Hits))
-        .await
-        .context("the tile's cutting task failed")??;
+    let panics = plan::test::should_panic(source, tile);
+    let cutting = tokio::task::spawn_blocking(move || {
+        if panics {
+            panic!("test panic cutting tile {}/{}/{}", tile.z, tile.x, tile.y);
+        }
+        cut(&store, &plan, tile, Select::Hits)
+    })
+    .await;
+    let cut = match cutting {
+        Ok(cut) => cut?,
+        Err(e) if e.is_panic() => {
+            let message = panic_message(&e.into_panic());
+            return Err(Panicked(message).into());
+        }
+        Err(e) => return Err(e).context("the tile's cutting task failed"),
+    };
     if cut.dropped > 0 {
         metrics()
             .memory_features_dropped

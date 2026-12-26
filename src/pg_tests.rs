@@ -3461,6 +3461,152 @@ reduce_low_zooms = false
     listener.abort();
 }
 
+/// A source replaced (a PUT) while its held-back low zooms are applied:
+/// they are applied to the new definition too.
+#[tokio::test]
+async fn low_zooms_reach_a_source_replaced_during_their_flush() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_mem_swap",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_ms_parks');",
+            square(PARIS.0, PARIS.1, 0.02)
+        ),
+        r#"
+[[sources]]
+name = "it_mem_swap"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 3
+max_zoom = 6
+generation_backend = "memory"
+
+[[sources.layers]]
+name = "it_ms_parks"
+schema = "it_mem_swap"
+table = "parks"
+reduce_low_zooms = false
+"#,
+        "low_zoom_max = 4\nlow_zoom_debounce_ms = 300",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    // The new definition's store, as generated.
+    let path = &db.config.sources[0].mbtiles_path;
+    let next_path = format!("{path}.next");
+    db.store(0).checkpoint().unwrap();
+    std::fs::copy(path, &next_path).unwrap();
+
+    let name = |store: &MbtilesStore, z: u8| {
+        layers_at(store, PARIS.0, PARIS.1, z)["it_ms_parks"][0]["name"].clone()
+    };
+    let mut stores = HashMap::new();
+    stores.insert("it_mem_swap".to_string(), Arc::new(Mutex::new(db.store(0))));
+    let registry = crate::registry::tests::registry_for(&db.config, stores);
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let gate = crate::updater::test::hold_next_flush("it_mem_swap");
+    let listener = tokio::spawn(start_listener(
+        Arc::new(db.config.clone()),
+        registry.clone(),
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+    ));
+    first_update(
+        &db,
+        &mut rx,
+        "UPDATE parks SET name = 'Jardin' WHERE id = 1",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), gate.started.notified())
+        .await
+        .expect("no low-zoom flush");
+    // The flush has written to the old definition; a PUT replaces it.
+    let old = registry.get("it_mem_swap").unwrap();
+    let mut config = old.config.clone();
+    config.mbtiles_path = next_path.clone();
+    let next = Arc::new(Mutex::new(MbtilesStore::open(&next_path).unwrap()));
+    registry.insert(Arc::new(crate::registry::LiveSource::new(
+        crate::registry::SourceParts {
+            config,
+            store: next.clone(),
+            reader: old.reader.clone(),
+            pool: None,
+            origin: old.origin,
+            channel: old.channel.clone(),
+            render_timeout: None,
+        },
+    )));
+    assert_eq!(name(&*next.lock().await, 4), "Luxembourg");
+    gate.go.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while name(&*next.lock().await, 4) != "Jardin" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the new definition's low zooms were never updated");
+    assert_eq!(name(&*next.lock().await, 3), "Jardin");
+    listener.abort();
+}
+
+/// A `generate` of an `auto` source while a `serve` has its MBTiles open:
+/// the open connection sees the new tiles, in the file it serves.
+#[tokio::test]
+async fn a_generation_reaches_a_server_that_has_the_file_open() {
+    let Some(db) = TestDb::new(
+        "it_gen_live",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_gen_live"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "auto"
+
+[[sources.layers]]
+name = "it_gl_parks"
+schema = "it_gen_live"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let served = db.store(0);
+    let version = |s: &MbtilesStore| -> i64 {
+        s.conn()
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = version(&served);
+    assert_eq!(
+        layers_at(&served, PARIS.0, PARIS.1, 12)["it_gl_parks"][0]["name"],
+        "Luxembourg"
+    );
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    db.generate().await;
+    assert_ne!(version(&served), before);
+    assert_eq!(
+        layers_at(&served, PARIS.0, PARIS.1, 12)["it_gl_parks"][0]["name"],
+        "Jardin"
+    );
+}
+
 /// A watched file's regeneration of an `auto` source builds the new
 /// contents afresh: a work file an earlier regeneration left (of the old
 /// contents) is removed first, not resumed, and nothing is left after.

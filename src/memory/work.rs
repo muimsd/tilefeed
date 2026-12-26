@@ -208,8 +208,12 @@ pub(crate) fn open(
     Ok((store, Progress::default()))
 }
 
-/// A complete generation: take the work file's own tables out and move it
-/// over `target`.
+/// A complete generation: take the work file's own tables out and put its
+/// tiles in `target`. A target that exists (which a `serve` or `watch` may
+/// have open) gets them through one transaction on its own file, as a
+/// regeneration swaps them in, so open connections see the new tiles and
+/// keep writing to the file served; its WAL is never touched. One that
+/// doesn't is the work file, moved there.
 pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Result<()> {
     store.conn().execute_batch(
         "DROP TABLE IF EXISTS tilefeed_build_units; DROP TABLE IF EXISTS tilefeed_build;",
@@ -217,10 +221,41 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
     store.checkpoint()?;
     // Closing folds the WAL in and removes it.
     drop(store);
-    // A WAL left by a process that had the old file open would otherwise
-    // be replayed into the new one.
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{target}{suffix}"));
+    let work_name = work.to_string_lossy().to_string();
+    if Path::new(target).exists() {
+        let swapped = MbtilesStore::open(target).and_then(|live| {
+            live.replace_contents_from(&work_name)?;
+            live.checkpoint()
+        });
+        match swapped {
+            Ok(()) => {
+                MbtilesStore::remove_files(&work_name);
+                return Ok(());
+            }
+            // A file of another layout (Tippecanoe's deduplicated tiles,
+            // a view): replaced whole, with its WAL folded in and empty
+            // rather than removed under another process.
+            Err(e) => {
+                tracing::warn!(
+                    "Can't swap the new tiles into {target} ({e:#}); replacing the file \
+                     (a process that has it open keeps the old one until it reopens it)"
+                );
+                match MbtilesStore::open(target) {
+                    Ok(live) => {
+                        let _ = live.checkpoint();
+                    }
+                    // Not a database SQLite can open, so not one anything
+                    // has open either.
+                    Err(_) => MbtilesStore::remove_files(target),
+                }
+            }
+        }
+    } else {
+        // No live file: a WAL left beside the name is a dead one's, which
+        // would be replayed into the new file.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{target}{suffix}"));
+        }
     }
     std::fs::rename(work, target)
         .with_context(|| format!("Failed to move {} to {target}", work.display()))?;
@@ -445,6 +480,7 @@ mod tests {
         let d = dir("finish");
         let work = d.join("out.mbtiles.build");
         let target = d.join("out.mbtiles");
+        // Not a database: replaced, with what was beside it.
         std::fs::write(&target, b"old").unwrap();
         std::fs::write(d.join("out.mbtiles-wal"), b"stale").unwrap();
         let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
@@ -462,6 +498,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_finished_generation_goes_into_a_file_a_server_has_open() {
+        let d = dir("finish-live");
+        let work = d.join("out.mbtiles.build");
+        let target = d.join("out.mbtiles");
+        let path = target.to_string_lossy().to_string();
+        // A `serve` has the old file open, mid-WAL.
+        let old = MbtilesStore::create(&path).unwrap();
+        old.put_tile(0, 0, 0, b"old").unwrap();
+        let served = MbtilesStore::open(&path).unwrap();
+        let version = |s: &MbtilesStore| -> i64 {
+            s.conn()
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = version(&served);
+        assert_eq!(served.get_tile(0, 0, 0).unwrap().unwrap(), b"old");
+
+        let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+        store.put_tile(0, 0, 0, b"new").unwrap();
+        store.put_tile(1, 1, 1, b"new").unwrap();
+        finish_into(store, &work, &path).unwrap();
+        assert!(!work.exists());
+
+        // The open connection sees the new tiles, in the same file...
+        assert_ne!(version(&served), before);
+        assert_eq!(served.get_tile(0, 0, 0).unwrap().unwrap(), b"new");
+        assert_eq!(served.tile_count().unwrap(), 2);
+        // ...which its updates still reach.
+        served.put_tile(2, 0, 0, b"update").unwrap();
+        drop((old, served));
+        let reopened = MbtilesStore::open(&path).unwrap();
+        assert_eq!(reopened.tile_count().unwrap(), 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 

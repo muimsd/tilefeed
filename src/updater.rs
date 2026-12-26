@@ -352,28 +352,47 @@ async fn flush_low_zooms(
     name: &str,
     low: &mut LowZooms,
 ) {
-    let Some(source) = registry.get(name) else {
+    let Some(mut source) = registry.get(name) else {
         *low = LowZooms::default();
         return;
     };
-    let reader = source.update_reader().unwrap_or(&shared.default_reader);
     let started = std::time::Instant::now();
     info!(
         "Applying {} held-back low-zoom change(s) for source '{}'",
         low.areas.len(),
         name
     );
-    let result = apply_areas(
-        &shared.config,
-        reader,
-        &source.config,
-        &source.store,
-        &shared.outputs,
-        &low.areas,
-        &low.areas,
-        low.layers.iter().cloned().collect(),
-    )
-    .await;
+    let result = loop {
+        let reader = source.update_reader().unwrap_or(&shared.default_reader);
+        let result = apply_areas(
+            &shared.config,
+            reader,
+            &source.config,
+            &source.store,
+            &shared.outputs,
+            &low.areas,
+            &low.areas,
+            low.layers.iter().cloned().collect(),
+        )
+        .await;
+        #[cfg(test)]
+        test::at_flush(name).await;
+        // Replaced meanwhile: as for a batch (see `source_worker`), the
+        // changes go to the successor too.
+        if !source.is_retired() {
+            break result;
+        }
+        match registry.get(name) {
+            Some(next) if next.version != source.version => {
+                info!(
+                    "Source '{}' was replaced while updating its low zooms; applying them to the new definition",
+                    name
+                );
+                source = next;
+            }
+            _ => break result,
+        }
+    };
     metrics()
         .update_duration
         .with(&[name])
@@ -409,6 +428,45 @@ async fn flush_low_zooms(
                 );
                 *low = LowZooms::default();
             }
+        }
+    }
+}
+
+/// Hooks for tests.
+#[cfg(test)]
+pub(crate) mod test {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    /// Holds a source's next low-zoom flush once it has applied its
+    /// changes: `started` fires, and it waits for `go`.
+    #[derive(Default)]
+    pub(crate) struct Gate {
+        pub started: Notify,
+        pub go: Notify,
+    }
+
+    fn gates() -> &'static Mutex<HashMap<String, Arc<Gate>>> {
+        static GATES: std::sync::OnceLock<Mutex<HashMap<String, Arc<Gate>>>> =
+            std::sync::OnceLock::new();
+        GATES.get_or_init(Default::default)
+    }
+
+    pub(crate) fn hold_next_flush(source: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        gates()
+            .lock()
+            .unwrap()
+            .insert(source.to_string(), gate.clone());
+        gate
+    }
+
+    pub(crate) async fn at_flush(source: &str) {
+        let gate = gates().lock().unwrap().remove(source);
+        if let Some(gate) = gate {
+            gate.started.notify_one();
+            gate.go.notified().await;
         }
     }
 }

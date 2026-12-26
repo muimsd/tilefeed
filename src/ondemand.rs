@@ -167,6 +167,11 @@ impl Renderer {
         let data = match rendered {
             Ok(data) => data,
             Err(e) => {
+                if crate::memory::is_panicked(&e) {
+                    // Caught on the thread that cut it; answered as one.
+                    tracing::error!("Source '{name}': a request's render panicked: {e:#}");
+                    metrics().tile_request_panics.get().inc();
+                }
                 metrics().tiles_rendered.with(&[name, "failure"]).inc();
                 source.stats.render_failures.fetch_add(1, Ordering::Relaxed);
                 source.stats.record_error(&e);

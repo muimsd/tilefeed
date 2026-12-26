@@ -19,6 +19,7 @@ mod pools;
 mod postgis;
 mod registry;
 mod server;
+mod shutdown;
 mod storage;
 mod tiles;
 mod updater;
@@ -179,6 +180,9 @@ async fn main() -> Result<()> {
             pmtiles::export(&input, &output)?;
         }
         _ => {
+            // From here on a signal stops the process cleanly, between steps
+            // too.
+            shutdown::install();
             // Commands that need the full config
             let app_config = Arc::new(config::load_config(&cli.config)?);
             memory::budget::configure(&app_config.memory);
@@ -246,19 +250,27 @@ async fn main() -> Result<()> {
             match cli.command {
                 Commands::Generate { .. } => {
                     let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                    if or_shutdown(generate_all_sources(
-                        &app_config,
-                        &reader,
-                        &event_tx,
-                        true,
-                        start,
-                    ))
-                    .await?
-                    .is_none()
+                    let generated = or_shutdown(
+                        "generation",
+                        generate_all_sources(&app_config, &reader, &event_tx, true, start),
+                    )
+                    .await?;
+                    if generated.is_none()
+                        || or_shutdown(
+                            "publishing",
+                            publish_after_generate(&app_config, publisher.as_deref()),
+                        )
+                        .await?
+                        .is_none()
                     {
-                        return Ok(());
+                        // Not done: a script running it must not take it for done.
+                        error!(
+                            "`generate` was stopped by {} before it finished; \
+                             the sources it hadn't finished keep their old tiles",
+                            shutdown::signal_name()
+                        );
+                        std::process::exit(shutdown::exit_code());
                     }
-                    publish_after_generate(&app_config, publisher.as_deref()).await?;
                     info!("Tile generation complete");
                 }
                 Commands::Watch => {
@@ -269,19 +281,21 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        if or_shutdown(generate_all_sources(
-                            &app_config,
-                            &reader,
-                            &event_tx,
-                            true,
-                            start,
-                        ))
+                        if or_shutdown(
+                            "generation",
+                            generate_all_sources(&app_config, &reader, &event_tx, true, start),
+                        )
                         .await?
                         .is_none()
+                            || or_shutdown(
+                                "publishing",
+                                publish_after_generate(&app_config, publisher.as_deref()),
+                            )
+                            .await?
+                            .is_none()
                         {
                             return Ok(());
                         }
-                        publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting incremental watcher...");
                     }
                     watch_updates(app_config, publisher, event_tx, baseline, pools).await?;
@@ -292,19 +306,21 @@ async fn main() -> Result<()> {
                     } else if !app_config.sources.is_empty() {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
                         // Pre-builds run in the background once serving.
-                        if or_shutdown(generate_all_sources(
-                            &app_config,
-                            &reader,
-                            &event_tx,
-                            false,
-                            start,
-                        ))
+                        if or_shutdown(
+                            "generation",
+                            generate_all_sources(&app_config, &reader, &event_tx, false, start),
+                        )
                         .await?
                         .is_none()
+                            || or_shutdown(
+                                "publishing",
+                                publish_after_generate(&app_config, publisher.as_deref()),
+                            )
+                            .await?
+                            .is_none()
                         {
                             return Ok(());
                         }
-                        publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting server and watcher...");
                     }
                     let prebuild = !skip_generate;
@@ -328,16 +344,22 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Run `work` (a startup generation) unless tilefeed is asked to stop
-/// first: then its builds are stopped, recorded as interrupted rather than
-/// crashed (their work files kept for a `generate --resume`). `None` when
-/// stopped.
-async fn or_shutdown<T>(work: impl std::future::Future<Output = Result<T>>) -> Result<Option<T>> {
+/// Run `work` (a step of startup: `what`) unless tilefeed is asked to stop
+/// first, or was already: then its builds are stopped, recorded as
+/// interrupted rather than crashed (their work files kept for a `generate
+/// --resume`). `None` when stopped.
+async fn or_shutdown<T>(
+    what: &str,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    if shutdown::is_requested() {
+        return Ok(None);
+    }
     tokio::select! {
         result = work => result.map(Some),
-        _ = shutdown_signal() => {
+        _ = shutdown::requested() => {
             memory::crash::stop_all();
-            info!("Stopped during generation");
+            info!("Stopped during {what}");
             Ok(None)
         }
     }
@@ -585,8 +607,16 @@ async fn watch_updates(
     }
     // Nothing renders on demand here; the reader is only a placeholder.
     let reader = postgis::PostgisReader::lazy(&config.database)?;
-    check_left_open(&config, &reader).await?;
+    if or_shutdown("the startup checks", check_left_open(&config, &reader))
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
     let registry = open_registry(&config, &pools, &reader)?;
+    if shutdown::is_requested() {
+        return Ok(());
+    }
 
     info!(
         "Watching PostgreSQL notifications for {} source(s)",
@@ -616,7 +646,7 @@ async fn watch_updates(
         result = &mut file_watch => {
             file_watch_stopped(result)?;
         }
-        _ = shutdown_signal() => {
+        _ = shutdown::requested() => {
             memory::crash::stop_all();
             listener_task.abort();
             let _ = listener_task.await;
@@ -646,8 +676,19 @@ async fn serve_and_watch(
     // even while PostgreSQL is unreachable, and rendering starts once it is.
     // Renders of sources on `[database]` use this pool of their own.
     let render_reader = postgis::PostgisReader::lazy(&config.database)?;
-    check_left_open(&config, &render_reader).await?;
+    if or_shutdown(
+        "the startup checks",
+        check_left_open(&config, &render_reader),
+    )
+    .await?
+    .is_none()
+    {
+        return Ok(());
+    }
     let registry = open_registry(&config, &pools, &render_reader)?;
+    if shutdown::is_requested() {
+        return Ok(());
+    }
     if prebuild {
         // Into the stores just prepared; their tiles render on demand meanwhile.
         for live in registry.list() {
@@ -734,7 +775,7 @@ async fn serve_and_watch(
         result = &mut file_watch => {
             file_watch_stopped(result)?;
         }
-        _ = shutdown_signal() => {
+        _ = shutdown::requested() => {
             // Pre-builds stop and keep their work files for the next start.
             memory::crash::stop_all();
             listener_task.abort();
@@ -774,30 +815,6 @@ fn watch_files(
 fn file_watch_stopped(result: Result<(), tokio::task::JoinError>) -> Result<()> {
     result.context("file watcher failed")?;
     anyhow::bail!("file watcher stopped")
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => info!("Received Ctrl+C, shutting down..."),
-        _ = terminate => info!("Received SIGTERM, shutting down..."),
-    }
 }
 
 #[cfg(test)]

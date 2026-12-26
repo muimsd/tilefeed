@@ -63,8 +63,8 @@ update the tiles incrementally afterwards like the native backend does.
    [Jobs and memory](#jobs-and-memory)).
 4. **Write.** One writer thread stores the tiles in MBTiles transactions of up
    to 2000 tiles (or 32 MB, less on a small budget), while cutting goes on,
-   into a work file beside the output that is moved into place when the
-   build is complete (see [Crashes and recovery](#crashes-and-recovery)).
+   into a work file beside the output whose tiles go into the output when
+   the build is complete (see [Crashes and recovery](#crashes-and-recovery)).
 
 Progress, peak memory and each zoom's tile count go to the log; the
 [metrics](metrics.md#memory-builds) count builds, rows, tiles and dropped
@@ -348,13 +348,20 @@ never leaves a damaged or half-built file being served, and so that a
 definition that keeps crashing the process stops being tried the same way.
 
 **Work files.** A build never writes into the file a source serves. A
-generation writes `<mbtiles_path>.build` beside its output and renames it
-over the output once complete. A pre-build writes `<mbtiles_path>.prebuild`
+generation writes `<mbtiles_path>.build` beside its output. Once complete,
+its tiles replace the output's in one transaction on the output itself, as
+a [watched file's](configuration.md#watching-source-files) regeneration does, so a `serve` or
+`watch` that has the file open sees the new tiles at once (and clears its
+cache, as for any write by another process) and keeps writing its updates
+to the file it serves; the work file is then deleted. When there is no
+output yet, the work file is renamed to it. The swap writes the tiles once
+more, through the output's WAL, so it needs that much free disk for a
+moment. A pre-build writes `<mbtiles_path>.prebuild`
 (a config file source) or `<cache_dir>/builds/<id>-<fingerprint>.prebuild`
 (an [admin](admin-api.md) source) and is copied into the render cache once
 complete (see [Pre-building](#pre-building-an-on-demand-source)). With the
 tiles, each transaction records the units of work they finish, in tables of
-the work file's own (dropped before the rename): a whole zoom (a build in
+the work file's own (dropped before the tiles go into the output): a whole zoom (a build in
 memory), a chunk, or a tile rendered on its own (those are committed in
 batches, every 2000 tiles or after 2 seconds, whichever comes first).
 
@@ -416,7 +423,11 @@ over and removes its work file and journal.
 
 **Shutting down** (SIGTERM, Ctrl+C) cancels running builds, also during the
 startup generation: they are recorded as interrupted, not crashed (their
-work files stay for a `generate --resume`).
+work files stay for a `generate --resume`). A signal is acted on at every
+step of startup (generating, publishing, checking files a crash left open),
+and a second one exits at once. A `generate` stopped this way exits with
+status 130 (SIGINT) or 143 (SIGTERM), not 0, so a script or scheduler
+running it doesn't take it for finished; `serve`, `watch` and `run` exit 0.
 
 **Running short of memory.** Before each batch of tiles, a build that is
 down to one job checks what the system can still give (the cgroup's limit
