@@ -9909,11 +9909,15 @@ properties = ["name"]
     listener.abort();
 }
 
-/// The first point of a tile, which thinning keeps, is the same in SQL
-/// (`first_point_sql`) as in Rust (`tiles::tile_order`, for the memory
-/// backend): Tippecanoe's quadkey order, everywhere on the map.
+/// The first point of every tile with two or more, in SQL, is Rust's
+/// [`crate::tiles::tile_order`] first, found by the scan and by the walk
+/// alike: over points spread across the map, a dense cluster (whose tiles
+/// walk at every zoom), points sharing a spot (the lowest position wins),
+/// through a layer filter that rejects most rows, and through a view (which
+/// always scans). In a 3857 column, the walk finds the scan's point.
 #[tokio::test]
 async fn first_points_are_the_same_in_sql_and_rust() {
+    use crate::postgis::WALK_ABOVE;
     // A fixed spread of points over the whole map.
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = || {
@@ -9925,68 +9929,161 @@ async fn first_points_are_the_same_in_sql_and_rust() {
     let mut points: Vec<(i64, f64, f64)> = (1..=3000)
         .map(|id| (id, next() * 360.0 - 180.0, next() * 170.0 - 85.0))
         .collect();
-    // And a cluster a few metres across, ordered by the cells' lowest bits.
-    points.extend((3001..=3200).map(|id| (id, 12.34 + next() * 1e-4, 45.67 + next() * 1e-4)));
+    // A cluster a few metres across, more than a walk's worth: its tiles
+    // walk at every zoom, ordered by the cells' lowest bits.
+    let cluster = WALK_ABOVE as i64 + 500;
+    points.extend(
+        (3001..=3000 + cluster).map(|id| (id, 12.34 + next() * 1e-4, 45.67 + next() * 1e-4)),
+    );
+    // Points sharing one spot, inside the cluster's box.
+    points.extend((3001 + cluster..3031 + cluster).map(|id| (id, 12.34005, 45.67005)));
     let rows: Vec<String> = points
         .iter()
         .map(|(id, lon, lat)| format!("({id}, ST_SetSRID(ST_MakePoint({lon:?}, {lat:?}), 4326))"))
         .collect();
+    let layer = |name: &str, table: &str, filter: &str| {
+        format!(
+            "\n[[sources.layers]]\nname = \"{name}\"\nschema = \"it_first_pts\"\ntable = \"{table}\"\nproperties = []\n{filter}"
+        )
+    };
     let Some(db) = TestDb::new(
         "it_first_pts",
         &format!(
             "CREATE TABLE pts (id int PRIMARY KEY, geom geometry(Point, 4326));
-             INSERT INTO pts VALUES {};",
+             INSERT INTO pts VALUES {};
+             CREATE INDEX ON pts USING gist (geom);
+             CREATE VIEW pts_view AS SELECT * FROM pts;
+             CREATE TABLE pts_3857 (id int PRIMARY KEY, geom geometry(Point, 3857));
+             INSERT INTO pts_3857 SELECT id, ST_Transform(geom, 3857) FROM pts;
+             CREATE INDEX ON pts_3857 USING gist (geom);
+             ANALYZE pts; ANALYZE pts_3857;",
             rows.join(", ")
         ),
-        r#"
+        &format!(
+            r#"
 [[sources]]
 name = "it_first_pts"
-mbtiles_path = "{dir}/out.mbtiles"
+mbtiles_path = "{{dir}}/out.mbtiles"
 min_zoom = 0
 max_zoom = 14
 generation_backend = "native"
-
-[[sources.layers]]
-name = "it_fp_pts"
-schema = "it_first_pts"
-table = "pts"
-properties = []
-"#,
+{}{}{}{}"#,
+            layer("it_fp_pts", "pts", ""),
+            layer("it_fp_some", "pts", "filter = \"id % 7 = 3\"\n"),
+            layer("it_fp_view", "pts_view", ""),
+            layer("it_fp_3857", "pts_3857", ""),
+        ),
     )
     .await
     else {
         return;
     };
-    let reader = db.reader().await;
-    let layer = &db.config.sources[0].layers[0];
-    let mut checked = 0;
-    for z in 0..=14u8 {
-        let mut by_tile: BTreeMap<(u32, u32), Vec<(u64, i64)>> = BTreeMap::new();
-        for &(id, lon, lat) in &points {
-            let (x, y) = crate::tiles::lonlat_to_world(lon, lat);
-            let t = tile_at(lon, lat, z);
-            by_tile
-                .entry((t.x, t.y))
-                .or_default()
-                .push((crate::tiles::tile_order(x, y), id));
-        }
-        for ((x, y), mut in_tile) in by_tile {
-            if in_tile.len() < 2 {
-                continue;
-            }
-            in_tile.sort();
-            let tile = TileCoord { z, x, y };
-            // A keep fraction nothing passes: only the first is left.
-            let got: Vec<i64> = reader
+    // Each way: as it comes, always walking, never walking.
+    let mut readers = Vec::new();
+    for above in [WALK_ABOVE, 0, u32::MAX] {
+        let mut reader = db.reader().await;
+        reader.walk_above = above;
+        readers.push(reader);
+    }
+    let layers = &db.config.sources[0].layers;
+    let client = readers[0].client().await.unwrap();
+    for (layer, walks) in layers.iter().zip([true, true, false, true]) {
+        assert_eq!(
+            readers[0]
+                .point_walk(&client, layer, "geom")
+                .await
+                .is_some(),
+            walks,
+            "{}",
+            layer.name
+        );
+    }
+    let first = |reader: usize, layer: usize, tile: TileCoord| {
+        let (reader, layer) = (&readers[reader], &layers[layer]);
+        async move {
+            reader
                 .get_features_in_bounds(layer, &tile.bounds(), Some(1e-300))
                 .await
                 .unwrap()
                 .into_iter()
                 .map(|f| f.id)
-                .collect();
-            assert_eq!(got, [in_tile[0].1], "{tile:?}");
-            checked += 1;
+                .collect::<Vec<i64>>()
+        }
+    };
+    let positions: HashMap<i64, f64> = client
+        .query(
+            "SELECT id::int8, (hashtextextended(id::text, 0) & 9007199254740991)::float8 FROM it_first_pts.pts",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let (mut checked, mut walked, mut sampled) = (0, 0, [0, 0]);
+    for z in 0..=14u8 {
+        // (table layers, the filter's) tiles' points by quadkey
+        let mut by_tile: [BTreeMap<(u32, u32), Vec<(u64, f64, i64)>>; 2] = Default::default();
+        for &(id, lon, lat) in &points {
+            let (x, y) = crate::tiles::lonlat_to_world(lon, lat);
+            let t = tile_at(lon, lat, z);
+            // The position breaks ties, as in SQL.
+            let key = (crate::tiles::tile_order(x, y), positions[&id], id);
+            by_tile[0].entry((t.x, t.y)).or_default().push(key);
+            if id % 7 == 3 {
+                by_tile[1].entry((t.x, t.y)).or_default().push(key);
+            }
+        }
+        for (filtered, tiles) in by_tile.iter().enumerate() {
+            for (&(x, y), in_tile) in tiles {
+                if in_tile.len() < 2 {
+                    continue;
+                }
+                let want = in_tile
+                    .iter()
+                    .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                    .unwrap()
+                    .2;
+                let tile = TileCoord { z, x, y };
+                let layer = if filtered == 1 { 1 } else { 0 };
+                assert_eq!(
+                    first(0, layer, tile).await,
+                    [want],
+                    "{tile:?} layer {layer}"
+                );
+                // Forced either way, the view and 3857: the tiles that walk as
+                // they come, and a sample of the others (a walk takes
+                // milliseconds, whatever the tile).
+                sampled[filtered] += 1;
+                if in_tile.len() <= WALK_ABOVE as usize && sampled[filtered] % 8 != 1 {
+                    checked += 1;
+                    continue;
+                }
+                for reader in 1..3 {
+                    assert_eq!(
+                        first(reader, layer, tile).await,
+                        [want],
+                        "{tile:?} layer {layer} reader {reader}"
+                    );
+                }
+                if filtered == 0 {
+                    assert_eq!(first(0, 2, tile).await, [want], "{tile:?} view");
+                    // 3857: the walk and the scan agree (their points went
+                    // through ST_Transform twice).
+                    assert_eq!(
+                        first(1, 3, tile).await,
+                        first(2, 3, tile).await,
+                        "{tile:?} 3857"
+                    );
+                }
+                if in_tile.len() > WALK_ABOVE as usize {
+                    walked += 1;
+                }
+                checked += 1;
+            }
         }
     }
     assert!(checked > 500, "{checked} tiles");
+    // The cluster's tiles at every zoom, and the world's at z0 and z1.
+    assert!(walked >= 15, "{walked} tiles walked as they come");
 }
