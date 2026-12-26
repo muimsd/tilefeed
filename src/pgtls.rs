@@ -262,6 +262,7 @@ mod tests {
             port: 5432,
             user: "postgres".to_string(),
             password: "pw".to_string(),
+            password_env: None,
             dbname: "db".to_string(),
             pool_size: None,
             sslmode,

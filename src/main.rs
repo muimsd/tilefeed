@@ -249,7 +249,7 @@ async fn main() -> Result<()> {
 
             match cli.command {
                 Commands::Generate { .. } => {
-                    let reader = postgis::PostgisReader::connect(&app_config.database).await?;
+                    let reader = default_generation_reader(&app_config, false).await?;
                     let generated = or_shutdown(
                         "generation",
                         generate_all_sources(&app_config, &reader, &event_tx, true, start),
@@ -280,7 +280,7 @@ async fn main() -> Result<()> {
                     if skip_generate {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
-                        let reader = postgis::PostgisReader::connect(&app_config.database).await?;
+                        let reader = default_generation_reader(&app_config, true).await?;
                         if or_shutdown(
                             "generation",
                             generate_all_sources(&app_config, &reader, &event_tx, true, start),
@@ -304,7 +304,7 @@ async fn main() -> Result<()> {
                     if skip_generate {
                         info!("Skipping generation, serving the existing MBTiles...");
                     } else if !app_config.sources.is_empty() {
-                        let reader = postgis::PostgisReader::connect(&app_config.database).await?;
+                        let reader = default_generation_reader(&app_config, true).await?;
                         // Pre-builds run in the background once serving.
                         if or_shutdown(
                             "generation",
@@ -485,6 +485,25 @@ async fn publish_after_generate(
     }
 
     Ok(())
+}
+
+/// `[database]`'s reader for `generate_all_sources`: connected (so a wrong
+/// setting fails at startup, before anything is built) when some source is
+/// generated through it, or when `listens` (`run`, `serve`) and the LISTEN
+/// connection will go to `[database]`; else lazy and never used. So a
+/// `generate` whose every source has its own `database` may leave
+/// `[database]` without a usable password.
+pub(crate) async fn default_generation_reader(
+    config: &config::AppConfig,
+    listens: bool,
+) -> Result<postgis::PostgisReader> {
+    let listens_on_default =
+        listens && config.updates.listen_enabled() && config.updates.listen_database.is_none();
+    if listens_on_default || config.sources.iter().any(|s| s.database.is_none()) {
+        postgis::PostgisReader::connect(&config.database).await
+    } else {
+        postgis::PostgisReader::lazy(&config.database)
+    }
 }
 
 /// The reader a config source with its own `database` is generated through
@@ -1030,6 +1049,48 @@ mod tests {
             .unwrap();
         assert_eq!(tiles, 2);
         assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[database]` is unreachable and every source has its own `database`:
+    /// `generate` never needs it, but `run`/`serve` LISTEN through it unless
+    /// `listen_database` is set or LISTEN is off, so they must fail at
+    /// startup rather than retry the listener forever.
+    #[tokio::test]
+    async fn test_default_reader_connects_only_when_something_uses_it() {
+        let dir =
+            std::env::temp_dir().join(format!("tilefeed-default-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |updates: &str| {
+            let toml = format!(
+                "[database]\nhost = \"127.0.0.1\"\nport = 1\nuser = \"u\"\ndbname = \"d\"\n\
+                 [updates]\n{updates}\n\
+                 [[sources]]\nname = \"own\"\nmbtiles_path = \"/tmp/own.mbtiles\"\nmin_zoom = 0\nmax_zoom = 2\n\
+                 [sources.database]\nport = 2\n\
+                 [[sources.layers]]\nname = \"l\"\ntable = \"l\"\n"
+            );
+            let path = dir.join("config.toml");
+            std::fs::write(&path, toml).unwrap();
+            config::load_config(&path.to_string_lossy()).unwrap()
+        };
+        let listening = load("");
+        assert!(default_generation_reader(&listening, false).await.is_ok());
+        assert!(
+            default_generation_reader(&listening, true).await.is_err(),
+            "run/serve must check [database] at startup when LISTEN uses it"
+        );
+        let elsewhere = load("[updates.listen_database]\nport = 3\n");
+        assert!(default_generation_reader(&elsewhere, true).await.is_ok());
+        let off = load("listen = false");
+        assert!(default_generation_reader(&off, true).await.is_ok());
+
+        // A source on `[database]` needs it whatever the command.
+        let toml = std::fs::read_to_string(dir.join("config.toml"))
+            .unwrap()
+            .replace("[sources.database]\nport = 2\n", "");
+        std::fs::write(dir.join("config.toml"), toml).unwrap();
+        let shared = config::load_config(&dir.join("config.toml").to_string_lossy()).unwrap();
+        assert!(default_generation_reader(&shared, false).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
