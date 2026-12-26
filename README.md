@@ -314,7 +314,7 @@ codes and errors.
 6. MBTiles artifact is published if `publish_on_update = true`
 7. Webhook and SSE consumers are notified with affected zooms, tile counts, `max_zoom` for overzoom awareness, and the changed `areas`; SSE clients that subscribed with a viewport only hear about changes inside it
 
-Notifications sent while the LISTEN connection is down are lost, so after reconnecting tilefeed brings every source up to date: on-demand sources drop what they rendered, generated sources are regenerated in the background and swapped in (updates made meanwhile applied again on top), and admin sources serving a file have their stored tiles redrawn. No restart needed; see [After a lost connection](docs/configuration.md#after-a-lost-connection).
+Notifications sent while the LISTEN connection is down are lost, so after reconnecting tilefeed brings every source up to date: on-demand sources drop what they rendered, generated sources are regenerated and swapped in while their current tiles are served (updates made meanwhile held and applied on top), and admin sources serving a file have their stored tiles redrawn. No restart needed; see [After a lost connection](docs/configuration.md#after-a-lost-connection).
 
 ## Support
 

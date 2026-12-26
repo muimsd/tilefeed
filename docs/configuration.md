@@ -211,31 +211,45 @@ with backoff, and once it LISTENs on every channel again it brings each source
 up to date, since nothing says what changed in the gap:
 
 - **On-demand sources** drop every tile they rendered, from the render cache
-  file and the [tile cache](serving.md#tile-cache), and widen `bounds` to the
-  data's current extent (rows added outside it would otherwise never render).
-  Tiles render afresh on their next request. A running
-  [pre-build](memory-backend.md) writes nothing more and starts over.
+  file and the [tile cache](serving.md#tile-cache), at once and without a
+  query, so it works against a database that has only just come back. Tiles
+  render afresh on their next request. A running
+  [pre-build](memory-backend.md) writes nothing more and starts over. Then
+  `bounds` widens to the data's current extent (rows added outside it would
+  otherwise never render) in the background, two sources at a time, retried
+  with backoff until it works; if it grew, the tile cache is cleared again and
+  clients get another `update_complete` without `areas`.
 - **Sources tilefeed generates** (the config file's) are generated again with
   their own backend into a scratch file beside the MBTiles
-  (`<mbtiles_path>.catchup-<pid>-<n>`, one per run, removed after it), in the
-  background, and swapped into the open file in one transaction, as a
-  [`watch_files`](#watching-source-files) change does. Tiles are served from the
-  current file meanwhile, and notifications keep being applied to it; once the
-  new tiles are in, those notifications (each row and old place once) are
-  applied again over them, so a change made during the regeneration is never
-  lost to it. One source regenerates at a time (`memory` and `auto` builds also
-  wait for `[memory]`'s slots and budget). Nothing is swapped in if a
-  `watch_files` regeneration replaced the file meanwhile (the source is
-  regenerated again, since that one may predate the outage), or if more than
-  10,000 distinct rows changed during the regeneration (too many to apply
-  again: the served file keeps them, and the regeneration counts as failed).
-  A regeneration that fails is retried with backoff, and after 3 failures
+  (`<mbtiles_path>.catchup`) and swapped into the open file in one
+  transaction, as a [`watch_files`](#watching-source-files) change does.
+  Tiles are served from the current file meanwhile, unchanged: the source's
+  notifications wait until the new tiles are in (each row and old place
+  once), and are then applied over them like any update, so a change made
+  during the regeneration is never lost to it. While it waits, the log says
+  so every 30 seconds, and `tilefeed_catchup_regenerating` and
+  `tilefeed_catchup_held_updates` show it. Other sources' updates never wait
+  for it. One source regenerates at a time (`memory` and `auto` builds also
+  wait for `[memory]`'s slots and budget); a source waiting for its turn keeps
+  applying its updates. It regenerates again, after any source already
+  waiting, if a `watch_files` regeneration replaced the file meanwhile (that
+  one may predate the outage: nothing is swapped in), if the listener
+  reconnected again, or if more than 10,000 distinct rows changed meanwhile
+  (too many to hold: they are let go, and the next regeneration, which reads
+  them from the database, holds twice as many, up to 160,000). A
+  regeneration that fails is retried with backoff, and after 3 failures
   (Tippecanoe missing under `serve --skip-generate`, say) the source is
-  redrawn as below instead.
+  redrawn as below instead. A shutdown stops a regeneration at once
+  (Tippecanoe and ogr2ogr are killed, a `memory` build is cancelled); what it
+  left is removed at the next start. A `memory` build killed in the scratch
+  file (out of memory, say) keeps its crash journal, so the next attempt
+  steps down as a startup generation would.
 - **Admin sources serving a file** (which tilefeed never generates) have every
   stored tile rendered again through the incremental update path, 64 at a time
   with updates applied in between. A row added during the gap where the file
-  has no tile at all is drawn with that row's next change.
+  has no tile at all is drawn with that row's next change. Rows of the file
+  that aren't tiles of the source's zooms are passed over (the log counts
+  them), and a page that keeps failing is given up after 3 retries.
 
 The order makes it safe: LISTEN first, then the catch-up, so a change committed
 after the reconnect is either seen by the catch-up or announced and applied

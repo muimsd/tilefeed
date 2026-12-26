@@ -139,6 +139,8 @@ pre-builds of on-demand sources.
 | `tilefeed_update_duration_seconds` | histogram | `source` | Duration of an update batch |
 | `tilefeed_listener_reconnects_total` | counter | — | PostgreSQL LISTEN/NOTIFY reconnection attempts |
 | `tilefeed_reconnect_refreshes_total` | counter | `source`, `action` | Sources brought up to date after the listener reconnected ([After a lost connection](configuration.md#after-a-lost-connection)). `action`: `dropped` (on-demand), `regenerated`, `redrawn` (stored tiles rendered again) |
+| `tilefeed_catchup_regenerating` | gauge | `source` | 1 while a source regenerates after the listener reconnected; its updates wait until the new tiles are in |
+| `tilefeed_catchup_held_updates` | gauge | `source` | Notifications that regenerating source holds until then |
 | `tilefeed_listen_channels` | gauge | — | Channels the listener LISTENs on (the distinct `channel`s of all sources) |
 
 A rising `unknown_layer` count means a database trigger is passing a layer name that
