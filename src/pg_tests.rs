@@ -3642,6 +3642,81 @@ reduce_low_zooms = false
     listener.abort();
 }
 
+/// A generation whose output stays busy fails with its work file intact,
+/// and `generate --resume` puts its tiles in place without cutting again.
+#[tokio::test]
+async fn a_generation_into_a_busy_output_resumes_without_cutting_again() {
+    use crate::memory::status::{BuildStatus, Phase};
+    let Some(db) = TestDb::new(
+        "it_gen_busy",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_gen_busy"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "memory"
+
+[[sources.layers]]
+name = "it_gb_parks"
+schema = "it_gen_busy"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let source = &db.config.sources[0];
+    let reader = db.reader().await;
+    let build = |resume: bool| {
+        let reader = reader.clone();
+        async move {
+            let status = Arc::new(BuildStatus::new(10, 12));
+            let result = crate::memory::build::generate_auto_into(
+                source,
+                &reader,
+                status.clone(),
+                crate::memory::Start {
+                    resume,
+                    ..Default::default()
+                },
+            )
+            .await;
+            (result, status.view())
+        }
+    };
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    // Another process, writing to the output for longer than the swap waits.
+    let holder = rusqlite::Connection::open(&source.mbtiles_path).unwrap();
+    holder
+        .execute_batch("BEGIN IMMEDIATE; UPDATE tiles SET tile_data = tile_data;")
+        .unwrap();
+    let (result, _) = build(false).await;
+    let e = result.unwrap_err();
+    assert!(crate::mbtiles::is_busy(&e), "{e:#}");
+    assert!(format!("{e:#}").contains("generate --resume"), "{e:#}");
+    holder.execute_batch("ROLLBACK").unwrap();
+    drop(holder);
+
+    let (result, view) = build(true).await;
+    result.unwrap();
+    assert_eq!(view.state, Phase::Done);
+    // Every zoom from the work file: nothing cut again.
+    assert_eq!(view.recovery.resumed_units, 3, "{view:?}");
+    assert_eq!(
+        layers_at(&db.store(0), PARIS.0, PARIS.1, 12)["it_gb_parks"][0]["name"],
+        "Jardin"
+    );
+}
+
 /// A `generate` of an `auto` source while a `serve` has its MBTiles open:
 /// the open connection sees the new tiles, in the file it serves.
 #[tokio::test]

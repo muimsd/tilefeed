@@ -358,12 +358,15 @@ a [watched file's](configuration.md#watching-source-files) regeneration does, so
 `watch` that has the file open sees the new tiles at once (and clears its
 cache, as for any write by another process) and keeps writing its updates
 to the file it serves; the work file is then deleted. When there is no
-output yet, or the output isn't an MBTiles at all, the work file is renamed
-to it. The swap writes the tiles once more, through the output's WAL, so it
-needs that much free disk for a moment. An output another connection is
-writing to (SQLITE_BUSY) is waited for (5 seconds, three times); then the
-generation fails, its tiles left in the work file, rather than replace a
-file that is in use.
+output yet, or the output isn't an MBTiles at all, or it is damaged (fails
+`quick_check`, has no metadata, SQLITE_CORRUPT) and no other process has
+it open, the work file is renamed to it. The swap writes the tiles once
+more, through the output's WAL, so it needs that much free disk for a
+moment. An output another connection is writing to (SQLITE_BUSY) is waited
+for (5 seconds, three times), and a damaged one another process has open
+isn't replaced: then the generation fails rather than replace a file that
+is in use, and its work file stays as it is, so `generate --resume` puts
+its tiles in place without cutting them again.
 
 **Another process.** A build holds an advisory lock (`flock`, on
 `<work file>.lock`, removed with the lock) for as long as it runs. Another

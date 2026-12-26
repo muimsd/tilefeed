@@ -235,3 +235,81 @@ async fn a_file_another_process_has_open_is_neither_checked_nor_regenerated() {
     );
     drop(theirs);
 }
+
+#[tokio::test]
+async fn serve_without_listening_stops_at_once() {
+    let Some((dir, database)) = setup("it_pr_nolisten").await else {
+        return;
+    };
+    let config = format!(
+        "{database}
+[serve]
+port = 0
+
+[updates]
+listen = false
+{}",
+        source("it_pr_nolisten", &dir, false)
+    );
+    let mut child = start(&dir, &config, &["serve"]);
+    wait_for(&mut child, &dir, "Tile server listening");
+    // Nothing held back to wait for: well within `docker stop`'s 10 s.
+    let sent = Instant::now();
+    assert_eq!(stop(child, &dir, "TERM"), Some(0), "{}", log(&dir));
+    assert!(
+        sent.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert!(!log(&dir).contains("were not applied"), "{}", log(&dir));
+}
+
+#[tokio::test]
+async fn a_damaged_output_another_process_has_open_is_not_replaced() {
+    let Some((dir, database)) = setup("it_pr_damaged").await else {
+        return;
+    };
+    let config = database
+        + &source("it_pr_damaged", &dir, false).replace(
+            r#"generation_backend = "native""#,
+            r#"generation_backend = "memory""#,
+        );
+    // Tiles but no metadata table (damaged, or another tool's file being
+    // written), held open by this process.
+    let path = dir.join("out.mbtiles");
+    let theirs = rusqlite::Connection::open(&path).unwrap();
+    theirs
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+             INSERT INTO tiles VALUES (0, 0, 0, x'01');",
+        )
+        .unwrap();
+    let mut child = start(&dir, &config, &["generate"]);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{}", log(&dir));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "{}", log(&dir));
+    // Still theirs; the new tiles wait in the work file.
+    let now = rusqlite::Connection::open(&path).unwrap();
+    let tables: i64 = now
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'metadata'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0, "replaced:\n{}", log(&dir));
+    assert!(dir.join("out.mbtiles.build").exists());
+    assert!(
+        log(&dir).contains("another process has it open"),
+        "{}",
+        log(&dir)
+    );
+    drop(theirs);
+}

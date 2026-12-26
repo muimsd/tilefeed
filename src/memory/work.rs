@@ -208,18 +208,20 @@ pub(crate) fn open(
     Ok((store, Progress::default()))
 }
 
-/// A complete generation: take the work file's own tables out and put its
-/// tiles in `target`. A target that exists (which a `serve` or `watch` may
-/// have open) gets them through one transaction on its own file, as a
-/// regeneration swaps them in, so open connections see the new tiles and
-/// keep writing to the file served; its WAL is never touched. One that
-/// doesn't, or that isn't an MBTiles at all, is the work file, moved there.
-/// A target another connection holds (SQLITE_BUSY) is waited for, tried
-/// again, and then the finish fails: it is never renamed over.
+/// A complete generation: put its tiles in `target`. A target that exists
+/// (which a `serve` or `watch` may have open) gets them through one
+/// transaction on its own file, as a regeneration swaps them in, so open
+/// connections see the new tiles and keep writing to the file served; its
+/// WAL is never touched. One that doesn't, or that isn't an MBTiles at all,
+/// or is damaged and open in no other process, is replaced by the work
+/// file, moved there without its own tables. A target another connection
+/// holds (SQLITE_BUSY) is waited for, tried again, and then the finish
+/// fails, leaving the work file as it is: `generate --resume` finishes from
+/// it, without cutting again.
+///
+/// Called with no connection of this process to `target` open (see
+/// [`MbtilesStore::open_elsewhere`]).
 pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Result<()> {
-    store.conn().execute_batch(
-        "DROP TABLE IF EXISTS tilefeed_build_units; DROP TABLE IF EXISTS tilefeed_build;",
-    )?;
     store.checkpoint()?;
     // Closing folds the WAL in and removes it.
     drop(store);
@@ -227,6 +229,8 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
     if Path::new(target).exists() {
         let mut tries = 0;
         let swapped = loop {
+            // Only tiles and metadata are copied: the work file's own tables
+            // stay where they are.
             let swapped = MbtilesStore::open(target).and_then(|live| {
                 live.conn().busy_timeout(SWAP_BUSY_TIMEOUT)?;
                 live.replace_contents_from(&work_name)?;
@@ -243,20 +247,42 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
                 other => break other,
             }
         };
+        let kept = || {
+            format!(
+                "the new tiles stay in {work_name}: `generate --resume` puts them in place without \
+                 cutting them again"
+            )
+        };
         match swapped {
             Ok(()) => {
                 MbtilesStore::remove_files(&work_name);
                 return Ok(());
             }
-            // Not an MBTiles, so nothing serves it: replaced whole.
-            Err(e) if crate::mbtiles::is_not_mbtiles(&e) => {
-                tracing::warn!("{target} is not an MBTiles ({e:#}); replacing it");
-                MbtilesStore::remove_files(target);
+            Err(e) if crate::mbtiles::is_busy(&e) => {
+                return Err(e.context(format!("{target} stayed busy; {}", kept())));
             }
             Err(e) => {
-                return Err(e.context(format!(
-                    "Failed to put the new tiles into {target}; they stay in {work_name}"
-                )))
+                let damaged = crate::mbtiles::is_damaged(&e) || {
+                    // A swap can fail on a damaged file in ways that don't
+                    // say so (no metadata table): ask it.
+                    let checked = MbtilesStore::open(target).and_then(|t| t.check_integrity());
+                    matches!(&checked, Err(c) if crate::mbtiles::is_damaged(c))
+                };
+                if !damaged {
+                    return Err(e.context(format!(
+                        "Failed to put the new tiles into {target}; {}",
+                        kept()
+                    )));
+                }
+                if MbtilesStore::open_elsewhere(target) {
+                    return Err(e.context(format!(
+                        "{target} is damaged, but another process has it open: not replacing it. \
+                         Stop that process (or remove the file), then run again; {}",
+                        kept()
+                    )));
+                }
+                tracing::warn!("{target} is damaged or not an MBTiles ({e:#}); replacing it");
+                MbtilesStore::remove_files(target);
             }
         }
     } else {
@@ -266,6 +292,13 @@ pub(crate) fn finish_into(store: MbtilesStore, work: &Path, target: &str) -> Res
             let _ = std::fs::remove_file(format!("{target}{suffix}"));
         }
     }
+    // The work file becomes the output: without its own tables.
+    let store = MbtilesStore::open(&work_name)?;
+    store.conn().execute_batch(
+        "DROP TABLE IF EXISTS tilefeed_build_units; DROP TABLE IF EXISTS tilefeed_build;",
+    )?;
+    store.checkpoint()?;
+    drop(store);
     std::fs::rename(work, target)
         .with_context(|| format!("Failed to move {} to {target}", work.display()))?;
     for suffix in ["-wal", "-shm"] {
@@ -517,6 +550,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_finished_generation_replaces_a_damaged_output() {
+        let d = dir("finish-damaged");
+        let target = d.join("out.mbtiles");
+        let path = target.to_string_lossy().to_string();
+        let finish = |name: &str| {
+            let work = d.join(format!("{name}.build"));
+            let (store, _) = open(&work, "fp", "s", "d", false).unwrap();
+            store.put_tile(0, 0, 0, b"new").unwrap();
+            finish_into(store, &work, &path).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert!(!work.exists());
+            let done = MbtilesStore::open(&path).unwrap();
+            done.check_integrity().unwrap();
+            assert_eq!(done.get_tile(0, 0, 0).unwrap().unwrap(), b"new", "{name}");
+        };
+        // Cut short: the pages past its end are gone.
+        {
+            let old = MbtilesStore::create(&path).unwrap();
+            old.begin_transaction().unwrap();
+            for x in 0..512 {
+                old.put_tile(9, x, 0, &[7u8; 2048]).unwrap();
+            }
+            old.commit_transaction().unwrap();
+            old.checkpoint().unwrap();
+        }
+        let len = std::fs::metadata(&target).unwrap().len();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
+        f.set_len(len / 2).unwrap();
+        drop(f);
+        finish("truncated");
+        // Tiles, but no metadata table.
+        MbtilesStore::remove_files(&path);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+                 INSERT INTO tiles VALUES (0, 0, 0, x'01');",
+            )
+            .unwrap();
+        finish("no metadata");
         let _ = std::fs::remove_dir_all(&d);
     }
 

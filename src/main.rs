@@ -647,19 +647,18 @@ async fn watch_updates(
         cache: None,
     };
     let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
-    let mut listener_task = if config.updates.listen_enabled() {
+    // None with `[updates] listen = false`: nothing to wait for at shutdown.
+    let mut listener_task = config.updates.listen_enabled().then(|| {
         tokio::spawn(start_listener_until(
             config.clone(),
             registry,
             outputs,
             Some(shutdown::subscribe()),
         ))
-    } else {
-        tokio::spawn(std::future::pending::<Result<()>>())
-    };
+    });
 
     tokio::select! {
-        result = &mut listener_task => {
+        result = listener_ended(&mut listener_task) => {
             result??;
         }
         result = &mut file_watch => {
@@ -746,19 +745,19 @@ async fn serve_and_watch(
     };
     let mut file_watch = watch_files(&config, &registry, &outputs, baseline)?;
     let mut listener_task = if config.updates.listen_enabled() {
-        tokio::spawn(start_listener_until(
+        Some(tokio::spawn(start_listener_until(
             config.clone(),
             registry.clone(),
             outputs,
             Some(shutdown::subscribe()),
-        ))
+        )))
     } else {
         if config.watches_files() {
             info!("[updates] listen = false: watching only the sources' watch_files");
         } else {
             info!("[updates] listen = false: serving without watching for changes");
         }
-        tokio::spawn(std::future::pending::<Result<()>>())
+        None
     };
     // Admin sources may render on demand, so the admin API needs a renderer.
     let renderer = (config.admin.is_some() || config.sources.iter().any(|s| s.renders_on_demand()))
@@ -786,7 +785,7 @@ async fn serve_and_watch(
     };
 
     tokio::select! {
-        result = &mut listener_task => {
+        result = listener_ended(&mut listener_task) => {
             result??;
         }
         result = &mut server_task => {
@@ -824,9 +823,25 @@ async fn serve_and_watch(
 /// managers) give before SIGKILL.
 const UPDATES_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
+type Listener = Option<tokio::task::JoinHandle<Result<()>>>;
+
+/// The listener's end; never, without one.
+async fn listener_ended(
+    listener: &mut Listener,
+) -> std::result::Result<Result<()>, tokio::task::JoinError> {
+    match listener {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
 /// At shutdown: let the listener (which sees the flag too) apply what it
-/// holds back, for at most [`UPDATES_GRACE`], then stop it.
-async fn finish_updates(listener: &mut tokio::task::JoinHandle<Result<()>>) {
+/// holds back, for at most [`UPDATES_GRACE`], then stop it. Without one
+/// (`[updates] listen = false`) there is nothing to wait for.
+async fn finish_updates(listener: &mut Listener) {
+    let Some(listener) = listener else {
+        return;
+    };
     if tokio::time::timeout(UPDATES_GRACE, &mut *listener)
         .await
         .is_err()
