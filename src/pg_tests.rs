@@ -1889,8 +1889,8 @@ async fn admin_sources_on_their_own_roles_and_channels() {
         "it_dyn2",
         &format!(
             "{roles}
-             CREATE ROLE it_dyn_role_a LOGIN PASSWORD 'tenant-a-pw';
-             CREATE ROLE it_dyn_role_b LOGIN PASSWORD 'tenant-b-pw';
+             CREATE ROLE it_dyn_role_a LOGIN PASSWORD 'it_dyn_role_a-pw';
+             CREATE ROLE it_dyn_role_b LOGIN PASSWORD 'it_dyn_role_b-pw';
              GRANT USAGE ON SCHEMA it_dyn2 TO it_dyn_role_a, it_dyn_role_b;
              CREATE TABLE a_parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
              INSERT INTO a_parks VALUES (1, 'A park', {sq});
