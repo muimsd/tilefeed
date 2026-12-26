@@ -1275,16 +1275,18 @@ properties = ["name"]
     }
 }
 
-/// Thinning can empty a tile whose deeper tiles hold data: points dropped at
-/// every zoom but the last, and a polygon under one tile unit
-/// until the last zooms. The quadtree walk must still descend to them.
+/// Thinning keeps a tile's first point, so points never vanish from a
+/// zoom; reduction can empty a tile whose deeper tiles hold data: a polygon
+/// under one tile unit until the last zooms. The quadtree walk must still
+/// descend to it.
 #[tokio::test]
 async fn thinned_away_features_still_reach_max_zoom() {
     let Some(db) = TestDb::new(
         "it_thin_walk",
         &format!(
-            // Three ids kept by no fraction below 0.5, so dropped at z9
-            // (0.4) and above; drawn at z10, the base zoom.
+            // Three ids kept by no fraction below 0.5, so thinned at z9
+            // (0.4) and above but for the tile's first; all drawn at z10,
+            // the base zoom.
             "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
              INSERT INTO pts SELECT i, 'p' || i,
                  ST_SetSRID(ST_MakePoint({} + row_number() OVER (ORDER BY i) * 0.0001, {}), 4326)
@@ -1325,12 +1327,28 @@ drop_rate = 1
     };
     db.generate().await;
     let store = db.store(0);
-    // Every point at max zoom, none below it (keep fraction 0.4 at z9).
-    assert_eq!(
-        layers_at(&store, PARIS.0, PARIS.1, 10)["it_tw_pts"].len(),
-        3
-    );
-    assert!(layers_at(&store, PARIS.0, PARIS.1, 9).is_empty());
+    // Every point at max zoom; below it (keep fraction 0.4 at z9) only the
+    // tile's first, the westernmost, at every zoom.
+    let names = |z: u8| -> Vec<String> {
+        layers_at(&store, PARIS.0, PARIS.1, z)["it_tw_pts"]
+            .iter()
+            .map(|p| p["name"].clone())
+            .collect()
+    };
+    assert_eq!(names(10).len(), 3);
+    let west: String = db
+        .client
+        .query_one(
+            "SELECT name FROM it_thin_walk.pts ORDER BY ST_X(geom) LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let west = vec![west];
+    for z in 0..10 {
+        assert_eq!(names(z), west, "z{z}");
+    }
     // The polygon at max zoom; at z5 it is under a unit and is dropped.
     assert_eq!(
         layers_at(&store, TOKYO.0, TOKYO.1, 10)["it_tw_tiny"].len(),
@@ -1338,7 +1356,8 @@ drop_rate = 1
     );
     assert!(layers_at(&store, TOKYO.0, TOKYO.1, 5).is_empty());
     // Empty tiles aren't stored.
-    assert!(store.get_tile(0, 0, 0).unwrap().is_none());
+    let tokyo = tile_at(TOKYO.0, TOKYO.1, 5);
+    assert!(store.get_tile(5, tokyo.x, tokyo.y).unwrap().is_none());
 }
 
 /// On-demand renders and incremental updates draw a tile with `render_tile`;
@@ -2499,12 +2518,15 @@ generate_label_points = true
     assert!(native.len() > 50, "{} tiles", native.len());
     assert_same_features(&native, &memory, "memory");
     let labelled = tiles_with(&native, "it_meq_groups_labels", 1);
-    // Just the tiles of its two polygons (the label is drawn at z13 only).
-    let tms = |t: TileCoord| (13, t.x, (1 << 13) - 1 - t.y);
-    let expected = BTreeSet::from([
+    // At z13, the base zoom, the tiles of its two polygons. Below it the
+    // label is thinned out but for the tile it lies in, whose first label
+    // point it is.
+    let tms = |t: TileCoord| (t.z, t.x, (1 << t.z) - 1 - t.y);
+    let mut expected = BTreeSet::from([
         tms(tile_at(2.2412109375 - 0.0004, 48.8112, 13)),
         tms(tile_at(2.45005, 48.89005, 13)),
     ]);
+    expected.extend((8..13).map(|z| tms(tile_at(2.2412109375 - 0.0004, 48.8112, z))));
     assert_eq!(labelled, expected);
     // Thinning, the late layer and property rules all showed up
     let at = |z: u8| -> usize {
@@ -2770,13 +2792,13 @@ table = "long_lines"
     let native_all = renamed(all_features(&db.store(0)), "it_au_native");
     let native = without(&native_all, "it_meq_long", 1);
     assert!(native.len() > 50, "{} tiles", native.len());
-    // (Thinned out above its layer's max zoom.)
+    // Alone in its tiles, it is their first label point: never thinned.
     assert_eq!(
         tiles_with(&native, "it_meq_places_labels", 100)
             .into_iter()
             .map(|t| t.0)
             .collect::<Vec<_>>(),
-        [12],
+        [8, 9, 10, 11, 12],
         "the label-only place"
     );
     let memory_all = renamed(all_features(&db.store(1)), "it_au_memory");
@@ -8055,4 +8077,353 @@ properties = ["name"]
         assert!(native.len() < 400 || z == 3, "z{z}: nothing thinned");
         assert_eq!(names(1, z), native, "z{z}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Low zooms of a small source, through updates
+// ---------------------------------------------------------------------------
+
+const AUCKLAND: (f64, f64) = (174.76, -36.85);
+/// Where Rio moves to: beside Sydney, in its tile down to zoom 9.
+const BY_SYDNEY: (f64, f64) = (151.7, -33.87);
+
+/// Whether `tippecanoe` is on PATH; panics without it under
+/// `TILEFEED_REQUIRE_TIPPECANOE`.
+fn tippecanoe_available() -> bool {
+    if crate::generator::check_binary("tippecanoe", None).is_ok() {
+        return true;
+    }
+    if std::env::var_os("TILEFEED_REQUIRE_TIPPECANOE").is_some() {
+        panic!("TILEFEED_REQUIRE_TIPPECANOE is set but tippecanoe is not on PATH");
+    }
+    eprintln!("skipped: tippecanoe not on PATH");
+    false
+}
+
+/// The names a layer draws at each zoom, over every tile given.
+type NamesByZoom = BTreeMap<u8, BTreeSet<String>>;
+
+fn names_by_zoom<'a>(
+    tiles: impl IntoIterator<Item = (u8, Option<&'a [u8]>)>,
+    layer: &str,
+) -> NamesByZoom {
+    let mut out = NamesByZoom::new();
+    for (z, data) in tiles {
+        let names = out.entry(z).or_default();
+        if let Some(features) = data.map(decode).and_then(|mut t| t.remove(layer)) {
+            names.extend(features.into_iter().map(|p| p["name"].clone()));
+        }
+    }
+    out
+}
+
+/// [`names_by_zoom`] of every stored tile of `store`, zooms 0..=`max`.
+fn stored_names_by_zoom(store: &MbtilesStore, layer: &str, max: u8) -> NamesByZoom {
+    let tiles: Vec<(u8, Vec<u8>)> = store
+        .all_tile_coords()
+        .unwrap()
+        .into_iter()
+        .map(|(z, x, tms_y)| (z, store.get_tile_raw_tms(z, x, tms_y).unwrap().unwrap()))
+        .collect();
+    let mut names = names_by_zoom(tiles.iter().map(|(z, d)| (*z, Some(d.as_slice()))), layer);
+    for z in 0..=max {
+        names.entry(z).or_default();
+    }
+    names
+}
+
+/// A source of a handful of points, zooms 0–14, drawn by every backend.
+/// Tippecanoe's own file keeps the first point of every tile at every zoom
+/// (its drop rate thins the rest), so even zoom 0 shows a point. The
+/// updates redraw a Tippecanoe file's tiles with tilefeed's thinning, which
+/// once kept a share of the points by id alone: a share of five points is
+/// none, so one edit left zooms 0–9 empty, untouched points and all. Every
+/// backend, before and after each edit, draws at each zoom what a fresh
+/// Tippecanoe run on the same rows draws; a GDAL source (when `ogr2ogr` is
+/// on PATH), which keeps every point, what a fresh GDAL run draws.
+#[tokio::test]
+async fn updates_keep_the_low_zooms_of_a_small_source() {
+    const LAYER: &str = "it_lz_pts";
+    if !tippecanoe_available() {
+        return;
+    }
+    let point = |(lon, lat): (f64, f64)| format!("ST_SetSRID(ST_MakePoint({lon}, {lat}), 4326)");
+    let mut backends = vec!["tippecanoe", "native", "memory", "on_demand"];
+    if crate::generator::check_binary("ogr2ogr", None).is_ok() {
+        backends.push("gdal");
+    } else {
+        eprintln!("ogr2ogr not on PATH: no GDAL source");
+    }
+    let mut sources = String::new();
+    for backend in &backends {
+        sources.push_str(&format!(
+            r#"
+[[sources]]
+name = "it_lz_{backend}"
+mbtiles_path = "{{dir}}/{backend}.mbtiles"
+min_zoom = 0
+max_zoom = 14
+generation_backend = "{backend}"
+
+[[sources.layers]]
+name = "{LAYER}"
+schema = "it_lowzoom"
+table = "pts"
+properties = ["name"]
+"#
+        ));
+    }
+    let Some(db) = TestDb::new_with_updates(
+        "it_lowzoom",
+        &format!(
+            "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
+             INSERT INTO pts VALUES (1, 'nyc', {}), (2, 'paris', {}), (3, 'tokyo', {}),
+                 (4, 'rio', {}), (5, 'sydney', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON pts
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('{LAYER}');",
+            point(NYC),
+            point(PARIS),
+            point(TOKYO),
+            point(RIO),
+            point(SYDNEY),
+        ),
+        &sources,
+        "low_zoom_debounce_ms = 50",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+
+    // What a fresh run of each generator draws now, at each zoom: the
+    // backends all draw Tippecanoe's, GDAL its own.
+    let run = &std::sync::atomic::AtomicUsize::new(0);
+    let (db, backends) = (&db, &backends);
+    let fresh = || {
+        let reader = db.reader();
+        let run = run.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async move {
+            let reader = reader.await;
+            let mut want = Vec::new();
+            for (i, backend) in backends.iter().enumerate() {
+                let generator = if *backend == "gdal" { i } else { 0 };
+                let mut source = db.config.sources[generator].clone();
+                source.mbtiles_path = db
+                    .dir
+                    .join(format!("fresh{run}_{backend}.mbtiles"))
+                    .display()
+                    .to_string();
+                generate_source(&source, &reader, None, None).await.unwrap();
+                want.push(stored_names_by_zoom(
+                    &MbtilesStore::open(&source.mbtiles_path).unwrap(),
+                    LAYER,
+                    14,
+                ));
+            }
+            want
+        }
+    };
+    let first = fresh().await;
+    for (z, names) in &first[0] {
+        assert!(
+            !names.is_empty(),
+            "Tippecanoe draws nothing at z{z}: {first:?}"
+        );
+    }
+    if let Some(gdal) = backends.iter().position(|b| *b == "gdal") {
+        assert!(
+            first[gdal].values().all(|names| names.len() == 5),
+            "{first:?}"
+        );
+    }
+
+    let stores: Vec<_> = (0..backends.len())
+        .map(|i| Arc::new(Mutex::new(db.store(i))))
+        .collect();
+    let by_name = db
+        .config
+        .sources
+        .iter()
+        .zip(&stores)
+        .map(|(s, store)| (s.name.clone(), store.clone()))
+        .collect();
+    let registry = crate::registry::tests::registry_for(&db.config, by_name);
+    let on_demand = registry.get(&db.config.sources[3].name).unwrap();
+    let renderer = crate::ondemand::Renderer::new(4);
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let listener = tokio::spawn(start_listener(
+        Arc::new(db.config.clone()),
+        registry,
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+    ));
+
+    // Every place a point has been: the tiles on-demand renders are those.
+    let places = [NYC, PARIS, TOKYO, RIO, SYDNEY, AUCKLAND, BY_SYDNEY];
+    let drawn = || async {
+        let mut all = Vec::new();
+        for (backend, store) in backends.iter().zip(&stores) {
+            if *backend != "on_demand" {
+                all.push(stored_names_by_zoom(&*store.lock().await, LAYER, 14));
+            }
+        }
+        let mut tiles = BTreeSet::new();
+        for (lon, lat) in places {
+            for z in 0..=14 {
+                let t = tile_at(lon, lat, z);
+                tiles.insert((t.z, t.x, t.y));
+            }
+        }
+        let mut rendered = Vec::new();
+        for (z, x, y) in tiles {
+            let data = renderer
+                .get_or_render(&on_demand, TileCoord { z, x, y })
+                .await
+                .unwrap();
+            rendered.push((z, data));
+        }
+        all.insert(
+            3,
+            names_by_zoom(rendered.iter().map(|(z, d)| (*z, d.as_deref())), LAYER),
+        );
+        all
+    };
+    let matches = |what: &str, want: Vec<NamesByZoom>| {
+        let drawn = &drawn;
+        let what = what.to_string();
+        async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let got = drawn().await;
+                if got == want {
+                    return;
+                }
+                if std::time::Instant::now() > deadline {
+                    for ((backend, g), w) in backends.iter().zip(&got).zip(&want) {
+                        for z in 0..=14u8 {
+                            assert_eq!(g.get(&z), w.get(&z), "{what}: {backend} at z{z}");
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    matches("freshly generated", first.clone()).await;
+
+    // An edit that changes nothing drawn: NYC's tiles are redrawn as they were.
+    first_update(db, &mut rx, "UPDATE pts SET name = 'nyc' WHERE id = 1").await;
+    matches("after redrawing nyc", first.clone()).await;
+
+    db.exec(&format!(
+        "INSERT INTO pts VALUES (6, 'auckland', {})",
+        point(AUCKLAND)
+    ))
+    .await;
+    let want = fresh().await;
+    assert!(want[0][&14].contains("auckland") && want[0][&0] == first[0][&0]);
+    matches("after inserting auckland", want).await;
+
+    // NYC is zoom 0's point; once it's gone another takes its place.
+    db.exec("DELETE FROM pts WHERE id = 1").await;
+    let want = fresh().await;
+    assert!(!want[0][&0].contains("nyc") && !want[0][&0].is_empty());
+    matches("after deleting nyc", want).await;
+
+    // Rio moves next to Sydney.
+    db.exec(&format!(
+        "UPDATE pts SET geom = {} WHERE id = 4",
+        point(BY_SYDNEY)
+    ))
+    .await;
+    let want = fresh().await;
+    matches("after moving rio", want).await;
+
+    listener.abort();
+}
+
+/// The first point of a tile, which thinning keeps, is the same in SQL
+/// (`first_point_sql`) as in Rust (`tiles::tile_order`, for the memory
+/// backend): Tippecanoe's quadkey order, everywhere on the map.
+#[tokio::test]
+async fn first_points_are_the_same_in_sql_and_rust() {
+    // A fixed spread of points over the whole map.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut points: Vec<(i64, f64, f64)> = (1..=3000)
+        .map(|id| (id, next() * 360.0 - 180.0, next() * 170.0 - 85.0))
+        .collect();
+    // And a cluster a few metres across, ordered by the cells' lowest bits.
+    points.extend((3001..=3200).map(|id| (id, 12.34 + next() * 1e-4, 45.67 + next() * 1e-4)));
+    let rows: Vec<String> = points
+        .iter()
+        .map(|(id, lon, lat)| format!("({id}, ST_SetSRID(ST_MakePoint({lon:?}, {lat:?}), 4326))"))
+        .collect();
+    let Some(db) = TestDb::new(
+        "it_first_pts",
+        &format!(
+            "CREATE TABLE pts (id int PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO pts VALUES {};",
+            rows.join(", ")
+        ),
+        r#"
+[[sources]]
+name = "it_first_pts"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 14
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_fp_pts"
+schema = "it_first_pts"
+table = "pts"
+properties = []
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let layer = &db.config.sources[0].layers[0];
+    let mut checked = 0;
+    for z in 0..=14u8 {
+        let mut by_tile: BTreeMap<(u32, u32), Vec<(u64, i64)>> = BTreeMap::new();
+        for &(id, lon, lat) in &points {
+            let (x, y) = crate::tiles::lonlat_to_world(lon, lat);
+            let t = tile_at(lon, lat, z);
+            by_tile
+                .entry((t.x, t.y))
+                .or_default()
+                .push((crate::tiles::tile_order(x, y), id));
+        }
+        for ((x, y), mut in_tile) in by_tile {
+            if in_tile.len() < 2 {
+                continue;
+            }
+            in_tile.sort();
+            let tile = TileCoord { z, x, y };
+            // A keep fraction nothing passes: only the first is left.
+            let got: Vec<i64> = reader
+                .get_features_in_bounds(layer, &tile.bounds(), Some(1e-300))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|f| f.id)
+                .collect();
+            assert_eq!(got, [in_tile[0].1], "{tile:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 500, "{checked} tiles");
 }

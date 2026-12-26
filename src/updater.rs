@@ -15,7 +15,9 @@ use crate::metrics::metrics;
 use crate::postgis::{Bounds, PostgisReader};
 use crate::registry::{LiveSource, Origin, Registry};
 use crate::storage::StoragePublisher;
-use crate::tiles::{tile_ranges_for_bounds, tiles_for_bounds, TileCoord, TileRange};
+use crate::tiles::{
+    tile_ranges_for_bounds, tiles_for_bounds, tiles_for_buffered_bounds, TileCoord, TileRange,
+};
 
 #[derive(Debug, Clone)]
 struct UpdateEvent {
@@ -2253,9 +2255,18 @@ async fn apply_areas(
             deleted, source.name
         );
     } else {
+        // A file Tippecanoe or GDAL drew copies features near a tile's edge
+        // into its neighbours: those copies are redrawn too.
+        let buffer = source.generator_buffer();
         let mut all_affected: Vec<TileCoord> = areas
             .iter()
-            .flat_map(|a| tiles_for_bounds(&area_bounds(a), a.min_zoom, a.max_zoom))
+            .flat_map(|a| {
+                let b = area_bounds(a);
+                match buffer {
+                    Some(buffer) => tiles_for_buffered_bounds(&b, a.min_zoom, a.max_zoom, buffer),
+                    None => tiles_for_bounds(&b, a.min_zoom, a.max_zoom),
+                }
+            })
             .collect();
         all_affected.sort_by_key(|t| (t.z, t.x, t.y));
         all_affected.dedup();

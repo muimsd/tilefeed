@@ -1236,6 +1236,22 @@ impl SourceConfig {
         ) || self.prebuild_max_zoom().is_some()
     }
 
+    /// The share of a tile that a generator drawing the source's file also
+    /// draws around it, copying features near an edge into the neighbouring
+    /// tile: Tippecanoe's `--buffer` (pixels of 256) and GDAL's `BUFFER` (80
+    /// units of 4096). tilefeed draws no such copies of points, but an update
+    /// must redraw the tiles whose buffer a change reaches, or a deleted or
+    /// moved feature stays drawn in them. `None` for the other backends.
+    pub fn generator_buffer(&self) -> Option<f64> {
+        match self.generation_backend {
+            GenerationBackend::Tippecanoe => {
+                Some(f64::from(self.tippecanoe.buffer.unwrap_or(DEFAULT_BUFFER_PX)) / 256.0)
+            }
+            GenerationBackend::Gdal => Some(80.0 / 4096.0),
+            _ => None,
+        }
+    }
+
     /// The clip buffer in tile units (of 4096): `buffer` pixels of 256.
     pub fn memory_buffer_units(&self) -> f64 {
         let px = self
@@ -1320,7 +1336,12 @@ impl SourceConfig {
 
     /// Fraction of a layer's points kept at zoom `z`, `None` for all of them:
     /// `drop_rate^-(base_zoom - z)` below the base zoom, as Tippecanoe's `-r`.
+    /// GDAL keeps every point at every zoom, so the tiles an update redraws
+    /// in a GDAL source's file do too.
     pub fn point_keep_fraction(&self, layer: &LayerConfig, z: u8) -> Option<f64> {
+        if matches!(self.generation_backend, GenerationBackend::Gdal) {
+            return None;
+        }
         let rate = layer
             .drop_rate
             .or(self.tippecanoe.drop_rate)
@@ -3156,6 +3177,36 @@ table = "roads"
         source.layers[0].drop_rate = Some(4.0);
         let layer = source.layers[0].clone();
         assert_eq!(source.point_keep_fraction(&layer, 9), Some(0.25));
+    }
+
+    #[test]
+    fn test_gdal_sources_keep_every_point() {
+        let mut source = sample_source("src", &["pts"]);
+        source.layers[0].drop_rate = Some(4.0);
+        let layer = source.layers[0].clone();
+        assert!(source.point_keep_fraction(&layer, 2).is_some());
+        source.generation_backend = GenerationBackend::Gdal;
+        assert_eq!(source.point_keep_fraction(&layer, 2), None);
+    }
+
+    #[test]
+    fn test_generator_buffers() {
+        let mut source = sample_source("src", &["pts"]);
+        source.generation_backend = GenerationBackend::Tippecanoe;
+        assert_eq!(source.generator_buffer(), Some(5.0 / 256.0));
+        source.tippecanoe.buffer = Some(64);
+        assert_eq!(source.generator_buffer(), Some(0.25));
+        source.generation_backend = GenerationBackend::Gdal;
+        assert_eq!(source.generator_buffer(), Some(80.0 / 4096.0));
+        for backend in [
+            GenerationBackend::Native,
+            GenerationBackend::Memory,
+            GenerationBackend::Auto,
+            GenerationBackend::OnDemand,
+        ] {
+            source.generation_backend = backend;
+            assert_eq!(source.generator_buffer(), None);
+        }
     }
 
     #[test]

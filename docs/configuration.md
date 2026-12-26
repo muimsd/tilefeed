@@ -434,7 +434,7 @@ Turns on the [admin API](admin-api.md) of `serve`, which adds, replaces and remo
 | `generate_boundary_lines` | bool | no | Generate `{name}_boundary` polyline layer |
 | `min_zoom` | int | no | Lowest zoom the layer appears at (default: the source's `min_zoom`) |
 | `max_zoom` | int | no | Highest zoom the layer appears at (default: the source's `max_zoom`) |
-| `drop_rate` | float | no | Native encoding: points thin out below the base zoom at this rate, as Tippecanoe's `-r` (default: `[sources.tippecanoe] drop_rate`, else 2.5). `1` or `0` keeps every point. See [Low-zoom thinning](#low-zoom-thinning) |
+| `drop_rate` | float | no | Native encoding: points thin out below the base zoom at this rate, as Tippecanoe's `-r` (default: `[sources.tippecanoe] drop_rate`, else 2.5). `1` or `0` keeps every point, as `gdal` sources always do. See [Low-zoom thinning](#low-zoom-thinning) |
 | `reduce_low_zooms` | bool | no | Native encoding: below the base zoom, drop lines and polygons under one tile unit and simplify the rest to tile resolution (default: `true`) |
 
 #### Per-layer zoom range
@@ -664,11 +664,19 @@ above it every feature is kept, unchanged.
   with the default 2.5, 40% one zoom below the base, 16% two below, and so on. The
   choice is a hash of the feature id (any type: integer, uuid or text; the
   one non-integer ids take as their [MVT id](#feature-ids)), made in
-  PostgreSQL, so the dropped rows are never transferred. Full generation,
-  on-demand renders and incremental updates keep the same points, a point kept at
-  one zoom is kept at every deeper one, and an edit never changes which other
-  points are kept. It assumes ids are unique: rows sharing an id are kept or
-  dropped together. Points without an id are always kept.
+  PostgreSQL, so the dropped rows are never transferred. It assumes ids are
+  unique: rows sharing an id are kept or dropped together. Points without an id
+  are always kept.
+- **Every tile keeps its first point**, as Tippecanoe keeps the first feature of
+  each tile: the first in Tippecanoe's order, the quadkey of its position (west
+  before east, then north before south, at every level), and of the label points,
+  the first lying in the tile. So a tile with points always draws one, and a source
+  of a handful of points shows them at every zoom much as Tippecanoe draws them:
+  each alone in its tile from the zoom where they part.
+- Full generation, on-demand renders and incremental updates keep the same points,
+  and a point kept at one zoom is kept at every deeper one. An edit changes which
+  other points are kept only where it changes a tile's first point, in tiles that
+  hold the edited point, which the update redraws.
 - **Lines and polygons**, part by part for multi-geometries: a part whose bounding
   box is under one tile unit (1/4096 of the tile) both wide and tall is dropped,
   and the rest are simplified with Douglas-Peucker to one tile unit, unless the
@@ -677,7 +685,7 @@ above it every feature is kept, unchanged.
   identically in each and their shared edges line up. Tippecanoe merges tiny
   polygons into representative squares instead, so its lowest zooms are somewhat
   smaller.
-- A tile whose features were all thinned away isn't stored, but generation still
+- A tile whose features were all reduced away isn't stored, but generation still
   descends into it, so the features appear again at the deeper zooms.
 
 The base zoom never exceeds the layer's own `max_zoom`: a layer always draws every
@@ -685,6 +693,18 @@ feature at its deepest zoom.
 
 `drop_rate = 1` keeps every point; `reduce_low_zooms = false` keeps every line and
 polygon unsimplified.
+
+**Updates of Tippecanoe and GDAL sources.** Their files are drawn by Tippecanoe or
+GDAL, and an incremental update redraws the tiles it touches with the native
+encoder. In a `tippecanoe` source it thins as above, with the source's
+`drop_rate` and `base_zoom`: a redrawn tile keeps the first point Tippecanoe keeps,
+but beyond it Tippecanoe picks every n-th point of the whole layer in its order
+and tilefeed points by id, so the other points kept below the base zoom can differ
+from those in the tiles around it. GDAL keeps every point at every zoom, so a
+`gdal` source is never thinned. Both draw features near a tile's edge into the
+neighbouring tiles' buffers too (`[sources.tippecanoe] buffer`, GDAL's 80 units of
+4096): an update redraws those tiles as well, so a moved or deleted feature leaves
+no copy behind. The native encoder draws no buffer of points.
 
 ### Memory
 

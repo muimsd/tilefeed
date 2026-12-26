@@ -301,7 +301,8 @@ async fn query_tile(
 /// the id's text, so ids of any type work (integers, uuids, text), and a
 /// function of the id alone: full generation, on-demand renders and updates
 /// keep the same points, a point kept at one zoom is kept at every deeper
-/// one, and an edit never changes which other points are kept. NULL for a
+/// one, and an edit never changes which other points pass (beside them, a
+/// tile keeps its [`first_point_sql`]). NULL for a
 /// NULL id. `hashtextextended` is stable across PostgreSQL versions (hash
 /// partitioning depends on it); 53 bits of it fill a float8 exactly.
 ///
@@ -310,15 +311,70 @@ pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
     format!("{}::float8 / 9007199254740992", hashed_id_sql(id_expr))
 }
 
-/// `AND …` keeping the points whose [`point_keep_position_sql`] is below
-/// `$5`, and points without an id, for the id's key `id_key`
-/// ([`IdKind::key_sql`]). With `geom_col`, rows that aren't points pass
+/// A tile's first point, in the order Tippecanoe reads features: the
+/// quadkey of the point's position (the north-west corner of its box, for a
+/// multipoint), longitude bit before latitude bit, then its
+/// [`point_keep_position_sql`]. Thinning always keeps it, as Tippecanoe keeps
+/// the first feature of every tile, so a tile with points never loses them
+/// all, however few the layer has. The quadkey takes 31 bits of each axis of
+/// the Web Mercator square; [`crate::tiles::tile_order`] is the same in Rust.
+///
+/// SQL for the first point's position (NULL when it has no id, or there is
+/// no point), from the rows of `from_where` (`FROM … WHERE …`, the points a
+/// tile draws before thinning): `point` is each row's point geometry in
+/// EPSG:4326, `id_expr` its id's key
+/// ([`IdKind::key_sql`]). With `within`, only points inside the
+/// envelope `$1..$4` count (label points, whose rows are chosen by their
+/// polygon).
+pub(crate) fn first_point_sql(
+    id_expr: &str,
+    point: &str,
+    from_where: &str,
+    within: bool,
+) -> String {
+    let pos = point_keep_position_sql(id_expr);
+    let within = if within {
+        "WHERE ST_Intersects(g, ST_MakeEnvelope($1, $2, $3, $4, 4326)) "
+    } else {
+        ""
+    };
+    // Each value once per row: the point, then its cell, then the key.
+    let world = 2147483648u64;
+    let max_lat = crate::tiles::MAX_MERCATOR_LAT;
+    format!(
+        "(SELECT p FROM (SELECT p, \
+         least(greatest(floor((ST_XMin(g) + 180) / 360 * {world}), 0), {cell})::int8 AS x, \
+         least(greatest(floor((1 - asinh(tan(radians(least(greatest(ST_YMax(g), -{max_lat}), {max_lat})))) / pi()) / 2 * {world}), 0), {cell})::int8 AS y \
+         FROM (SELECT {pos} AS p, {point} AS g {from_where} OFFSET 0) f {within}OFFSET 0) f \
+         ORDER BY ({spread_x} << 1) | {spread_y}, p LIMIT 1)",
+        cell = world - 1,
+        spread_x = spread_sql("f.x"),
+        spread_y = spread_sql("f.y"),
+    )
+}
+
+/// `v` (31 bits) with a zero between each of its bits, as SQL: by byte,
+/// through a table of the 256 spread bytes. (PostgreSQL gives `|`, `&`, `<<`
+/// and `>>` one precedence, left to right: every term is parenthesized.)
+fn spread_sql(v: &str) -> String {
+    let table: Vec<String> = (0..256u64)
+        .map(|b| crate::tiles::spread_bits(b).to_string())
+        .collect();
+    let table = format!("('{{{}}}'::int8[])", table.join(","));
+    let terms: Vec<String> = (0..4)
+        .map(|i| format!("({table}[(({v} >> {}) & 255) + 1] << {})", 8 * i, 16 * i))
+        .collect();
+    format!("({})", terms.join(" | "))
+}
+
+/// `AND …` thinning points: keeping those whose [`point_keep_position_sql`]
+/// of the id's key `id_key` ([`IdKind::key_sql`]) is below `$5`, those
+/// without an id, and the tile's first point (`first`, a
+/// [`first_point_sql`]). With `geom_col`, rows that aren't points pass
 /// untouched; without it (label points) every row is a point.
-fn point_keep_sql(id_key: &str, geom_col: Option<&str>) -> String {
-    let kept = format!(
-        "COALESCE({} < $5::float8, true)",
-        point_keep_position_sql(id_key)
-    );
+fn point_keep_sql(id_key: &str, geom_col: Option<&str>, first: &str) -> String {
+    let pos = point_keep_position_sql(id_key);
+    let kept = format!("(COALESCE({pos} < $5::float8, true) OR {pos} = {first})");
     match geom_col {
         Some(g) => {
             format!(r#" AND (GeometryType("{g}") NOT IN ('POINT', 'MULTIPOINT') OR {kept})"#)
@@ -1000,12 +1056,8 @@ impl PostgisReader {
         let prefilter = self.layer_prefilter(&client, layer, geom_col).await;
         let id_sql = self.feature_id_sql(&client, layer).await?;
 
-        let mut query = format!(
-            r#"SELECT
-                {id_sql} as feature_id,
-                ST_AsGeoJSON({geom_4326})::json as geometry,
-                {props_sql} as properties
-            FROM "{schema}"."{table}"
+        let mut from_where = format!(
+            r#"FROM "{schema}"."{table}"
             WHERE "{geom_col}" IS NOT NULL
               AND {prefilter}ST_Intersects(
                   {geom_4326},
@@ -1013,13 +1065,27 @@ impl PostgisReader {
               )"#,
             table = layer.table,
         );
-
         if let Some(ref filter) = layer.filter {
-            query.push_str(&format!(" AND ({})", filter));
+            from_where.push_str(&format!(" AND ({})", filter));
         }
+        let mut query = format!(
+            r#"SELECT
+                {id_sql} as feature_id,
+                ST_AsGeoJSON({geom_4326})::json as geometry,
+                {props_sql} as properties
+            {from_where}"#
+        );
         if point_keep.is_some() {
             let key = self.id_key_sql(&client, layer).await?;
-            query.push_str(&point_keep_sql(&key, Some(geom_col)));
+            let first = first_point_sql(
+                &key,
+                &geom_4326,
+                &format!(
+                    r#"{from_where} AND GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT')"#
+                ),
+                false,
+            );
+            query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
         }
 
         let rows = query_tile(&client, &query, bounds, point_keep).await?;
@@ -1159,12 +1225,8 @@ impl PostgisReader {
         let prefilter = self.layer_prefilter(&client, layer, src_col).await;
         let id_sql = self.feature_id_sql(&client, layer).await?;
 
-        let mut query = format!(
-            r#"SELECT
-                {id_sql} as feature_id,
-                ST_AsGeoJSON({geom_transform})::json as geometry,
-                {props_sql} as properties
-            FROM "{schema}"."{table}"
+        let mut from_where = format!(
+            r#"FROM "{schema}"."{table}"
             WHERE "{src_col}" IS NOT NULL
               AND {prefilter}ST_Intersects(
                   {src_4326},
@@ -1172,16 +1234,25 @@ impl PostgisReader {
               )"#,
             table = layer.table,
         );
-
         if let Some(ref filter) = layer.filter {
-            query.push_str(&format!(" AND ({})", filter));
+            from_where.push_str(&format!(" AND ({})", filter));
         }
+        let mut query = format!(
+            r#"SELECT
+                {id_sql} as feature_id,
+                ST_AsGeoJSON({geom_transform})::json as geometry,
+                {props_sql} as properties
+            {from_where}"#
+        );
         // Label points thin like the layer's points; boundaries are lines.
         let point_keep =
             point_keep.filter(|_| matches!(derived_type, DerivedGeomType::LabelPoint(_)));
         if point_keep.is_some() {
+            // A label is drawn wherever its polygon reaches: the first is
+            // the first of those in the tile.
             let key = self.id_key_sql(&client, layer).await?;
-            query.push_str(&point_keep_sql(&key, None));
+            let first = first_point_sql(&key, &geom_transform, &from_where, true);
+            query.push_str(&point_keep_sql(&key, None, &first));
         }
 
         let rows = query_tile(&client, &query, bounds, point_keep).await?;
@@ -1374,7 +1445,7 @@ mod tests {
 
     #[test]
     fn point_keep_sql_only_thins_points() {
-        let sql = point_keep_sql(r#""gid""#, Some("geom"));
+        let sql = point_keep_sql(r#""gid""#, Some("geom"), "(SELECT 0.5)");
         assert!(
             sql.starts_with(" AND (GeometryType(\"geom\") NOT IN ('POINT', 'MULTIPOINT') OR "),
             "{sql}"
@@ -1383,9 +1454,12 @@ mod tests {
             sql.contains(r#"hashtextextended(("gid")::text, 0)"#),
             "{sql}"
         );
-        // A point without an id is kept.
-        assert!(sql.ends_with("< $5::float8, true))"), "{sql}");
-        assert!(point_keep_sql(r#""gid""#, None).ends_with("< $5::float8, true)"));
+        // A point without an id is kept, and the tile's first point.
+        assert!(
+            sql.ends_with("< $5::float8, true) OR (hashtextextended((\"gid\")::text, 0) & 9007199254740991)::float8 / 9007199254740992 = (SELECT 0.5)))"),
+            "{sql}"
+        );
+        assert!(point_keep_sql(r#""gid""#, None, "(SELECT 0.5)").starts_with(" AND (COALESCE("));
     }
 
     #[test]
