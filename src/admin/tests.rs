@@ -20,6 +20,8 @@ pub(crate) struct Harness {
     pub config: Arc<AppConfig>,
     /// `[admin] cache_dir`, canonical.
     pub dir: PathBuf,
+    /// Leave `dir` when dropped.
+    keep: bool,
 }
 
 /// A config with `[database]` refusing connections and nothing else.
@@ -46,13 +48,19 @@ query_timeout_secs = 2
 }
 
 impl Harness {
-    pub fn new(mut config: AppConfig) -> Self {
+    pub fn new(config: AppConfig) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "tilefeed-admin-{}-{}",
             std::process::id(),
             HARNESS.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        Self::at(config, dir, false)
+    }
+
+    /// The admin API with `dir` as its cache directory, as a restarted
+    /// process finds it; kept when dropped, if `keep`.
+    pub fn at(mut config: AppConfig, dir: PathBuf, keep: bool) -> Self {
         config.admin = Some(AdminConfig {
             bind: "127.0.0.1:0".into(),
             token_env: None,
@@ -90,6 +98,7 @@ impl Harness {
             pools,
             config,
             dir: std::fs::canonicalize(&dir).unwrap(),
+            keep,
         }
     }
 
@@ -152,7 +161,9 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -848,4 +859,53 @@ fn unknown_keys_are_found_at_any_depth() {
     let mut found = unknown_keys(&input, &known, "");
     found.sort();
     assert_eq!(found, ["b.d", "l[1].y", "z"]);
+}
+
+#[tokio::test]
+async fn resetting_a_build_needs_a_source_with_a_prebuild() {
+    let h = Harness::new(offline_config());
+    h.mbtiles("parks.mbtiles", b"one");
+    let (status, body) = h
+        .send("POST", "/admin/sources/nope/build/reset", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        h.put("parks", file_source("parks.mbtiles")).await.0,
+        StatusCode::CREATED
+    );
+    let (status, body) = h
+        .send("POST", "/admin/sources/parks/build/reset", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_prebuild");
+    // Startup leaves the pre-builds' directory, beside the render caches.
+    assert!(h.dir.join("builds").is_dir() && h.dir.join("on_demand").is_dir());
+}
+
+#[tokio::test]
+async fn unused_work_files_go_after_their_grace() {
+    let h = Harness::new(offline_config());
+    let builds = h.dir.join("builds");
+    let used = builds.join("a-0123456789abcdef.prebuild");
+    let unused = builds.join("b-0123456789abcdef.prebuild");
+    for p in [&used, &unused] {
+        std::fs::write(p, b"work").unwrap();
+        std::fs::write(crate::memory::crash::journal_path(p), b"{}").unwrap();
+    }
+    // A journal alone (a disabled pre-build's) too.
+    let lone = builds.join("c-0123456789abcdef.prebuild.json");
+    std::fs::write(&lone, b"{}").unwrap();
+    let keep = |p: &Path| p == used;
+    let long = std::time::Duration::from_secs(3600);
+    assert_eq!(
+        crate::memory::work::clean_dir(&builds, long, keep).await,
+        0,
+        "within the grace"
+    );
+    assert!(unused.exists() && lone.exists());
+    let removed = crate::memory::work::clean_dir(&builds, std::time::Duration::ZERO, keep).await;
+    assert_eq!(removed, 1);
+    assert!(used.exists() && crate::memory::crash::journal_path(&used).exists());
+    assert!(!unused.exists() && !crate::memory::crash::journal_path(&unused).exists());
+    assert!(!lone.exists());
 }

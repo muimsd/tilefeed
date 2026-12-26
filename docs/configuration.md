@@ -395,6 +395,7 @@ sources, and pre-builds).
 | `max_concurrent_builds` | int | 1 | Builds running at once; others wait |
 | `memory_limit_mb` | int | 4096 | Memory all running builds may hold together |
 | `threads` | int | CPU cores | Threads cutting tiles: the most tiles a build cuts at once. Fewer run when memory is short (see [Jobs and memory](memory-backend.md#jobs-and-memory)) |
+| `crash_backoff_secs` | int | 5 | Wait before a build that follows a crash, doubling with each crash in a row, at most 600 s; 0 for none (see [Crashes and recovery](memory-backend.md#crashes-and-recovery)) |
 
 ## Generation Backends
 

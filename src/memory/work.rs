@@ -37,6 +37,11 @@ pub(crate) enum Unit {
 }
 
 impl Unit {
+    #[cfg(test)]
+    pub(crate) fn kind(self) -> &'static str {
+        self.row().0
+    }
+
     fn row(self) -> (&'static str, TileCoord, bool) {
         let zoom = |z| TileCoord { z, x: 0, y: 0 };
         match self {

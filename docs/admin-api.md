@@ -58,7 +58,7 @@ the API can't change or remove the config file's.
 |---|---|---|
 | `bind` | required | `host:port`, or a Unix socket path (`/…` or `unix:/…`, created with mode `0600`; a stale socket file is replaced). Keep a TCP address private: a non-loopback address is logged as a warning. The admin API never shares the tile port. |
 | `token_env` | `TILEFEED_ADMIN_TOKEN` | Environment variable holding the bearer token. **`serve` refuses to start** when it is unset or shorter than 16 characters. |
-| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup, so **two running processes must not share a `cache_dir`** (in a rolling restart, give each its own). |
+| `cache_dir` | required | Directory for admin sources' MBTiles. Created if missing. tilefeed owns its `on_demand/` subdirectory (render caches) and empties it at startup, and its `builds/` subdirectory (pre-build work files and crash journals, kept across restarts), so **two running processes must not share a `cache_dir`** (in a rolling restart, give each its own). |
 | `password_env_prefix` | `TILEFEED_PG_` | A definition's `database.password_env` must start with this, so a definition can't read any other environment variable. |
 
 The admin API only runs under `serve`; `watch` and `run` ignore `[admin]`
@@ -75,6 +75,14 @@ than before.
 
 On-demand render caches start empty after a restart (the data may have
 changed while nothing listened), as config file on-demand sources do.
+
+Pre-builds are the exception: an unfinished one keeps its work file and
+crash journal under `cache_dir/builds/`, by source id and definition
+fingerprint, and a PUT of the same definition after the restart resumes it
+where it stopped (see
+[Crashes and recovery](memory-backend.md#crashes-and-recovery)). A work file
+whose source isn't PUT again with the same definition is removed once it has
+been left alone for an hour (checked hourly).
 
 ## Authentication
 
@@ -107,6 +115,7 @@ which have none.
 | `DELETE /admin/sources/{id}` | `204` | `401`, `404`, `409` |
 | `GET /admin/sources` | `200` | `401` |
 | `GET /admin/sources/{id}` | `200` | `401`, `404` |
+| `POST /admin/sources/{id}/build/reset` | `200` | `401`, `404`, `409` |
 | `GET /admin/health` | `200` | `401` |
 
 Any other path is a `404` (`not_found`); another method on a known path is a
@@ -209,6 +218,23 @@ served (a non-on-demand source) is left where it is.
 `404` (`not_found`) when there is no such source; `409` (`config_source`) for
 a source of the config file.
 
+Its pre-build, if any, is cancelled, and its work file and crash journal are
+deleted.
+
+### `POST /admin/sources/{id}/build/reset`
+
+Start the source's pre-build over after crashes stepped it down or disabled
+it (see [Crashes and recovery](memory-backend.md#crashes-and-recovery)): its
+crash count goes back to zero and a new pre-build starts in the background,
+the usual way, cancelling one that runs. Config file sources too. No body.
+
+```json
+{ "result": "reset", "source": { … source view … } }
+```
+
+`404` (`not_found`) when there is no such source; `409` (`no_prebuild`) for a
+source without `[sources.memory] prebuild_max_zoom`.
+
 ### `GET /admin/sources`
 
 Every source, config file and API, sorted by id:
@@ -309,6 +335,13 @@ One [source view](#source-view), or `404` (`not_found`).
     "configured": 8,
     "reason": "8 → 3 jobs: 410 MB available (cgroup), 120.0 MB per job"
   },
+  "recovery": {
+    "attempt": 2,
+    "crashes": 1,
+    "step": "fewer_jobs",
+    "resumed_units": 1204,
+    "panics": 0
+  },
   "error": null,
   "started_at": 1798206284,
   "finished_at": null
@@ -317,7 +350,7 @@ One [source view](#source-view), or `404` (`not_found`).
 
 | Field | |
 |---|---|
-| `state` | `queued` (waiting for a build slot, `[memory] max_concurrent_builds`), `loading` (reading the rows), `cutting`, `done`, `failed` or `cancelled` |
+| `state` | `queued` (waiting for a build slot, `[memory] max_concurrent_builds`, or for the backoff after a crash), `loading` (reading the rows), `cutting`, `done`, `failed`, `cancelled`, or `disabled` (not run after five crashes in a row: its tiles render on demand; see `recovery` and `error`) |
 | `mode` | How it builds (see [`auto`](memory-backend.md#auto-in-memory-by-chunks-or-tile-by-tile)): `memory` (everything loaded at once), `chunked` (one quadtree tile's rows at a time) or `per_tile` (tile by tile from PostGIS) |
 | `min_zoom`, `max_zoom` | The zooms being pre-built |
 | `zoom` | The zoom being cut now; `null` when not cutting |
@@ -327,8 +360,9 @@ One [source view](#source-view), or `404` (`not_found`).
 | `features_dropped` | Features left out to keep low-zoom tiles within `max_tile_bytes` and `max_tile_features` |
 | `peak_memory_mb` | The most memory the build held: loaded data and tiles being cut |
 | `plan` | Why it took its path: `reason`; `estimate_mb`, the data's estimated size before loading (absent without an estimate); `budget_mb`; `chunks_done` of `chunks_planned`; `split_zooms`, the shallowest and deepest zoom of the chunks cut (absent with none); `per_tile_tiles`, tiles rendered from PostGIS one by one; `switches`, loads that outgrew their estimate, after which the build re-planned |
-| `jobs` | Tiles cut (or rendered) at once now: `jobs` of the `configured` `[memory] threads`, and `reason`, the memory that decided it (see [Jobs and memory](memory-backend.md#jobs-and-memory)) |
-| `error` | Why it failed (for example, the memory limit it would have gone over), else `null` |
+| `jobs` | Tiles cut (or rendered) at once now: `jobs` of the `configured` `[memory] threads` (half of them after a crash), and `reason`, the memory that decided it (see [Jobs and memory](memory-backend.md#jobs-and-memory)) |
+| `recovery` | How the build follows earlier attempts that didn't finish (see [Crashes and recovery](memory-backend.md#crashes-and-recovery)): `attempt`, the attempts at this definition, this one included; `crashes`, the attempts before it that crashed (or stopped short of memory) in a row; `step`, how far it stepped down because of them: `full`, `fewer_jobs`, `chunked`, `deeper_chunks`, `per_tile` or `disabled`; `resumed_units`, zooms, chunks and tiles the work file an earlier attempt left already had, not built again; `panics`, tile jobs that panicked (each tried again, then rendered on its own) |
+| `error` | Why it failed (for example, the memory limit it would have gone over), or why it is disabled, else `null` |
 | `started_at`, `finished_at` | Unix seconds; `finished_at` is `null` until it ends |
 
 ### `GET /admin/health`

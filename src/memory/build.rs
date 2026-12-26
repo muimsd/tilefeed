@@ -55,7 +55,11 @@ const RENDERS_PER_JOB: usize = 8;
 const CHUNK_DEPTH: u8 = 2;
 /// Rendering tile by tile, tiles are committed (with the units they finish)
 /// at least this often, so a crash loses little.
-const PER_TILE_COMMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const PER_TILE_COMMIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(2)
+};
 
 /// Tiles to write and the units of work they finish, in one transaction.
 #[derive(Default)]
@@ -76,6 +80,7 @@ impl Batch {
 pub(crate) struct Sink {
     store: work::Shared,
     status: Arc<BuildStatus>,
+    source: String,
 }
 
 impl Sink {
@@ -92,6 +97,9 @@ impl Sink {
         match written {
             Ok(n) => {
                 store.commit_transaction()?;
+                if plan::test::units_committed(&self.source, &batch.units) {
+                    anyhow::bail!("test stop after committing units");
+                }
                 Ok(n)
             }
             Err(e) => {
@@ -610,15 +618,16 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 /// `output`. Each attempt is journaled (see [`super::crash`]): one that
 /// follows crashes steps down and waits out a backoff first, and resumes
 /// the work file the last left; one that panics, or stops before running
-/// out of memory, is followed by another a step down. `fresh` discards a
-/// work file left from before (its data changed).
+/// out of memory, is followed by another a step down. `start.fresh`
+/// discards a work file left from before (its data changed); `start.reset`
+/// starts the crash count over.
 async fn drive(
     source: &SourceConfig,
     reader: &PostgisReader,
     status: &Arc<BuildStatus>,
     output: &Output,
     how: How<'_>,
-    fresh: bool,
+    start: Start,
 ) -> Result<()> {
     let name = source.name.as_str();
     let prebuild = matches!(output, Output::Live(_));
@@ -634,7 +643,11 @@ async fn drive(
         held = lock.lock_owned() => held,
         _ = wait_cancelled(status) => return Err(Cancelled.into()),
     };
-    let mut fresh = fresh;
+    if start.reset {
+        // Holding the lock: no attempt of this file records itself after.
+        crash::reset(&work);
+    }
+    let mut fresh = start.fresh;
     let mut retries = 0;
     loop {
         let mut journal = Journal::open(name, &fingerprint, &work, prebuild);
@@ -698,6 +711,7 @@ async fn drive(
         let sink = Sink {
             store: Arc::new(tokio::sync::Mutex::new(store)),
             status: status.clone(),
+            source: name.to_string(),
         };
         let result = AssertUnwindSafe(attempt(source, reader, &sink, how, step, &progress, zooms))
             .catch_unwind()
@@ -799,7 +813,7 @@ async fn attempt(
 /// Hand a complete work file over: move it into place, or copy it into
 /// the store its source serves from.
 async fn finish(sink: Sink, output: &Output, work: &std::path::Path, target: &str) -> Result<()> {
-    let Sink { store, status } = sink;
+    let Sink { store, status, .. } = sink;
     let store = Arc::try_unwrap(store)
         .map_err(|_| anyhow::anyhow!("the work file is still in use"))?
         .into_inner();
@@ -928,7 +942,7 @@ pub(crate) async fn generate(
         &status,
         &Output::File,
         How::Memory(tippecanoe_bin),
-        false,
+        Start::default(),
     )
     .await;
     let m = metrics();
@@ -967,7 +981,15 @@ pub(crate) async fn generate_auto_into(
 ) -> Result<()> {
     let name = source.name.as_str();
     let started = Instant::now();
-    let result = drive(source, reader, &status, &Output::File, How::Auto, false).await;
+    let result = drive(
+        source,
+        reader,
+        &status,
+        &Output::File,
+        How::Auto,
+        Start::default(),
+    )
+    .await;
     let m = metrics();
     m.memory_build_duration.with(&[name]).observe_since(started);
     let plan = status.plan();
@@ -1609,16 +1631,25 @@ pub(crate) async fn prebuild(
     store: work::Shared,
     status: Arc<BuildStatus>,
 ) -> Result<()> {
-    prebuild_with(source, reader, store, status, false).await
+    prebuild_with(source, reader, store, status, Start::default()).await
 }
 
-/// [`prebuild`]; `fresh` discards a work file an earlier attempt left.
+/// How a pre-build starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Start {
+    /// Discard a work file an earlier attempt left (the data changed).
+    pub fresh: bool,
+    /// Start the crash count over (an admin reset).
+    pub reset: bool,
+}
+
+/// [`prebuild`], started as `start` says.
 pub(crate) async fn prebuild_with(
     source: &SourceConfig,
     reader: &PostgisReader,
     store: work::Shared,
     status: Arc<BuildStatus>,
-    fresh: bool,
+    start: Start,
 ) -> Result<()> {
     let name = source.name.as_str();
     let started = Instant::now();
@@ -1632,7 +1663,7 @@ pub(crate) async fn prebuild_with(
         &status,
         &Output::Live(store),
         How::Auto,
-        fresh,
+        start,
     )
     .await;
     let m = metrics();
@@ -1676,6 +1707,7 @@ async fn render(
     if plan::test::should_panic(source, tile) {
         panic!("test panic rendering tile {}/{}/{}", tile.z, tile.x, tile.y);
     }
+    plan::test::render_delay(source).await;
     if let Some(b) = plan::configured_bounds(source) {
         // A build cuts no tile outside its bounds.
         if intersect(&tile.bounds(), &b).is_none() {
@@ -1714,14 +1746,13 @@ pub(crate) async fn render_tile(
 /// background. Tiles not built yet render on demand meanwhile. `None` for a
 /// source that doesn't pre-build.
 pub(crate) fn spawn_prebuild(live: &Arc<crate::registry::LiveSource>) -> Option<Arc<BuildStatus>> {
-    spawn_prebuild_with(live, false)
+    spawn_prebuild_with(live, Start::default())
 }
 
-/// [`spawn_prebuild`]; `fresh` discards a work file left from before (the
-/// source's data was regenerated).
+/// [`spawn_prebuild`], started as `start` says.
 pub(crate) fn spawn_prebuild_with(
     live: &Arc<crate::registry::LiveSource>,
-    fresh: bool,
+    start: Start,
 ) -> Option<Arc<BuildStatus>> {
     let max = live.config.prebuild_max_zoom()?;
     let status = Arc::new(BuildStatus::new(live.config.min_zoom, max));
@@ -1737,7 +1768,7 @@ pub(crate) fn spawn_prebuild_with(
             &source.reader,
             source.store.clone(),
             build,
-            fresh,
+            start,
         )
         .await;
     });
@@ -1762,9 +1793,13 @@ pub(crate) async fn discard_work(work: std::path::PathBuf) {
 /// Start an on-demand source's pre-build over after an admin reset: its
 /// crash count back to zero, a new build in the background.
 pub(crate) fn reset_prebuild(live: &Arc<crate::registry::LiveSource>) -> Option<Arc<BuildStatus>> {
-    let work = prebuild_work(&live.config)?;
-    crash::reset(&work);
-    spawn_prebuild(live)
+    spawn_prebuild_with(
+        live,
+        Start {
+            reset: true,
+            ..Start::default()
+        },
+    )
 }
 
 #[cfg(test)]

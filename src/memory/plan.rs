@@ -147,6 +147,12 @@ pub(crate) mod test {
         /// Panic in the job of this tile, `panic_times` times.
         pub panic_tile: Option<crate::tiles::TileCoord>,
         pub panic_times: u32,
+        /// Each tile rendered from PostGIS takes this much longer.
+        pub render_delay_ms: u64,
+        /// Fail the build once this many units are committed (of this
+        /// kind only, if given).
+        pub fail_after_units: Option<usize>,
+        pub fail_after_kind: Option<&'static str>,
     }
 
     static OVERRIDES: Mutex<Option<HashMap<String, Override>>> = Mutex::new(None);
@@ -193,14 +199,35 @@ pub(crate) mod test {
         false
     }
 
-    /// Panics the job of `tile` has left.
-    pub(crate) fn panics_left(source: &str) -> u32 {
-        OVERRIDES
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|m| m.get(source))
-            .map_or(0, |o| o.panic_times)
+    pub(crate) async fn render_delay(source: &SourceConfig) {
+        let ms = get(source).render_delay_ms;
+        if ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+    }
+
+    /// `units` were committed: whether the build fails now.
+    pub(crate) fn units_committed(source: &str, units: &[super::super::work::Unit]) -> bool {
+        let mut map = OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(o) = map.as_mut().and_then(|m| m.get_mut(source)) else {
+            return false;
+        };
+        let kind = o.fail_after_kind;
+        let units = units
+            .iter()
+            .filter(|u| kind.map_or(true, |k| u.kind() == k))
+            .count();
+        match o.fail_after_units.as_mut() {
+            Some(left) if units > 0 => {
+                *left = left.saturating_sub(units);
+                if *left == 0 {
+                    o.fail_after_units = None;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -221,6 +248,12 @@ pub(crate) mod test {
     }
 
     pub(crate) fn should_panic(_: &SourceConfig, _: crate::tiles::TileCoord) -> bool {
+        false
+    }
+
+    pub(crate) async fn render_delay(_: &SourceConfig) {}
+
+    pub(crate) fn units_committed(_: &str, _: &[super::super::work::Unit]) -> bool {
         false
     }
 }

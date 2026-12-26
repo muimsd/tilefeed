@@ -35,6 +35,7 @@ update the tiles incrementally afterwards like the native backend does.
 - [Tile limits and low zooms](#tile-limits-and-low-zooms)
 - [Pre-building an on-demand source](#pre-building-an-on-demand-source)
 - [Live updates](#live-updates)
+- [Crashes and recovery](#crashes-and-recovery)
 - [Settings](#settings)
 - [Differences from the native backend](#differences-from-the-native-backend)
 - [Benchmark](#benchmark)
@@ -61,7 +62,9 @@ update the tiles incrementally afterwards like the native backend does.
    As many tiles are cut at once as memory allows (see
    [Jobs and memory](#jobs-and-memory)).
 4. **Write.** One writer thread stores the tiles in MBTiles transactions of up
-   to 2000 tiles (or 32 MB, less on a small budget), while cutting goes on.
+   to 2000 tiles (or 32 MB, less on a small budget), while cutting goes on,
+   into a work file beside the output that is moved into place when the
+   build is complete (see [Crashes and recovery](#crashes-and-recovery)).
 
 Progress, peak memory and each zoom's tile count go to the log; the
 [metrics](metrics.md#memory-builds) count builds, rows, tiles and dropped
@@ -290,10 +293,12 @@ prebuild_max_zoom = 10
 memory_limit_mb = 512
 ```
 
-- `serve` starts serving at once and pre-builds in the background, into the
-  same render cache. A tile requested before the build reaches it is rendered
-  on demand as usual; the build doesn't overwrite tiles that changed since it
-  read the data.
+- `serve` starts serving at once and pre-builds in the background, into a
+  work file. Once complete, its tiles are copied into the render cache, 2000
+  per transaction; until then those zooms render on demand as usual. The copy
+  keeps tiles the cache already has (rendered on demand or by an update
+  meanwhile, from data at least as new) and leaves out tiles whose data
+  changed since the build read it.
 - `generate` and `run` pre-build before they return, so the file already holds
   those zooms.
 - Tiles rendered on demand are drawn by the same encoder, from a per-tile
@@ -307,9 +312,10 @@ memory_limit_mb = 512
 With the [admin API](admin-api.md), a PUT with `prebuild_max_zoom` starts the
 pre-build in the background and returns. Its progress is in the source's
 `state.build` (`GET /admin/sources/{id}`): `state` (`queued`, `loading`,
-`cutting`, `done`, `failed`, `cancelled`), `mode`, `progress` (0 to 1),
-`rows`, `tiles`, `features_dropped`, `peak_memory_mb`, `plan` (why it took
-its path, chunks, switches), `jobs` and `error`. Replacing
+`cutting`, `done`, `failed`, `cancelled`, `disabled`), `mode`, `progress` (0
+to 1), `rows`, `tiles`, `features_dropped`, `peak_memory_mb`, `plan` (why it
+took its path, chunks, switches), `jobs`, `recovery` (see
+[Crashes and recovery](#crashes-and-recovery)) and `error`. Replacing
 the source with a definition that draws the same tiles and has the same
 `[sources.memory]` settings lets a running build carry on; any other change
 cancels it and starts a new one, and deleting the source cancels it.
@@ -330,6 +336,104 @@ starts the wait, and every change arriving meanwhile is applied with it. The
 deeper zooms update with each batch as usual. A failed low-zoom re-render is
 retried (after 1, 2 and 4 s), so a low-zoom tile is at most one debounce
 behind. `low_zoom_debounce_ms = 0` re-renders them with every batch.
+
+## Crashes and recovery
+
+A large build is the likeliest thing to get tilefeed killed for its memory.
+These builds (`memory`, `auto` and pre-builds) are written so that a crash
+costs the work since the last commit, never a damaged or half-built file
+being served, and so that a definition that keeps crashing the process
+stops being tried the same way.
+
+**Work files.** A build never writes into the file a source serves. A
+generation writes `<mbtiles_path>.build` beside its output and renames it
+over the output once complete. A pre-build writes `<mbtiles_path>.prebuild`
+(a config file source) or `<cache_dir>/builds/<id>-<fingerprint>.prebuild`
+(an [admin](admin-api.md) source) and is copied into the render cache once
+complete (see [Pre-building](#pre-building-an-on-demand-source)). With the
+tiles, each transaction records the units of work they finish, in tables of
+the work file's own (dropped before the rename): a whole zoom (a build in
+memory), a chunk, or a tile rendered on its own (those are committed in
+batches, every 2000 tiles or after 2 seconds, whichever comes first).
+
+**Resuming.** The next build of the same definition (after a restart, or a
+re-PUT of the same admin definition) opens the work file, checks it
+(SQLite replays its WAL; `PRAGMA quick_check`; metadata and progress
+readable; same definition) and skips the units it has: a build in memory
+loads the data again but doesn't cut finished zooms; chunks and tiles
+already done aren't loaded or rendered again. The definition is compared by
+a fingerprint of everything that changes the tiles: the definition without
+`mbtiles_path`, `memory_limit_mb`, `fallback`, `channel`, `watch_files` and
+`max_concurrent_renders`, plus the zooms built and tilefeed's version. A
+changed definition, or a file that fails the check, is discarded and the
+build starts over. Tiles kept from before a restart show the data as it was
+when they were cut: changes made while tilefeed was down reached no
+listener. A `watch_files` regeneration discards a pre-build's work file.
+
+**Crash journal.** Each attempt is recorded in `<work file>.json` before it
+starts (source, fingerprint, work file, jobs, budget, attempt number,
+crashes so far) and marked when it ends. If the next attempt finds the
+journal still saying `running`, the process died mid-build; it logs
+
+```
+Previous build of 'parcels' did not finish (attempt 1, 1 crash(es) in a row); stepping down to half the jobs
+```
+
+and steps down, one step per crash in a row:
+
+| Crashes in a row | Next attempt |
+|---|---|
+| 0 | The usual build |
+| 1 | Half the jobs (`[memory] threads` / 2), every path still allowed |
+| 2 | Never all the data at once: by chunks (or tile by tile), half the jobs |
+| 3 | Chunks chosen as if four times their estimated size (one zoom deeper), half the jobs |
+| 4 | Tile by tile from PostGIS, half the jobs |
+| 5 and more | A pre-build is not run: its tiles render on demand. A generation stays tile by tile, which must still produce its file |
+
+An attempt after a crash first waits `[memory] crash_backoff_secs` (default
+5), doubled for each crash in a row after the first, at most ten minutes.
+The plan's `reason` says the build stepped down; the build status shows
+`recovery` (`attempt`, `crashes`, `step`, `resumed_units`, `panics`). A
+disabled pre-build has `state` `disabled` and an `error` saying so, and
+`tilefeed_memory_prebuild_disabled` is 1, until the definition changes, the
+admin API resets it (`POST /admin/sources/{id}/build/reset`, for config file
+sources too), or its journal is deleted. A finished build starts the count
+over and removes its work file and journal.
+
+**Shutting down** (SIGTERM, Ctrl+C) cancels running builds, also during the
+startup generation: they are recorded as interrupted, not crashed, and their
+work files stay for the next start to resume.
+
+**Running short of memory.** Before each batch of tiles, a build that is
+down to one job checks what the system can still give (the cgroup's limit
+less its usage, or `MemAvailable`; Linux only). When that is less than one
+tile has been measured to need, the build stops before it is killed, logs
+`stopped before running out of memory: one tile needs about … MB, and cgroup
+leaves … MB`, records the attempt as stopped (a crash, for the ladder) and
+tries again a step down.
+
+**Panics.** A panic cutting one tile is caught: the tile is cut again, and
+if it panics again, rendered from PostGIS on its own; tile by tile, it is
+rendered again, and if it panics again, left out (an on-demand request
+renders it later). Each is logged and counted
+(`tilefeed_memory_tile_panics_total{outcome}`); the build and the process go
+on. A panic elsewhere in an attempt is recorded as a crash and the next
+attempt runs a step down (at most six times in one process). A panic while
+answering a tile request answers that request `500` and is counted in
+`tilefeed_tile_request_panics_total`.
+
+**Files a crash left.** At startup, `serve`, `watch` and `run` check every
+MBTiles whose WAL or rollback journal is still beside it (so it wasn't
+closed cleanly): opening it replays the WAL, then `PRAGMA quick_check` and
+its metadata are checked. One that fails is removed and generated again (an
+on-demand source's prepared afresh). A PMTiles export writes
+`<output>.partial` and renames it over the output once verified; a
+leftover `.partial` or `.tiles-staging` file is removed by the next export
+to that output.
+The admin API keeps `<cache_dir>/builds/` across restarts and removes a work
+file no source uses (its source not PUT again with the same definition)
+once it has been left alone for an hour (checked hourly); DELETE removes the
+source's, and a re-PUT with another definition the old one's.
 
 ## Settings
 
@@ -353,6 +457,7 @@ behind. `low_zoom_debounce_ms = 0` re-renders them with every batch.
 | `max_concurrent_builds` | int | 1 | Builds (and pre-builds) running at once |
 | `memory_limit_mb` | int | 4096 | Memory all running builds may hold together |
 | `threads` | int | CPU cores | Threads cutting tiles: the most tiles a build cuts at once (fewer when memory is short) |
+| `crash_backoff_secs` | int | 5 | Wait before a build that follows a crash, doubling with each crash in a row, at most 600 s; 0 for none (see [Crashes and recovery](#crashes-and-recovery)) |
 
 `[updates]`: `low_zoom_max` (default 4) and `low_zoom_debounce_ms` (default
 2000), see [Live updates](#live-updates).

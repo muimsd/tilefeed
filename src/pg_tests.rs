@@ -236,6 +236,9 @@ fn keys(features: &[Props]) -> BTreeSet<&str> {
 
 const PARIS: (f64, f64) = (2.305, 48.855);
 const TOKYO: (f64, f64) = (139.705, 35.655);
+/// West of Paris, in the z10 tile beside its own: built tile by tile, the
+/// two cover a few tiles (Paris and Tokyo, thousands).
+const WEST: (f64, f64) = (1.5, 48.855);
 
 /// A polygon around `(lon, lat)`, `d` degrees on each side.
 fn square(lon: f64, lat: f64, d: f64) -> String {
@@ -3287,4 +3290,764 @@ reduce_low_zooms = false
             >= 1
     );
     listener.abort();
+}
+
+/// A source with `prebuild_max_zoom` whose watched files change: the
+/// pre-build of the old contents is cancelled (it would write them over
+/// the new ones), and the new contents are pre-built afresh.
+#[tokio::test]
+async fn watched_file_change_rebuilds_a_prebuild() {
+    use crate::memory::status::Phase;
+    let Some(db) = TestDb::new(
+        "it_watch_hybrid",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_watch_hybrid"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "on_demand"
+watch_files = ["{dir}/data"]
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_wh_parks"
+schema = "it_watch_hybrid"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let data = db.dir.join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("parks.shp"), b"v1").unwrap();
+    let mut config = db.config.clone();
+    config.updates.file_poll_secs = Some(1);
+    let config = Arc::new(config);
+    let baseline = crate::filewatch::Baseline::capture(&config);
+    db.generate().await;
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let registry = crate::registry::tests::registry_for(
+        &config,
+        HashMap::from([("it_watch_hybrid".to_string(), store.clone())]),
+    );
+    let live = registry.get("it_watch_hybrid").unwrap();
+
+    // A pre-build of the old contents, still waiting when the files change.
+    let slot = crate::memory::budget::scheduler().acquire().await;
+    let first = crate::memory::spawn_prebuild(&live).unwrap();
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let watcher = crate::filewatch::spawn(
+        config,
+        registry,
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+        baseline,
+    )
+    .unwrap()
+    .expect("a source watches files");
+    db.exec(&format!(
+        "UPDATE parks SET name = 'Yoyogi', geom = {} WHERE id = 1",
+        square(TOKYO.0, TOKYO.1, 0.002)
+    ))
+    .await;
+    std::fs::write(data.join("parks.dbf"), b"v2").unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("no regeneration within 30s")
+            .unwrap()
+            .event;
+        if matches!(event, TileEvent::GenerateComplete { ref source, .. } if source == "it_watch_hybrid")
+        {
+            break;
+        }
+    }
+    assert_eq!(finished(&first).await.state, Phase::Cancelled);
+    let second = live.build_status().expect("a new pre-build");
+    assert!(!Arc::ptr_eq(&first, &second));
+    drop(slot);
+    let view = finished(&second).await;
+    assert_eq!(view.state, Phase::Done, "{view:?}");
+    assert_eq!(view.tiles, 2, "z10 and z11 of the new contents");
+    let store = store.lock().await;
+    assert_eq!(store.tile_count().unwrap(), 2);
+    assert_eq!(
+        layers_at(&store, TOKYO.0, TOKYO.1, 11)["it_wh_parks"][0]["name"],
+        "Yoyogi"
+    );
+    assert!(layers_at(&store, PARIS.0, PARIS.1, 11).is_empty());
+    watcher.abort();
+}
+
+/// A build that stops after some units of work (as if the process died)
+/// leaves its work file, never the output; the next build of the same
+/// definition skips what it finished, in memory, by chunks and tile by
+/// tile, and draws what a build from scratch draws.
+#[tokio::test]
+async fn resumed_builds_skip_what_they_finished() {
+    use crate::memory::plan::{test::set, test::Override, Estimate};
+    use crate::memory::status::{BuildStatus, Mode};
+    let names = [
+        "it_rs_native",
+        "it_rs_memory",
+        "it_rs_chunks",
+        "it_rs_tiles",
+    ];
+    let sources = names
+        .iter()
+        .map(|n| {
+            let backend = if *n == "it_rs_native" {
+                "native"
+            } else {
+                "auto"
+            };
+            mixed_source(n, "it_resume", backend, "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sql = format!("{MIXED_DATA} ANALYZE pois; ANALYZE roads; ANALYZE parks; ANALYZE places;");
+    let Some(db) = TestDb::new("it_resume", &sql, &sources).await else {
+        return;
+    };
+    let reader = db.reader().await;
+    let estimate = Estimate::of(&db.config.sources[1], &reader)
+        .await
+        .expect("an estimate");
+    let (o, d) = (estimate.overhead, estimate.data);
+    // In memory: stop after zooms 8 and 9.
+    set(
+        "it_rs_memory",
+        Override {
+            fail_after_units: Some(2),
+            ..Override::default()
+        },
+    );
+    // By chunks: stop after the first.
+    set(
+        "it_rs_chunks",
+        Override {
+            limit_bytes: Some((o + d / 2) * 4 / 3),
+            fail_after_units: Some(1),
+            fail_after_kind: Some("chunk"),
+            ..Override::default()
+        },
+    );
+    // Tile by tile: stop after the first batch.
+    set(
+        "it_rs_tiles",
+        Override {
+            limit_bytes: Some(1),
+            fail_after_units: Some(1),
+            ..Override::default()
+        },
+    );
+    generate_source(&db.config.sources[0], &reader, None, None)
+        .await
+        .unwrap();
+    let native = renamed(all_features(&db.store(0)), "it_rs_native");
+    let m = crate::metrics::metrics();
+    for (i, (name, mode)) in names
+        .iter()
+        .zip([Mode::Memory, Mode::Memory, Mode::Chunked, Mode::PerTile])
+        .enumerate()
+        .skip(1)
+    {
+        let source = &db.config.sources[i];
+        let work = format!("{}.build", source.mbtiles_path);
+        let first = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+        let err = crate::memory::build::generate_auto_into(source, &reader, first)
+            .await
+            .expect_err("stopped");
+        assert!(format!("{err:#}").contains("test stop"), "{err:#}");
+        assert!(
+            !std::path::Path::new(&source.mbtiles_path).exists(),
+            "{name}: nothing is written over the output before it is complete"
+        );
+        let (units, kinds): (i64, String) = MbtilesStore::open(&work)
+            .unwrap()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), group_concat(DISTINCT kind) FROM tilefeed_build_units",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let kind = match mode {
+            Mode::Memory => "zoom",
+            Mode::Chunked => "chunk",
+            Mode::PerTile => "tile",
+        };
+        assert!(
+            units > 0 && kinds.split(',').any(|k| k == kind),
+            "{name}: {units} units of {kinds}"
+        );
+        let journal: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{work}.json")).unwrap()).unwrap();
+        assert_eq!(journal["state"], "failed", "{journal}");
+
+        let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+        crate::memory::build::generate_auto_into(source, &reader, status.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let view = status.view();
+        assert_eq!(view.mode, mode, "{name}: {:?}", view.plan);
+        assert_eq!(view.recovery.attempt, 2, "{name}: {:?}", view.recovery);
+        assert_eq!(view.recovery.crashes, 0, "a failure is not a crash");
+        assert!(
+            view.recovery.resumed_units as i64 >= units,
+            "{name}: {:?}, {units} units in the work file",
+            view.recovery
+        );
+        assert_eq!(
+            m.memory_build_resumed_units.with(&[name]).get(),
+            view.recovery.resumed_units
+        );
+        let tiles = renamed(all_features(&db.store(i)), name);
+        assert_same_features(&native, &tiles, name);
+        assert!(
+            (view.tiles as usize) < native.len(),
+            "{name}: {} tiles cut again of {}",
+            view.tiles,
+            native.len()
+        );
+        // The work file and its journal are gone, its tables too.
+        assert!(!std::path::Path::new(&work).exists());
+        assert!(!std::path::Path::new(&format!("{work}.json")).exists());
+        let tables: i64 = db
+            .store(i)
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'tilefeed_build%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
+}
+
+/// A pre-build whose earlier attempts crashed (the journal still says
+/// running) steps down each time: fewer jobs, by chunks, by smaller chunks,
+/// tile by tile, and after five crashes not at all, its tiles rendering on
+/// demand, until a reset. Every step draws the same tiles. A damaged work
+/// file is discarded.
+#[tokio::test]
+async fn crashed_prebuilds_step_down_to_on_demand_only() {
+    use crate::memory::crash::{fingerprint, Journal, Step};
+    use crate::memory::status::{BuildStatus, Mode, Phase};
+    let Some(db) = TestDb::new(
+        "it_ladder",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {}), (2, 'Yoyogi', {});",
+            square(PARIS.0, PARIS.1, 0.002),
+            square(WEST.0, WEST.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_ladder"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 13
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_la_parks"
+schema = "it_ladder"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let source = &db.config.sources[0];
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let registry = crate::registry::tests::registry_for(
+        &db.config,
+        HashMap::from([(source.name.clone(), store.clone())]),
+    );
+    let live = registry.get(&source.name).unwrap();
+    let work = crate::memory::prebuild_work(source).unwrap();
+    assert_eq!(work, db.dir.join("out.mbtiles.prebuild"));
+    let fp = fingerprint(source, "prebuild", (10, 11));
+    // What dying mid-build leaves: a journal saying the attempt runs.
+    let crash = |n: u32| {
+        for _ in 0..n {
+            let mut j = Journal::open(&source.name, &fp, &work, true);
+            j.begin(1, 0, &BuildStatus::new(10, 11));
+            std::mem::forget(j);
+        }
+    };
+    let clear = || async {
+        let store = store.lock().await;
+        for z in [10u8, 11] {
+            let n = (1u32 << z) - 1;
+            store
+                .delete_tile_range(&crate::tiles::TileRange {
+                    z,
+                    x_min: 0,
+                    x_max: n,
+                    y_min: 0,
+                    y_max: n,
+                })
+                .unwrap();
+        }
+    };
+    let threads = crate::memory::budget::scheduler().threads();
+    let m = crate::metrics::metrics();
+
+    // A work file a crash left damaged: discarded, the build starts over.
+    std::fs::write(&work, b"half a database").unwrap();
+    let mut expected = None;
+    for (crashes, step, mode) in [
+        (0, Step::Full, Mode::Memory),
+        (1, Step::FewerJobs, Mode::Memory),
+        (2, Step::Chunked, Mode::Chunked),
+        (3, Step::DeeperChunks, Mode::Chunked),
+        (4, Step::PerTile, Mode::PerTile),
+    ] {
+        clear().await;
+        crash(crashes);
+        let status = crate::memory::spawn_prebuild(&live).unwrap();
+        let view = finished(&status).await;
+        assert_eq!(view.state, Phase::Done, "{crashes} crashes: {view:?}");
+        assert_eq!(view.recovery.step, step, "{crashes} crashes");
+        assert_eq!(view.recovery.crashes, crashes);
+        assert_eq!(view.mode, mode, "{crashes} crashes: {:?}", view.plan);
+        if crashes > 0 {
+            assert!(
+                view.plan.reason.contains("stepped down"),
+                "{}",
+                view.plan.reason
+            );
+            assert_eq!(view.jobs.configured, (threads / 2).max(1));
+        }
+        let tiles = all_features(&*store.lock().await);
+        assert_eq!(tiles.len(), 4, "{crashes} crashes");
+        match &expected {
+            None => expected = Some(tiles),
+            Some(e) => assert_eq!(e, &tiles, "{crashes} crashes"),
+        }
+        // A finished build starts the ladder over.
+        assert!(!work.exists());
+        assert_eq!(m.memory_build_crashes.with(&["it_ladder"]).get(), 0);
+    }
+
+    // Five: no pre-build; tiles render on demand.
+    clear().await;
+    crash(5);
+    let status = crate::memory::spawn_prebuild(&live).unwrap();
+    let view = finished(&status).await;
+    assert_eq!(view.state, Phase::Disabled, "{view:?}");
+    assert_eq!(view.recovery.step, Step::Disabled);
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|e| e.contains("disabled after 5 crashes")),
+        "{view:?}"
+    );
+    assert_eq!(m.memory_prebuild_disabled.with(&["it_ladder"]).get(), 1);
+    assert_eq!(m.memory_build_crashes.with(&["it_ladder"]).get(), 5);
+    assert_eq!(store.lock().await.tile_count().unwrap(), 0);
+    let renderer = crate::ondemand::Renderer::new(2);
+    let paris = renderer
+        .get_or_render(&live, tile_at(PARIS.0, PARIS.1, 11))
+        .await
+        .unwrap()
+        .expect("rendered on demand");
+    assert_eq!(decode(&paris)["it_la_parks"][0]["name"], "Luxembourg");
+    // Still disabled on the next attempt
+    let again = crate::memory::spawn_prebuild(&live).unwrap();
+    assert_eq!(finished(&again).await.state, Phase::Disabled);
+
+    // Reset: a full build again.
+    let reset = crate::memory::reset_prebuild(&live).unwrap();
+    let view = finished(&reset).await;
+    assert_eq!(view.state, Phase::Done, "{view:?}");
+    assert_eq!(view.recovery.step, Step::Full);
+    assert_eq!(m.memory_prebuild_disabled.with(&["it_ladder"]).get(), 0);
+    assert_eq!(store.lock().await.tile_count().unwrap(), 4);
+}
+
+/// A panic in one tile's job is caught: the tile is tried again, then
+/// rendered on its own; tile by tile, tried again, then left out. The
+/// build and the process go on. A panic answering a tile request answers
+/// that request 500.
+#[tokio::test]
+async fn a_panicking_tile_job_leaves_the_build_alive() {
+    use crate::memory::plan::{test::set, test::Override};
+    use crate::memory::status::{BuildStatus, Mode, Phase};
+    let Some(db) = TestDb::new(
+        "it_panic",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {}), (2, 'Yoyogi', {});",
+            square(PARIS.0, PARIS.1, 0.002),
+            square(WEST.0, WEST.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_panic"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 13
+generation_backend = "on_demand"
+[sources.memory]
+prebuild_max_zoom = 11
+
+[[sources.layers]]
+name = "it_pa_parks"
+schema = "it_panic"
+table = "parks"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let source = &db.config.sources[0];
+    let reader = db.reader().await;
+    let m = crate::metrics::metrics();
+    let paris = tile_at(PARIS.0, PARIS.1, 11);
+    let tokyo = tile_at(WEST.0, WEST.1, 10);
+    let fresh = || {
+        let path = db.dir.join("out.mbtiles");
+        let store = MbtilesStore::create(&path.to_string_lossy()).unwrap();
+        store.write_default_metadata("it_panic", "test").unwrap();
+        // On-demand renders keep to the bounds.
+        store.set_metadata("bounds", "-180,-85,180,85").unwrap();
+        Arc::new(Mutex::new(store))
+    };
+    let build = |store: Arc<Mutex<MbtilesStore>>| {
+        let reader = reader.clone();
+        async move {
+            let status = Arc::new(BuildStatus::new(10, 11));
+            crate::memory::prebuild(source, &reader, store, status.clone())
+                .await
+                .unwrap();
+            status.view()
+        }
+    };
+
+    // In memory: the job panics twice; the tile is rendered on its own.
+    set(
+        "it_panic",
+        Override {
+            panic_tile: Some(paris),
+            panic_times: 2,
+            ..Override::default()
+        },
+    );
+    let store = fresh();
+    let view = build(store.clone()).await;
+    assert_eq!((view.state, view.mode), (Phase::Done, Mode::Memory));
+    assert_eq!(view.recovery.panics, 2);
+    assert_eq!(view.tiles, 4);
+    let built = store
+        .lock()
+        .await
+        .get_tile(paris.z, paris.x, paris.y)
+        .unwrap()
+        .expect("the tile");
+    let rendered = render_tile(source, &reader, &paris).await.unwrap().unwrap();
+    assert_eq!(features(&built), features(&rendered));
+    assert_eq!(
+        m.memory_tile_panics.with(&["it_panic", "per_tile"]).get(),
+        1
+    );
+
+    // Tile by tile: once, tried again; twice, left out.
+    for (times, outcome, tiles) in [(1, "retried", 4), (2, "skipped", 3)] {
+        set(
+            "it_panic",
+            Override {
+                limit_bytes: Some(1),
+                panic_tile: Some(tokyo),
+                panic_times: times,
+                ..Override::default()
+            },
+        );
+        let store = fresh();
+        let view = build(store.clone()).await;
+        assert_eq!((view.state, view.mode), (Phase::Done, Mode::PerTile));
+        assert_eq!(view.recovery.panics, u64::from(times));
+        assert_eq!(store.lock().await.tile_count().unwrap(), tiles, "{outcome}");
+        assert_eq!(m.memory_tile_panics.with(&["it_panic", outcome]).get(), 1);
+    }
+
+    // A request: 500 for it, the next one answered.
+    let z12 = tile_at(PARIS.0, PARIS.1, 12);
+    set(
+        "it_panic",
+        Override {
+            panic_tile: Some(z12),
+            panic_times: 1,
+            ..Override::default()
+        },
+    );
+    let registry = crate::registry::tests::registry_for(
+        &db.config,
+        HashMap::from([("it_panic".to_string(), fresh())]),
+    );
+    let router = crate::server::build_server(
+        &Arc::new(db.config.clone()),
+        registry,
+        None,
+        None,
+        Some(Arc::new(crate::ondemand::Renderer::new(2))),
+    )
+    .unwrap()
+    .into_router();
+    let get = |uri: String| {
+        let router = router.clone();
+        async move {
+            use tower::ServiceExt;
+            router
+                .oneshot(
+                    axum::http::Request::get(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let uri = format!("/it_panic/12/{}/{}.pbf", z12.x, z12.y);
+    let before = m.tile_request_panics.get().get();
+    assert_eq!(
+        get(uri.clone()).await,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(m.tile_request_panics.get().get(), before + 1);
+    assert_eq!(get(uri).await, axum::http::StatusCode::OK);
+}
+
+/// The child side of [`a_killed_prebuild_resumes_where_it_stopped`]: with
+/// `TILEFEED_CRASH_CHILD` naming its instructions, it serves the admin API
+/// over a cache directory a killed process may have left, PUTs a source
+/// with a pre-build, and either waits to be killed or waits for the build
+/// and reports it. Without, it does nothing.
+#[tokio::test]
+#[ignore = "run in a process of its own by a_killed_prebuild_resumes_where_it_stopped"]
+async fn crash_child() {
+    use crate::memory::plan::{test::set, test::Override};
+    let Ok(spec) = std::env::var("TILEFEED_CRASH_CHILD") else {
+        return;
+    };
+    // Its log is the parent's to read.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+        .with_writer(std::io::stderr)
+        .try_init();
+    let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(spec).unwrap()).unwrap();
+    let text = |key: &str| spec[key].as_str().unwrap().to_string();
+    let mut config = load_config(&text("config")).unwrap();
+    config.sources.clear();
+    let id = text("id");
+    set(
+        &id,
+        Override {
+            limit_bytes: Some(1),
+            render_delay_ms: spec["delay_ms"].as_u64().unwrap(),
+            ..Override::default()
+        },
+    );
+    let h = crate::admin::tests::Harness::at(config, PathBuf::from(text("dir")), true);
+    let (status, body) = h.put(&id, spec["definition"].clone()).await;
+    assert!(status.is_success(), "{body}");
+    let live = h.registry.get(&id).unwrap();
+    let build = live.build_status().unwrap();
+    if spec["mode"] == "hold" {
+        std::future::pending::<()>().await;
+    }
+    let view = finished(&build).await;
+    let store = live.store.lock().await;
+    store.checkpoint().unwrap();
+    std::fs::copy(
+        &live.config.mbtiles_path,
+        format!("{}.mbtiles", text("report")),
+    )
+    .unwrap();
+    std::fs::write(text("report"), serde_json::to_vec(&view).unwrap()).unwrap();
+}
+
+/// A pre-build killed with SIGKILL mid-way: after a restart, a re-PUT of the
+/// same definition finds the attempt that didn't finish, steps down, resumes
+/// the work file without redoing its units, and draws what native draws.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_prebuild_resumes_where_it_stopped() {
+    let sources = format!(
+        r#"
+[[sources]]
+name = "it_kill_native"
+mbtiles_path = "{{dir}}/native.mbtiles"
+min_zoom = 8
+max_zoom = 13
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_kill_pois"
+schema = "it_kill"
+table = "pois"
+
+[[sources.layers]]
+name = "it_kill_parks"
+schema = "it_kill"
+table = "parks"
+properties = ["name", "area"]
+
+{ADMIN_ONLY}"#
+    );
+    let Some(db) = TestDb::new("it_kill", MIXED_DATA, &sources).await else {
+        return;
+    };
+    db.generate().await;
+    // Thinning depends on the max zoom: the same, compared where pre-built.
+    let mut native = all_features(&db.store(0));
+    native.retain(|(z, _, _), _| *z <= 11);
+    let admin = db.dir.join("admin");
+    std::fs::create_dir_all(&admin).unwrap();
+    let definition = serde_json::json!({
+        "generation_backend": "on_demand",
+        "min_zoom": 8,
+        "max_zoom": 13,
+        "memory": { "prebuild_max_zoom": 11 },
+        "layers": [
+            { "name": "it_kill_pois", "schema": "it_kill", "table": "pois" },
+            { "name": "it_kill_parks", "schema": "it_kill", "table": "parks",
+              "properties": ["name", "area"] },
+        ],
+    });
+    let report = db.dir.join("report.json");
+    let log = db.dir.join("child.log");
+    let run = |mode: &str, delay_ms: u64| {
+        let spec = db.dir.join(format!("{mode}.json"));
+        std::fs::write(
+            &spec,
+            serde_json::json!({
+                "config": db.dir.join("config.toml"),
+                "dir": admin,
+                "id": "it-kill",
+                "definition": definition,
+                "mode": mode,
+                "delay_ms": delay_ms,
+                "report": report,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pg_tests::crash_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TILEFEED_CRASH_CHILD", &spec)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .unwrap()
+    };
+    let child_log = || std::fs::read_to_string(&log).unwrap_or_default();
+    let builds = admin.join("builds");
+    let work_file = || {
+        std::fs::read_dir(&builds)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "prebuild"))
+    };
+    let units_in = |path: &std::path::Path| -> i64 {
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        conn.query_row("SELECT COUNT(*) FROM tilefeed_build_units", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0)
+    };
+
+    // A slow build, tile by tile: killed once a few units are committed.
+    let mut child = run("hold", 300);
+    let started = std::time::Instant::now();
+    let (work, units) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("the child exited ({status}):\n{}", child_log());
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "no units committed:\n{}",
+            child_log()
+        );
+        if let Some(work) = work_file() {
+            let units = units_in(&work);
+            if units >= 4 {
+                break (work, units);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    child.kill().unwrap(); // SIGKILL
+    child.wait().unwrap();
+    let journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(crate::memory::crash::journal_path(&work)).unwrap())
+            .unwrap();
+    assert_eq!(journal["state"], "running", "{journal}");
+    assert_eq!(journal["attempt"], 1);
+
+    // Restarted, the same definition PUT again.
+    let status = run("finish", 0).wait().unwrap();
+    assert!(status.success(), "the child failed:\n{}", child_log());
+    let view: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(view["state"], "done", "{view}");
+    let recovery = &view["recovery"];
+    assert_eq!(recovery["attempt"], 2, "{view}");
+    assert_eq!(recovery["crashes"], 1, "{view}");
+    assert_eq!(recovery["step"], "fewer_jobs", "{view}");
+    assert!(
+        recovery["resumed_units"].as_i64().unwrap() >= units,
+        "{units} units committed before the kill: {view}"
+    );
+    assert!(
+        child_log().contains("did not finish (attempt 1"),
+        "{}",
+        child_log()
+    );
+    let served =
+        all_features(&MbtilesStore::open(&format!("{}.mbtiles", report.display())).unwrap());
+    assert_same_features(&native, &served, "the resumed pre-build");
+    assert!(
+        (view["tiles"].as_u64().unwrap() as usize) < served.len(),
+        "{} of {} tiles drawn again",
+        view["tiles"],
+        served.len()
+    );
+    assert!(!work.exists());
+    assert!(!crate::memory::crash::journal_path(&work).exists());
 }

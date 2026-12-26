@@ -245,7 +245,13 @@ pub fn spawn(
                 crate::generator::record_generation(&source.name, started, &result);
                 if prebuilds {
                     // After a failure too: the data changed either way.
-                    crate::memory::spawn_prebuild_with(&live, true);
+                    crate::memory::spawn_prebuild_with(
+                        &live,
+                        crate::memory::Start {
+                            fresh: true,
+                            ..Default::default()
+                        },
+                    );
                 }
                 match result {
                     Ok(()) => {

@@ -118,6 +118,11 @@ pre-builds of on-demand sources.
 | `tilefeed_memory_build_switches_total` | counter | `source` | Loads that outgrew their estimate and the budget, after which the build re-planned |
 | `tilefeed_memory_build_estimate_bytes` | gauge | `source` | The data's estimated size before the source's last build loaded it |
 | `tilefeed_memory_build_jobs` | gauge | `source` | Tiles the source's build cuts or renders at once, as memory allows (see [Jobs and memory](memory-backend.md#jobs-and-memory)) |
+| `tilefeed_memory_build_crashes` | gauge | `source` | Builds of the source's current definition that didn't finish (the process died, a build panicked, or stopped short of memory) since its last finished build or reset (see [Crashes and recovery](memory-backend.md#crashes-and-recovery)) |
+| `tilefeed_memory_prebuild_disabled` | gauge | `source` | 1 while the source's pre-build is disabled after five crashes in a row and its tiles render on demand only |
+| `tilefeed_memory_build_resumed_units_total` | counter | `source` | Zooms, chunks and tiles a build didn't redo because the work file an earlier attempt left had them |
+| `tilefeed_memory_tile_panics_total` | counter | `source`, `outcome` | Tile jobs that panicked: `retried` (and then worked), `per_tile` (rendered from PostGIS on its own instead), `skipped` (left out) |
+| `tilefeed_tile_request_panics_total` | counter | | Tile requests that panicked and were answered `500` |
 | `tilefeed_tile_render_zoom_duration_seconds` | histogram | `zoom` | Time to render one tile from PostGIS (on-demand renders and incremental updates, every backend), by zoom |
 | `tilefeed_low_zoom_flushes_total` | counter | `source` | Held-back low-zoom re-renders applied (`[updates] low_zoom_debounce_ms`) |
 
