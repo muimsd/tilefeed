@@ -879,7 +879,14 @@ async fn source_worker_with(
             match job {
                 Job::Update(event) => events.push(event),
                 Job::CatchUp => catch_up = true,
-                Job::Heard(told) => heard = Some(told),
+                // Two in one batch (a definition replaced in between):
+                // neither's catch-up or event may be lost.
+                Job::Heard(told) => {
+                    heard = Some(match heard {
+                        Some(earlier) => Heard::merge(earlier, told),
+                        None => told,
+                    })
+                }
             }
         }
         if let Some(told) = heard {
@@ -1403,6 +1410,32 @@ enum Heard {
     Dropped { rendered: bool, tiles: usize },
     /// Couldn't: the source catches up as after a reconnect.
     Failed(anyhow::Error),
+}
+
+impl Heard {
+    /// One for both: a catch-up if either needs one, else the event if
+    /// either rendered (with both counts), else nothing.
+    fn merge(a: Heard, b: Heard) -> Heard {
+        match (a, b) {
+            (Heard::Failed(e), _) | (_, Heard::Failed(e)) => Heard::Failed(e),
+            (
+                Heard::Dropped {
+                    rendered: r1,
+                    tiles: t1,
+                },
+                Heard::Dropped {
+                    rendered: r2,
+                    tiles: t2,
+                },
+            ) => Heard::Dropped {
+                rendered: r1 || r2,
+                tiles: t1 + t2,
+            },
+            (dropped @ Heard::Dropped { .. }, Heard::Before)
+            | (Heard::Before, dropped @ Heard::Dropped { .. }) => dropped,
+            (Heard::Before, Heard::Before) => Heard::Before,
+        }
+    }
 }
 
 /// The listener LISTENs on on-demand `source`'s channel now. Tiles rendered
@@ -2925,6 +2958,38 @@ mod tests {
             matches!(&event, crate::events::TileEvent::UpdateComplete { areas, .. } if areas.is_empty()),
             "{event:?}"
         );
+        source.retire();
+    }
+
+    /// Two first-LISTEN results in one batch (a definition replaced right
+    /// after, on the same store, whose own finds it taken): the earlier
+    /// one's catch-up still runs.
+    #[tokio::test]
+    async fn a_catch_up_heard_is_kept_when_another_follows_in_the_batch() {
+        let source = Arc::new(crate::registry::tests::on_demand_test_source(
+            "od_heard_twice",
+            "c",
+            &["parks"],
+        ));
+        source.store.lock().await.put_tile(5, 1, 1, b"old").unwrap();
+        let registry = Arc::new(Registry::new());
+        registry.insert(source.clone());
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let workers = Workers::new(config, reader, UpdateOutputs::default(), None);
+        // Queued before the worker runs: one batch
+        let failed = Heard::Failed(anyhow::anyhow!("more than 10000 tiles were rendered"));
+        workers.send(&registry, "od_heard_twice", Job::Heard(failed));
+        workers.send(&registry, "od_heard_twice", Job::Heard(Heard::Before));
+        let mut gone = false;
+        for _ in 0..100 {
+            if tile(&source).await.is_none() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "no catch-up dropped the rendered tile");
         source.retire();
     }
 

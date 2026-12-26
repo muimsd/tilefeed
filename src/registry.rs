@@ -399,8 +399,23 @@ pub mod tests {
     /// A source over a fresh MBTiles in the temp dir, on a database that
     /// refuses connections.
     pub fn test_source(name: &str, channel: &str, layers: &[&str]) -> LiveSource {
+        test_source_with(name, channel, layers, "")
+    }
+
+    /// [`test_source`], rendering on demand.
+    pub fn on_demand_test_source(name: &str, channel: &str, layers: &[&str]) -> LiveSource {
+        test_source_with(
+            name,
+            channel,
+            layers,
+            "generation_backend = \"on_demand\"\n",
+        )
+    }
+
+    /// [`test_source`], with `extra` source keys.
+    fn test_source_with(name: &str, channel: &str, layers: &[&str], extra: &str) -> LiveSource {
         let toml = format!(
-            "name = {name:?}\nmbtiles_path = \"\"\nmin_zoom = 0\nmax_zoom = 4\n{}",
+            "name = {name:?}\nmbtiles_path = \"\"\nmin_zoom = 0\nmax_zoom = 4\n{extra}{}",
             layers
                 .iter()
                 .map(|l| format!("[[layers]]\nname = {l:?}\ntable = {l:?}\n"))
