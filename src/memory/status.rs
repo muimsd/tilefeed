@@ -21,13 +21,20 @@ pub enum Phase {
     Cutting,
     Done,
     Failed,
-    /// Stopped because its source was replaced or removed.
+    /// Stopped because its source was replaced or removed, or tilefeed is
+    /// shutting down.
     Cancelled,
+    /// A pre-build not started: earlier attempts kept crashing. Tiles
+    /// render on demand.
+    Disabled,
 }
 
 impl Phase {
     pub fn finished(self) -> bool {
-        matches!(self, Phase::Done | Phase::Failed | Phase::Cancelled)
+        matches!(
+            self,
+            Phase::Done | Phase::Failed | Phase::Cancelled | Phase::Disabled
+        )
     }
 }
 
@@ -84,6 +91,23 @@ pub struct JobsView {
     pub reason: String,
 }
 
+/// How the build recovers from earlier attempts that didn't finish.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RecoveryView {
+    /// Attempts at the source's current definition, this one included.
+    pub attempt: u32,
+    /// Of the attempts before, those that crashed (or stopped short of
+    /// memory) since the last one that finished.
+    pub crashes: u32,
+    /// How far the build stepped down because of them.
+    pub step: super::crash::Step,
+    /// Zooms, chunks and tiles a work file left by an earlier attempt
+    /// already had, and this build didn't redo.
+    pub resumed_units: u64,
+    /// Tile jobs that panicked (each retried, then rendered tile by tile).
+    pub panics: u64,
+}
+
 /// A snapshot of a build, as `GET /admin/sources/{id}` shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildView {
@@ -103,6 +127,7 @@ pub struct BuildView {
     pub peak_memory_mb: f64,
     pub plan: PlanView,
     pub jobs: JobsView,
+    pub recovery: RecoveryView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Unix seconds.
@@ -124,6 +149,7 @@ struct Inner {
     peak_bytes: u64,
     plan: PlanView,
     jobs: JobsView,
+    recovery: RecoveryView,
     error: Option<String>,
     started_at: SystemTime,
     finished_at: Option<SystemTime>,
@@ -186,6 +212,7 @@ impl BuildStatus {
                 peak_bytes: 0,
                 plan: PlanView::default(),
                 jobs: JobsView::default(),
+                recovery: RecoveryView::default(),
                 error: None,
                 started_at: SystemTime::now(),
                 finished_at: None,
@@ -218,6 +245,7 @@ impl BuildStatus {
             peak_memory_mb: mb1(i.peak_bytes),
             plan: i.plan.clone(),
             jobs: i.jobs.clone(),
+            recovery: i.recovery.clone(),
             error: i.error.clone(),
             started_at: unix_secs(i.started_at),
             finished_at: i.finished_at.map(unix_secs),
@@ -298,6 +326,33 @@ impl BuildStatus {
         if i.jobs.reason != reason {
             i.jobs.reason = reason.to_string();
         }
+    }
+
+    /// The attempt this build is, and the step it runs at.
+    pub fn set_recovery(&self, attempt: u32, crashes: u32, step: super::crash::Step) {
+        let mut i = lock(&self.inner);
+        i.recovery.attempt = attempt;
+        i.recovery.crashes = crashes;
+        i.recovery.step = step;
+    }
+
+    pub fn recovery(&self) -> RecoveryView {
+        lock(&self.inner).recovery.clone()
+    }
+
+    /// `n` finished units found in the work file, not redone.
+    pub fn add_resumed(&self, n: u64) {
+        lock(&self.inner).recovery.resumed_units += n;
+    }
+
+    pub fn add_panic(&self) {
+        lock(&self.inner).recovery.panics += 1;
+    }
+
+    /// Not started: `why`.
+    pub fn disable(&self, why: String) {
+        lock(&self.inner).error = Some(why);
+        self.set_phase(Phase::Disabled);
     }
 
     pub fn fail(&self, error: &anyhow::Error) {

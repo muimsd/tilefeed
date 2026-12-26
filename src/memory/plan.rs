@@ -144,6 +144,9 @@ pub(crate) mod test {
         pub estimate_scale: Option<f64>,
         /// Chunks only, on top of `estimate_scale`.
         pub chunk_scale: Option<f64>,
+        /// Panic in the job of this tile, `panic_times` times.
+        pub panic_tile: Option<crate::tiles::TileCoord>,
+        pub panic_times: u32,
     }
 
     static OVERRIDES: Mutex<Option<HashMap<String, Override>>> = Mutex::new(None);
@@ -176,10 +179,33 @@ pub(crate) mod test {
     pub(super) fn chunk_scale(source: &SourceConfig) -> f64 {
         get(source).chunk_scale.unwrap_or(1.0)
     }
+
+    /// Whether the job of `tile` panics now (counting it).
+    pub(crate) fn should_panic(source: &SourceConfig, tile: crate::tiles::TileCoord) -> bool {
+        let mut map = OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(o) = map.as_mut().and_then(|m| m.get_mut(&source.name)) else {
+            return false;
+        };
+        if o.panic_tile == Some(tile) && o.panic_times > 0 {
+            o.panic_times -= 1;
+            return true;
+        }
+        false
+    }
+
+    /// Panics the job of `tile` has left.
+    pub(crate) fn panics_left(source: &str) -> u32 {
+        OVERRIDES
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(source))
+            .map_or(0, |o| o.panic_times)
+    }
 }
 
 #[cfg(not(test))]
-mod test {
+pub(crate) mod test {
     use crate::config::SourceConfig;
 
     pub(super) fn limit(_: &SourceConfig) -> Option<u64> {
@@ -192,6 +218,10 @@ mod test {
 
     pub(super) fn chunk_scale(_: &SourceConfig) -> f64 {
         1.0
+    }
+
+    pub(crate) fn should_panic(_: &SourceConfig, _: crate::tiles::TileCoord) -> bool {
+        false
     }
 }
 

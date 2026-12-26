@@ -20,6 +20,7 @@
 pub(crate) mod budget;
 pub(crate) mod build;
 pub(crate) mod clip;
+pub mod crash;
 pub(crate) mod cut;
 pub(crate) mod jobs;
 pub(crate) mod load;
@@ -28,5 +29,9 @@ pub mod status;
 pub(crate) mod store;
 pub(crate) mod sysmem;
 pub(crate) mod wkb;
+pub(crate) mod work;
 
-pub(crate) use build::{generate, generate_auto, prebuild, render_tile, spawn_prebuild};
+pub(crate) use build::{
+    discard_work, generate, generate_auto, prebuild, prebuild_work, render_tile, reset_prebuild,
+    spawn_prebuild, spawn_prebuild_with,
+};

@@ -253,6 +253,15 @@ pub(crate) fn cut(store: &Store, plan: &ZoomPlan, tile: TileCoord, select: Selec
     }
 }
 
+/// Whether a walk goes below `tile`, as [`cut`] decides it, without
+/// drawing the tile: for a zoom a resumed build already has.
+pub(crate) fn descends(store: &Store, plan: &ZoomPlan, tile: TileCoord) -> bool {
+    select_rows(store, plan, tile, Select::Index)
+        .iter()
+        .zip(&plan.layers)
+        .any(|(h, l)| l.descend && !h.is_empty())
+}
+
 impl Cut {
     fn finish(mut self, data: Vec<u8>, count: usize, first: usize, reduced: bool) -> Self {
         self.features = count;

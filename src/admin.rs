@@ -3,8 +3,10 @@
 //!
 //! It listens on an address of its own (a private TCP address or a Unix
 //! socket), never on the tile port, and every request carries the bearer
-//! token from `[admin] token_env`. Nothing is persisted: whatever manages the
-//! sources PUTs them again after a restart.
+//! token from `[admin] token_env`. Definitions are not persisted: whatever
+//! manages the sources PUTs them again after a restart. Pre-builds keep
+//! their work files and crash journals under `cache_dir/builds`, so a re-PUT
+//! of the same definition after a restart resumes its build.
 //!
 //! A PUT is validated exactly as a `[[sources]]` entry of the config file is
 //! (plus the rules below), and prepared (its pool built, its MBTiles opened
@@ -225,8 +227,18 @@ struct Admin {
 /// `cache_dir`. tilefeed owns it: it is emptied at startup.
 const ON_DEMAND_DIR: &str = "on_demand";
 
+/// Where pre-builds of admin sources keep their work files and journals,
+/// under `cache_dir`, by source id and definition fingerprint. Startup
+/// leaves it alone, so a re-PUT after a restart resumes a build.
+const BUILDS_DIR: &str = "builds";
+
+/// A work file whose source isn't PUT again within this long after a
+/// restart (or whose definition changed) is removed.
+const BUILD_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// The admin API, built and ready to bind.
 pub struct AdminServer {
+    state: Arc<Admin>,
     router: Router,
     bind: String,
     unix_socket: Option<PathBuf>,
@@ -287,6 +299,9 @@ fn build_admin_with_token(
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    let builds = cache_dir.join(BUILDS_DIR);
+    std::fs::create_dir_all(&builds)
+        .with_context(|| format!("Can't create {}", builds.display()))?;
 
     let state = Arc::new(Admin {
         config: config.clone(),
@@ -301,7 +316,8 @@ fn build_admin_with_token(
         next_file: Default::default(),
     });
     Ok(AdminServer {
-        router: router(state),
+        router: router(state.clone()),
+        state,
         bind: admin.bind.trim().to_string(),
         unix_socket: admin.unix_socket().map(PathBuf::from),
     })
@@ -314,6 +330,10 @@ fn router(state: Arc<Admin>) -> Router {
         .route(
             "/admin/sources/{id}",
             get(get_source).put(put_source).delete(delete_source),
+        )
+        .route(
+            "/admin/sources/{id}/build/reset",
+            axum::routing::post(reset_build),
         )
         .fallback(|| async {
             ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint")
@@ -332,6 +352,7 @@ impl AdminServer {
     }
 
     pub async fn run(self) -> Result<()> {
+        let _janitor = AbortOnDrop(tokio::spawn(clean_builds(self.state.clone())));
         match self.unix_socket {
             #[cfg(unix)]
             Some(path) => {
@@ -404,6 +425,7 @@ async fn require_token(State(admin): State<Arc<Admin>>, request: Request, next: 
         (_, "/admin/sources") => "list",
         ("PUT", _) => "put",
         ("DELETE", _) => "delete",
+        ("POST", _) => "reset",
         ("GET", _) => "get",
         _ => "other",
     };
@@ -748,6 +770,15 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
         return Err(config_source(id));
     }
     let on_demand = definition.renders_on_demand();
+    if on_demand {
+        definition.build_dir = Some(
+            admin
+                .cache_dir
+                .join(BUILDS_DIR)
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
     let redraw = existing
         .as_ref()
         .map_or(true, |s| s.config.draws_differently(&definition));
@@ -865,6 +896,15 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
             crate::memory::spawn_prebuild(&live);
         }
     }
+    // The old definition's pre-build work file, if this one doesn't resume it.
+    if let Some(old) = existing
+        .as_ref()
+        .and_then(|old| crate::memory::prebuild_work(&old.config))
+    {
+        if crate::memory::prebuild_work(&live.config).as_ref() != Some(&old) {
+            tokio::spawn(crate::memory::discard_work(old));
+        }
+    }
 
     let created = existing.is_none();
     info!(
@@ -949,6 +989,9 @@ async fn delete_source(State(admin): State<Arc<Admin>>, UrlPath(id): UrlPath<Str
     if source.config.renders_on_demand() {
         source.discard_files();
     }
+    if let Some(work) = crate::memory::prebuild_work(&source.config) {
+        tokio::spawn(crate::memory::discard_work(work));
+    }
     if let Some(cache) = &admin.cache {
         cache.clear_source(&id);
     }
@@ -956,6 +999,60 @@ async fn delete_source(State(admin): State<Arc<Admin>>, UrlPath(id): UrlPath<Str
     metrics().forget_source(&id);
     info!("Admin API removed source '{}'", id);
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /admin/sources/{id}/build/reset`: start a source's pre-build over
+/// after crashes disabled it (or stepped it down): its crash count back to
+/// zero, a new build in the background. Config sources too.
+async fn reset_build(State(admin): State<Arc<Admin>>, UrlPath(id): UrlPath<String>) -> Response {
+    let _lock = admin.locks.lock(&id).await;
+    let Some(source) = admin.registry.get(&id) else {
+        return ApiError::not_found(&id).into_response();
+    };
+    if crate::memory::reset_prebuild(&source).is_none() {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "no_prebuild",
+            format!("source {id:?} has no pre-build ([sources.memory] prebuild_max_zoom)"),
+        )
+        .into_response();
+    }
+    info!("Admin API reset the pre-build of source '{}'", id);
+    (
+        StatusCode::OK,
+        axum::Json(json!({ "result": "reset", "source": admin.view(&source) })),
+    )
+        .into_response()
+}
+
+/// Remove, every [`BUILD_GRACE`], pre-build work files no admin source uses
+/// (their source wasn't PUT again after a restart, or was replaced).
+async fn clean_builds(admin: Arc<Admin>) {
+    let dir = admin.cache_dir.join(BUILDS_DIR);
+    loop {
+        tokio::time::sleep(BUILD_GRACE).await;
+        let used: Vec<PathBuf> = admin
+            .registry
+            .list()
+            .iter()
+            .filter_map(|s| crate::memory::prebuild_work(&s.config))
+            .collect();
+        let removed =
+            crate::memory::work::clean_dir(&dir, BUILD_GRACE, |p| used.iter().any(|u| u == p))
+                .await;
+        if removed > 0 {
+            info!("Admin API removed {removed} unused pre-build work file(s)");
+        }
+    }
+}
+
+/// Aborts its task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[cfg(test)]

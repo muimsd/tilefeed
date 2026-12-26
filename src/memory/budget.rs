@@ -278,6 +278,7 @@ mod tests {
             max_concurrent_builds: Some(builds),
             memory_limit_mb: Some(limit_mb),
             threads: Some(2),
+            crash_backoff_secs: None,
         })))
     }
 

@@ -45,10 +45,15 @@ pub struct MemoryConfig {
     pub memory_limit_mb: Option<u64>,
     /// Threads cutting tiles in one build (default: every CPU core).
     pub threads: Option<usize>,
+    /// Seconds to wait before a build that follows a crash, doubling with
+    /// each crash in a row up to ten minutes (default 5; 0: no wait).
+    pub crash_backoff_secs: Option<u64>,
 }
 
 /// Default `[memory] max_concurrent_builds`.
 pub const DEFAULT_MAX_CONCURRENT_BUILDS: usize = 1;
+/// Default `[memory] crash_backoff_secs`.
+pub const DEFAULT_CRASH_BACKOFF_SECS: u64 = 5;
 /// Default `[memory] memory_limit_mb`.
 pub const DEFAULT_PROCESS_BUILD_MEMORY_MB: u64 = 4096;
 
@@ -63,6 +68,11 @@ impl MemoryConfig {
         self.memory_limit_mb
             .unwrap_or(DEFAULT_PROCESS_BUILD_MEMORY_MB)
             .saturating_mul(1024 * 1024)
+    }
+
+    pub fn crash_backoff_secs(&self) -> u64 {
+        self.crash_backoff_secs
+            .unwrap_or(DEFAULT_CRASH_BACKOFF_SECS)
     }
 
     pub fn threads(&self) -> usize {
@@ -614,6 +624,11 @@ pub struct SourceConfig {
     /// The in-memory backend's settings, and an on-demand source's pre-build.
     #[serde(default)]
     pub memory: SourceMemoryConfig,
+    /// Where the source's builds keep their work file and journal: set by
+    /// the admin API (under `cache_dir/builds`); config sources keep them
+    /// next to their MBTiles.
+    #[serde(skip)]
+    pub build_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -1739,6 +1754,7 @@ mod tests {
             channel: None,
             max_concurrent_renders: None,
             memory: Default::default(),
+            build_dir: None,
         }
     }
 

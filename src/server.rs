@@ -140,9 +140,27 @@ fn build_router(config: &AppConfig, state: AppState) -> Result<Router> {
         .route("/", get(serve_preview))
         .route("/health", get(health_check))
         .route("/events", get(sse_handler))
-        .layer(cors);
+        .layer(cors)
+        // A panic answering one request answers it 500, and only it.
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(panicked));
 
     Ok(mount_metrics(app, config)?.with_state(state))
+}
+
+/// The answer to a request whose handler panicked.
+fn panicked(panic: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "a panic".to_string());
+    tracing::error!("A request panicked: {message}");
+    crate::metrics::metrics().tile_request_panics.get().inc();
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal error while answering the request",
+    )
+        .into_response()
 }
 
 /// Clear a source's cached tiles when another process commits to its MBTiles:
@@ -889,6 +907,7 @@ mod tests {
                 channel: None,
                 max_concurrent_renders: None,
                 memory: Default::default(),
+                build_dir: None,
             }],
             updates: UpdateConfig::default(),
             publish: PublishConfig::default(),

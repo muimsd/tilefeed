@@ -15,21 +15,25 @@
 //! once (see [`super::jobs`]).
 
 use std::collections::{HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use futures_util::stream::{self, StreamExt};
+use futures_util::FutureExt;
 use rayon::prelude::*;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use super::budget::{scheduler, Budget, OverBudget};
-use super::cut::{cut, Select, ZoomPlan};
-use super::jobs::Jobs;
+use super::crash::{self, Journal, State, Step};
+use super::cut::{cut, descends, Select, ZoomPlan};
+use super::jobs::{Jobs, LowMemory};
 use super::load::{load, Area};
 use super::plan::{self, Estimate};
 use super::status::{BuildStatus, Cancelled, Mode, Phase};
 use super::store::Store;
+use super::work::{self, Progress, Unit};
 use crate::config::{LayerConfig, MemoryFallback, SourceConfig};
 use crate::mbtiles::MbtilesStore;
 use crate::metrics::{metrics, GaugeGuard};
@@ -49,43 +53,52 @@ const RENDERS_PER_JOB: usize = 8;
 /// Chunks are tiles at least this many zooms above the max zoom: a deeper
 /// one holds so few tiles that rendering them one by one costs the same.
 const CHUNK_DEPTH: u8 = 2;
+/// Rendering tile by tile, tiles are committed (with the units they finish)
+/// at least this often, so a crash loses little.
+const PER_TILE_COMMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-type Batch = Vec<(TileCoord, Vec<u8>)>;
+/// Tiles to write and the units of work they finish, in one transaction.
+#[derive(Default)]
+struct Batch {
+    tiles: Vec<(TileCoord, Vec<u8>)>,
+    units: Vec<Unit>,
+}
 
-/// The MBTiles a build writes into: a new file (`generate`), or the store an
-/// on-demand source serves from (a pre-build, `live`). A live build leaves
-/// out tiles where data changed since it began: they are cut from an older
-/// snapshot, and the updater has seen to them.
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.tiles.is_empty() && self.units.is_empty()
+    }
+}
+
+/// The work file a build writes into (see [`super::work`]): never the file
+/// a source serves.
 #[derive(Clone)]
 pub(crate) struct Sink {
-    store: Arc<tokio::sync::Mutex<MbtilesStore>>,
+    store: work::Shared,
     status: Arc<BuildStatus>,
-    live: bool,
 }
 
 impl Sink {
     fn write_locked(&self, store: &MbtilesStore, batch: &Batch) -> Result<u64> {
         self.status.check_cancelled()?;
         store.begin_transaction()?;
-        let mut n = 0;
-        for (t, data) in batch {
-            if self.live && self.status.is_dirty(t) {
-                continue;
+        let written = (|| -> Result<u64> {
+            for (t, data) in &batch.tiles {
+                store.put_tile(t.z, t.x, t.y, data)?;
             }
-            if let Err(e) = store.put_tile(t.z, t.x, t.y, data) {
+            work::record_units(store, &batch.units)?;
+            Ok(batch.tiles.len() as u64)
+        })();
+        match written {
+            Ok(n) => {
+                store.commit_transaction()?;
+                Ok(n)
+            }
+            Err(e) => {
                 let _ = store.rollback_transaction();
-                return Err(e);
+                Err(e)
             }
-            n += 1;
         }
-        if self.live {
-            // Not an update: on-demand renders running now read data at
-            // least as new as the build's, so they may still store theirs.
-            store.commit_build_transaction()?;
-        } else {
-            store.commit_transaction()?;
-        }
-        Ok(n)
     }
 
     /// Write from a blocking thread.
@@ -103,13 +116,16 @@ impl Sink {
         self.write_locked(&store, &batch)
     }
 
-    /// Record the data's extent as the file's `bounds` (a new file only: a
-    /// live store's bounds only ever widen, as updates widen them).
+    /// Record the build's estimate scale, for a resumed attempt to start at.
+    async fn set_scale(&self, scale: f64) -> Result<()> {
+        let store = self.store.lock().await;
+        work::set_meta(&store, "scale", &scale.to_string())
+    }
+
+    /// Record the data's extent as the file's `bounds`.
     async fn write_bounds(&self, extent: &Bounds) -> Result<()> {
-        if !self.live {
-            let store = self.store.lock().await;
-            crate::generator::write_bounds(&store, extent)?;
-        }
+        let store = self.store.lock().await;
+        crate::generator::write_bounds(&store, extent)?;
         Ok(())
     }
 }
@@ -165,6 +181,7 @@ fn batch_bytes(room: u64) -> u64 {
 /// One walk of a store's tiles.
 struct Walk<'a> {
     source: &'a SourceConfig,
+    reader: &'a PostgisReader,
     store: &'a Store,
     /// Where it starts, all at `start_z`.
     start: Vec<TileCoord>,
@@ -172,9 +189,55 @@ struct Walk<'a> {
     max_z: u8,
     /// Children are visited only within it.
     extent: Bounds,
-    status: &'a BuildStatus,
-    /// Report each zoom as progress (a whole build, not a chunk).
-    zoom_progress: bool,
+    status: &'a Arc<BuildStatus>,
+    /// A whole build, not a chunk: each zoom is reported as progress and
+    /// recorded as a unit of work.
+    whole: bool,
+    /// Zooms a resumed build already has (a whole build only).
+    done: &'a HashSet<u8>,
+}
+
+/// A tile's cut, or `None` if its job panicked.
+fn guarded_cut(
+    source: &SourceConfig,
+    store: &Store,
+    plan: &ZoomPlan,
+    tile: TileCoord,
+) -> Option<Result<super::cut::Cut>> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if plan::test::should_panic(source, tile) {
+            panic!(
+                "test panic in the job of tile {}/{}/{}",
+                tile.z, tile.x, tile.y
+            );
+        }
+        cut(store, plan, tile, Select::Index)
+    }))
+    .ok()
+}
+
+/// A tile whose job panicked twice, rendered from PostGIS on its own
+/// instead (from a blocking thread). `None` if that failed too.
+fn cut_after_panics(w: &Walk<'_>, tile: TileCoord) -> Result<Option<super::cut::Cut>> {
+    let name = w.source.name.as_str();
+    let rendered = tokio::runtime::Handle::current().block_on(render_guarded(
+        Arc::new(w.source.clone()),
+        w.reader.clone(),
+        tile,
+        w.status.clone(),
+    ))?;
+    let m = metrics();
+    Ok(rendered.map(|(data, _, dropped, work)| {
+        m.memory_tile_panics.with(&[name, "per_tile"]).inc();
+        super::cut::Cut {
+            data,
+            dropped,
+            work,
+            // Whatever the tile holds, the walk goes on below it.
+            descend: true,
+            ..Default::default()
+        }
+    }))
 }
 
 /// Cut a walk's tiles, writing them into `sink` on a thread of its own while
@@ -199,28 +262,49 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
         let walked = (|| -> Result<CutStats> {
             let mut stats = CutStats::default();
             let mut level = w.start.clone();
-            let mut batch: Batch = Vec::new();
+            let mut batch = Batch::default();
             let mut batch_bytes = 0;
             for z in w.start_z..=w.max_z {
                 if level.is_empty() {
-                    if w.zoom_progress {
+                    if w.whole {
                         status.finish_zoom();
                     }
                     continue;
                 }
-                if w.zoom_progress {
+                if w.whole {
                     status.start_zoom(z);
+                }
+                let plan = ZoomPlan::new(w.source, w.store, z);
+                if w.whole && w.done.contains(&z) {
+                    // Cut before a crash: only where to go next is needed.
+                    status.check_cancelled()?;
+                    let descend: Vec<TileCoord> = sched.pool().install(|| {
+                        level
+                            .par_iter()
+                            .copied()
+                            .filter(|t| descends(w.store, &plan, *t))
+                            .collect()
+                    });
+                    status.add_resumed(1);
+                    m.memory_build_resumed_units.with(&[name]).inc();
+                    info!("Zoom {}: kept from the work file for source '{}'", z, name);
+                    status.finish_zoom();
+                    level = if z < w.max_z {
+                        children_within(&descend, &w.extent)
+                    } else {
+                        Vec::new()
+                    };
+                    continue;
                 }
                 jobs.next_zoom();
                 let started = Instant::now();
-                let plan = ZoomPlan::new(w.source, w.store, z);
                 let candidates = level.len();
                 let mut zoom_stats = CutStats::default();
                 let mut descend = Vec::new();
                 let mut at = 0;
                 while at < level.len() {
                     status.check_cancelled()?;
-                    let n = jobs.reserve(budget, held, Some(status));
+                    let n = jobs.reserve(budget, held, Some(status))?;
                     let tiles = &level[at..(at + n * TILES_PER_JOB).min(level.len())];
                     at += tiles.len();
                     // The pool runs at most `threads` at once; fewer jobs, at
@@ -230,15 +314,44 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
                     } else {
                         (tiles.len() + n - 1) / n
                     };
-                    let cuts = sched.pool().install(|| {
+                    let cuts: Vec<Option<Result<super::cut::Cut>>> = sched.pool().install(|| {
                         tiles
                             .par_iter()
                             .with_min_len(piece)
-                            .map(|t| cut(w.store, &plan, *t, Select::Index))
-                            .collect::<Result<Vec<_>>>()
-                    })?;
+                            .map(|t| guarded_cut(w.source, w.store, &plan, *t))
+                            .collect()
+                    });
                     let (mut written, mut dropped) = (0, 0);
                     for (tile, c) in tiles.iter().zip(cuts) {
+                        let c = match c {
+                            Some(c) => c?,
+                            None => {
+                                // A panic in one tile's job: try it again, then
+                                // on its own from PostGIS.
+                                status.add_panic();
+                                error!(
+                                    "Source '{}': the job of tile {}/{}/{} panicked; trying it again",
+                                    name, tile.z, tile.x, tile.y
+                                );
+                                match guarded_cut(w.source, w.store, &plan, *tile) {
+                                    Some(c) => {
+                                        m.memory_tile_panics.with(&[name, "retried"]).inc();
+                                        c?
+                                    }
+                                    None => {
+                                        status.add_panic();
+                                        error!(
+                                            "Source '{}': tile {}/{}/{} panicked again; rendering it on its own",
+                                            name, tile.z, tile.x, tile.y
+                                        );
+                                        match cut_after_panics(&w, *tile)? {
+                                            Some(c) => c,
+                                            None => continue,
+                                        }
+                                    }
+                                }
+                            }
+                        };
                         jobs.observe(c.work);
                         if c.descend {
                             descend.push(*tile);
@@ -252,10 +365,10 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
                         }
                         if let Some(data) = c.data {
                             batch_bytes += data.len();
-                            batch.push((*tile, data));
+                            batch.tiles.push((*tile, data));
                             written += 1;
                         }
-                        if batch.len() >= BATCH_TILES || batch_bytes >= max_batch {
+                        if batch.tiles.len() >= BATCH_TILES || batch_bytes >= max_batch {
                             batch_bytes = 0;
                             if tx.send(std::mem::take(&mut batch)).is_err() {
                                 anyhow::bail!("the tile writer stopped");
@@ -265,6 +378,15 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
                     zoom_stats.tiles += written;
                     zoom_stats.dropped += dropped;
                     status.add_tiles(written, dropped);
+                }
+                if w.whole {
+                    // The zoom is finished once its last tiles are committed:
+                    // with them.
+                    batch.units.push(Unit::Zoom(z));
+                    batch_bytes = 0;
+                    if tx.send(std::mem::take(&mut batch)).is_err() {
+                        anyhow::bail!("the tile writer stopped");
+                    }
                 }
                 info!(
                     "Zoom {}: cut {} tiles ({} candidates) for source '{}' in {:.2}s{}",
@@ -296,7 +418,7 @@ fn cut_walk(w: Walk<'_>, budget: &mut Budget, jobs: &mut Jobs, sink: &Sink) -> R
                 stats.dropped += zoom_stats.dropped;
                 stats.reduced += zoom_stats.reduced;
                 stats.oversize += zoom_stats.oversize;
-                if w.zoom_progress {
+                if w.whole {
                     status.finish_zoom();
                 }
                 level = if z < w.max_z {
@@ -323,14 +445,15 @@ struct Region {
     start: Vec<TileCoord>,
     zooms: (u8, u8),
     extent: Bounds,
-    /// Report each zoom as progress (a whole build, not a chunk).
-    zoom_progress: bool,
+    /// A whole build (see [`Walk::whole`]), with the zooms it already has.
+    whole: Option<HashSet<u8>>,
 }
 
 /// Run [`cut_walk`] on a blocking thread, handing the budget and job count
 /// back afterwards.
 async fn cut_blocking(
     source: &SourceConfig,
+    reader: &PostgisReader,
     store: Arc<Store>,
     region: Region,
     mut budget: Budget,
@@ -338,18 +461,22 @@ async fn cut_blocking(
     sink: &Sink,
 ) -> Result<(CutStats, Budget, Jobs)> {
     let config = source.clone();
+    let reader = reader.clone();
     let sink = sink.clone();
     tokio::task::spawn_blocking(move || {
         let status = sink.status.clone();
+        let done = region.whole.clone().unwrap_or_default();
         let walk = Walk {
             source: &config,
+            reader: &reader,
             store: &store,
             start: region.start,
             start_z: region.zooms.0,
             max_z: region.zooms.1,
             extent: region.extent,
             status: &status,
-            zoom_progress: region.zoom_progress,
+            whole: region.whole.is_some(),
+            done: &done,
         };
         let stats = cut_walk(walk, &mut budget, &mut jobs, &sink);
         stats.map(|s| (s, budget, jobs))
@@ -437,18 +564,347 @@ async fn wait_cancelled(status: &BuildStatus) {
     }
 }
 
-/// A new MBTiles at the source's `mbtiles_path`, with its metadata.
-async fn create_file(source: &SourceConfig) -> Result<Arc<tokio::sync::Mutex<MbtilesStore>>> {
-    let path = source.mbtiles_path.clone();
-    let name = source.name.clone();
-    let store = tokio::task::spawn_blocking(move || -> Result<MbtilesStore> {
-        let mbtiles = MbtilesStore::create(&path)?;
-        mbtiles.write_default_metadata(&name, &format!("Generated by tilefeed for {name}"))?;
-        Ok(mbtiles)
-    })
-    .await
-    .context("creating the MBTiles failed")??;
-    Ok(Arc::new(tokio::sync::Mutex::new(store)))
+fn is_low_memory(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<LowMemory>())
+}
+
+/// What a build writes, once its work file is complete.
+pub(crate) enum Output {
+    /// A new MBTiles at the source's `mbtiles_path`, moved into place.
+    File,
+    /// The store an on-demand source serves from, copied into.
+    Live(work::Shared),
+}
+
+/// How a build cuts its tiles.
+#[derive(Clone, Copy)]
+enum How<'a> {
+    /// `generation_backend = "memory"`: all at once in memory, else the
+    /// source's fallback (with the Tippecanoe binary it may use).
+    Memory(Option<&'a str>),
+    /// `auto` and pre-builds: in memory, by chunks or tile by tile.
+    Auto,
+}
+
+/// How an attempt ended, when it didn't fail.
+enum Finished {
+    /// The work file is complete.
+    Built,
+    /// A memory build that doesn't fit, for the fallback to generate.
+    Fallback(anyhow::Error),
+}
+
+/// In-process attempts after a panic or a stop for memory, before a build
+/// gives up (a pre-build is disabled before that).
+const MAX_RETRIES: u32 = 6;
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "a panic".to_string())
+}
+
+/// Run a build of `source` into its work file and, once complete, into
+/// `output`. Each attempt is journaled (see [`super::crash`]): one that
+/// follows crashes steps down and waits out a backoff first, and resumes
+/// the work file the last left; one that panics, or stops before running
+/// out of memory, is followed by another a step down. `fresh` discards a
+/// work file left from before (its data changed).
+async fn drive(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    status: &Arc<BuildStatus>,
+    output: &Output,
+    how: How<'_>,
+    fresh: bool,
+) -> Result<()> {
+    let name = source.name.as_str();
+    let prebuild = matches!(output, Output::Live(_));
+    let kind = if prebuild { "prebuild" } else { "build" };
+    let zooms = (status.min_zoom, status.max_zoom);
+    let fingerprint = crash::fingerprint(source, kind, zooms);
+    let work = crash::work_path(source, kind, &fingerprint);
+    crash::track(status);
+    // A build of the same file before this one (cancelled, or replaced by
+    // this definition) lets go of it first.
+    let lock = crash::work_lock(&work);
+    let _held = tokio::select! {
+        held = lock.lock_owned() => held,
+        _ = wait_cancelled(status) => return Err(Cancelled.into()),
+    };
+    let mut fresh = fresh;
+    let mut retries = 0;
+    loop {
+        let mut journal = Journal::open(name, &fingerprint, &work, prebuild);
+        let step = journal.step();
+        status.set_recovery(journal.attempt(), journal.crashes(), step);
+        if step == Step::Disabled {
+            journal.record_disabled();
+            crate::mbtiles::MbtilesStore::remove_files(&work.to_string_lossy());
+            let why = format!(
+                "pre-build disabled after {} crashes; tiles render on demand. Change the definition, \
+                 or reset it (POST /admin/sources/{name}/build/reset), to try again",
+                journal.crashes()
+            );
+            warn!("Source '{name}': {why}");
+            status.disable(why);
+            return Ok(());
+        }
+        let wait = journal.backoff();
+        if !wait.is_zero() {
+            info!(
+                "Source '{name}': waiting {}s before attempt {} ({})",
+                wait.as_secs(),
+                journal.attempt() + 1,
+                step.describe()
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = wait_cancelled(status) => return Err(Cancelled.into()),
+            }
+        }
+        status.set_phase(Phase::Queued);
+        let slot = tokio::select! {
+            slot = scheduler().acquire() => slot,
+            _ = wait_cancelled(status) => return Err(Cancelled.into()),
+        };
+        status.check_cancelled()?;
+        let running = Running::new();
+        let limit = plan::limit_bytes(source).min(scheduler().limit());
+        journal.begin(step.max_jobs(scheduler().threads()), limit, status);
+        let opened = {
+            let (work, fingerprint, name) = (work.clone(), fingerprint.clone(), name.to_string());
+            let description = if prebuild {
+                format!("Pre-built by tilefeed for {name}")
+            } else {
+                format!("Generated by tilefeed for {name}")
+            };
+            tokio::task::spawn_blocking(move || {
+                work::open(&work, &fingerprint, &name, &description, fresh)
+            })
+            .await
+            .context("opening the work file failed")?
+        };
+        fresh = false;
+        let (store, progress) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                journal.finish(State::Failed, Some(format!("{e:#}")));
+                return Err(e);
+            }
+        };
+        let sink = Sink {
+            store: Arc::new(tokio::sync::Mutex::new(store)),
+            status: status.clone(),
+        };
+        let result = AssertUnwindSafe(attempt(source, reader, &sink, how, step, &progress, zooms))
+            .catch_unwind()
+            .await;
+        drop(running);
+        drop(slot);
+        let failed = |journal: &mut Journal, e: &anyhow::Error| {
+            if is_cancelled(e) {
+                journal.finish(State::Interrupted, None);
+            } else {
+                journal.finish(State::Failed, Some(format!("{e:#}")));
+            }
+        };
+        match result {
+            Ok(Ok(Finished::Built)) => {
+                let done = finish(sink, output, &work, &source.mbtiles_path).await;
+                match done {
+                    Ok(()) => {
+                        crash::remove_work(&work);
+                        journal.remove();
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        failed(&mut journal, &e);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(Ok(Finished::Fallback(err))) => {
+                drop(sink);
+                crash::remove_work(&work);
+                journal.remove();
+                return fall_back(source, reader, err, how).await;
+            }
+            Ok(Err(e)) if is_low_memory(&e) && retries < MAX_RETRIES => {
+                journal.finish(State::Stopped, Some(format!("{e:#}")));
+                retries += 1;
+                warn!(
+                    "Source '{name}': {e:#}; trying again with {}",
+                    Step::after(journal.crashes(), prebuild).describe()
+                );
+            }
+            Ok(Err(e)) => {
+                failed(&mut journal, &e);
+                return Err(e);
+            }
+            Err(panic) if retries < MAX_RETRIES => {
+                let message = panic_message(&panic);
+                journal.finish(State::Crashed, Some(message.clone()));
+                status.add_panic();
+                retries += 1;
+                error!(
+                    "Source '{name}': the build panicked ({message}); trying again with {}",
+                    Step::after(journal.crashes(), prebuild).describe()
+                );
+            }
+            Err(panic) => {
+                let message = panic_message(&panic);
+                journal.finish(State::Crashed, Some(message.clone()));
+                return Err(anyhow::anyhow!(
+                    "the build of '{name}' panicked {retries} times; giving up ({message})"
+                ));
+            }
+        }
+    }
+}
+
+/// One attempt at a build, into `sink`, at `step`, skipping what `progress`
+/// says is finished.
+async fn attempt(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    sink: &Sink,
+    how: How<'_>,
+    step: Step,
+    progress: &Progress,
+    zooms: (u8, u8),
+) -> Result<Finished> {
+    match how {
+        How::Memory(_) if step.allows_memory() => {
+            memory_build(source, reader, sink, step, progress).await
+        }
+        How::Memory(_) => {
+            info!(
+                "Source '{}': not building in memory after earlier crashes; {}",
+                source.name,
+                step.describe()
+            );
+            auto_build(source, reader, sink, zooms, step, progress).await?;
+            Ok(Finished::Built)
+        }
+        How::Auto => {
+            auto_build(source, reader, sink, zooms, step, progress).await?;
+            Ok(Finished::Built)
+        }
+    }
+}
+
+/// Hand a complete work file over: move it into place, or copy it into
+/// the store its source serves from.
+async fn finish(sink: Sink, output: &Output, work: &std::path::Path, target: &str) -> Result<()> {
+    let Sink { store, status } = sink;
+    let store = Arc::try_unwrap(store)
+        .map_err(|_| anyhow::anyhow!("the work file is still in use"))?
+        .into_inner();
+    let work = work.to_path_buf();
+    match output {
+        Output::File => {
+            let target = target.to_string();
+            tokio::task::spawn_blocking(move || work::finish_into(store, &work, &target))
+                .await
+                .context("moving the work file failed")?
+        }
+        Output::Live(live) => {
+            let live = live.clone();
+            tokio::task::spawn_blocking(move || {
+                let copied = work::swap_into(&store, &live, &status)?;
+                tracing::debug!("{copied} pre-built tiles copied from {}", work.display());
+                Ok(())
+            })
+            .await
+            .context("copying the pre-built tiles failed")?
+        }
+    }
+}
+
+/// A memory build that doesn't fit: fail or fall back, as its source says.
+async fn fall_back(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    e: anyhow::Error,
+    how: How<'_>,
+) -> Result<()> {
+    let name = source.name.as_str();
+    let tippecanoe_bin = match how {
+        How::Memory(bin) => bin,
+        How::Auto => None,
+    };
+    metrics().memory_builds.with(&[name, "over_budget"]).inc();
+    match source.memory_fallback() {
+        MemoryFallback::Fail => Err(e).with_context(|| {
+            format!(
+                "Source '{name}' does not fit in memory; raise memory_limit_mb, \
+                 set bounds, set fallback = \"native\" or \"tippecanoe\", or use \
+                 generation_backend = \"auto\""
+            )
+        }),
+        MemoryFallback::Native => {
+            warn!("Source '{name}': {e:#}; generating it with the native backend instead");
+            crate::generator::generate_with_native(source, reader).await
+        }
+        MemoryFallback::Tippecanoe => {
+            warn!("Source '{name}': {e:#}; generating it with Tippecanoe instead");
+            crate::generator::generate_with_tippecanoe(source, reader, tippecanoe_bin).await
+        }
+    }
+}
+
+/// Build every zoom of `source` from all its rows in memory into `sink`;
+/// a load over the budget is handed to the fallback.
+async fn memory_build(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    sink: &Sink,
+    step: Step,
+    progress: &Progress,
+) -> Result<Finished> {
+    let name = source.name.as_str();
+    let status = &sink.status;
+    let mut budget = Budget::new(plan::limit_bytes(source));
+    if let Some(estimate) = Estimate::of(source, reader).await {
+        status.set_estimate(Some(estimate.total), budget.limit());
+        // Wait for what other builds hold rather than run into them.
+        budget
+            .reserve_before_loading(estimate.total, wait_cancelled(status))
+            .await?;
+    }
+    status.set_phase(Phase::Loading);
+    let data = match load_within(source, reader, None, &mut budget, status).await {
+        Ok(store) => store,
+        Err(e) if is_over_budget(&e) => return Ok(Finished::Fallback(e)),
+        Err(e) => return Err(e),
+    };
+    status.set_phase(Phase::Cutting);
+    let Some(extent) = data.extent.bounds().and_then(|e| within_bounds(source, e)) else {
+        return Ok(Finished::Built);
+    };
+    sink.write_bounds(&extent).await?;
+    let jobs = Jobs::new(name, step.max_jobs(scheduler().threads()));
+    let (_, budget, _) = cut_blocking(
+        source,
+        reader,
+        Arc::new(data),
+        Region {
+            start: start_tiles(&extent, source.min_zoom),
+            zooms: (source.min_zoom, source.max_zoom),
+            extent,
+            whole: Some(progress.zooms.clone()),
+        },
+        budget,
+        jobs,
+        sink,
+    )
+    .await?;
+    status.set_peak(budget.peak());
+    metrics().memory_build_path.with(&[name, "memory"]).inc();
+    Ok(Finished::Built)
 }
 
 /// `generation_backend = "memory"`: build every zoom of `source` in memory
@@ -465,89 +921,25 @@ pub(crate) async fn generate(
         "Building source '{}' in memory (zoom {}-{})",
         name, source.min_zoom, source.max_zoom
     );
-    let slot = scheduler().acquire().await;
-    let running = Running::new();
     let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
-    let mut budget = Budget::new(plan::limit_bytes(source));
-    if let Some(estimate) = Estimate::of(source, reader).await {
-        status.set_estimate(Some(estimate.total), budget.limit());
-        // Wait for what other builds hold rather than run into them.
-        budget
-            .reserve_before_loading(estimate.total, std::future::pending())
-            .await?;
-    }
-    let data = match load_within(source, reader, None, &mut budget, &status).await {
-        Ok(store) => store,
-        Err(e) if is_over_budget(&e) => {
-            drop(budget);
-            drop(running);
-            drop(slot);
-            metrics().memory_builds.with(&[name, "over_budget"]).inc();
-            return match source.memory_fallback() {
-                MemoryFallback::Fail => Err(e).with_context(|| {
-                    format!(
-                        "Source '{name}' does not fit in memory; raise memory_limit_mb, \
-                         set bounds, set fallback = \"native\" or \"tippecanoe\", or use \
-                         generation_backend = \"auto\""
-                    )
-                }),
-                MemoryFallback::Native => {
-                    warn!("Source '{name}': {e:#}; generating it with the native backend instead");
-                    crate::generator::generate_with_native(source, reader).await
-                }
-                MemoryFallback::Tippecanoe => {
-                    warn!("Source '{name}': {e:#}; generating it with Tippecanoe instead");
-                    crate::generator::generate_with_tippecanoe(source, reader, tippecanoe_bin).await
-                }
-            };
-        }
-        Err(e) => {
-            metrics().memory_builds.with(&[name, "failure"]).inc();
-            return Err(e);
-        }
-    };
-    let result = async {
-        let file = create_file(source).await?;
-        let sink = Sink {
-            store: file,
-            status: status.clone(),
-            live: false,
-        };
-        let Some(extent) = data.extent.bounds().and_then(|e| within_bounds(source, e)) else {
-            return Ok(CutStats::default());
-        };
-        sink.write_bounds(&extent).await?;
-        let jobs = Jobs::new(name, scheduler().threads());
-        let (stats, budget, _) = cut_blocking(
-            source,
-            Arc::new(data),
-            Region {
-                start: start_tiles(&extent, source.min_zoom),
-                zooms: (source.min_zoom, source.max_zoom),
-                extent,
-                zoom_progress: true,
-            },
-            budget,
-            jobs,
-            &sink,
-        )
-        .await?;
-        status.set_peak(budget.peak());
-        Ok::<_, anyhow::Error>(stats)
-    }
+    let result = drive(
+        source,
+        reader,
+        &status,
+        &Output::File,
+        How::Memory(tippecanoe_bin),
+        false,
+    )
     .await;
-    drop(running);
-    drop(slot);
     let m = metrics();
     m.memory_build_duration.with(&[name]).observe_since(started);
     match result {
-        Ok(stats) => {
+        Ok(()) => {
             m.memory_builds.with(&[name, "success"]).inc();
-            m.memory_build_path.with(&[name, "memory"]).inc();
             info!(
                 "Memory build complete for source '{}': {} tiles in {:.2}s at {}",
                 name,
-                stats.tiles,
+                status.tiles(),
                 started.elapsed().as_secs_f64(),
                 source.mbtiles_path
             );
@@ -575,19 +967,7 @@ pub(crate) async fn generate_auto_into(
 ) -> Result<()> {
     let name = source.name.as_str();
     let started = Instant::now();
-    let slot = scheduler().acquire().await;
-    let running = Running::new();
-    let result = async {
-        let sink = Sink {
-            store: create_file(source).await?,
-            status: status.clone(),
-            live: false,
-        };
-        auto_build(source, reader, &sink, (source.min_zoom, source.max_zoom)).await
-    }
-    .await;
-    drop(running);
-    drop(slot);
+    let result = drive(source, reader, &status, &Output::File, How::Auto, false).await;
     let m = metrics();
     m.memory_build_duration.with(&[name]).observe_since(started);
     let plan = status.plan();
@@ -639,13 +1019,16 @@ fn describe(mode: Mode, plan: &super::status::PlanView) -> String {
 }
 
 /// Build zooms `min_z..=max_z` of `source` into `sink` in whichever way
-/// fits: everything in memory, by chunks, or tile by tile. A load that
+/// fits: everything in memory, by chunks, or tile by tile, no heavier than
+/// `step` allows, skipping what `progress` says is finished. A load that
 /// outgrows the budget is freed and re-planned, not an error.
 async fn auto_build(
     source: &SourceConfig,
     reader: &PostgisReader,
     sink: &Sink,
     (min_z, max_z): (u8, u8),
+    step: Step,
+    progress: &Progress,
 ) -> Result<()> {
     let name = source.name.as_str();
     let status = sink.status.clone();
@@ -653,7 +1036,7 @@ async fn auto_build(
     let limit = plan::limit_bytes(source).min(scheduler().limit());
     let data_limit = plan::data_limit(limit);
     let mut budget = Budget::new(limit);
-    let mut jobs = Jobs::new(name, scheduler().threads());
+    let mut jobs = Jobs::new(name, step.max_jobs(scheduler().threads()));
     let estimate = Estimate::of(source, reader).await;
     status.set_estimate(estimate.as_ref().map(|e| e.total), limit);
     if let Some(e) = &estimate {
@@ -661,18 +1044,36 @@ async fn auto_build(
             .with(&[name])
             .set(e.total as i64);
     }
-    // Estimates are multiplied by this; a load that proves one wrong raises it.
-    let mut scale = 1.0f64;
+    // After crashes: say so in every plan's reason.
+    let stepped = |reason: String| {
+        if step == Step::Full {
+            reason
+        } else {
+            format!(
+                "{reason}; stepped down after {} earlier attempt(s) didn't finish: {}",
+                status.recovery().crashes,
+                step.describe()
+            )
+        }
+    };
+    // Estimates are multiplied by this; a load that proves one wrong raises
+    // it (and a resumed build starts where the last one got to).
+    let mut scale = progress.scale.unwrap_or(1.0);
+    // Chunks are chosen as if this many times larger (deeper ones, after
+    // crashes); they still reserve what they are estimated at.
+    let factor = step.chunk_factor();
 
-    if let Some(e) = estimate.as_ref().filter(|e| e.total <= data_limit) {
+    if let Some(e) = estimate.as_ref().filter(|e| {
+        step.allows_memory() && e.overhead + (e.data as f64 * scale) as u64 <= data_limit
+    }) {
         status.plan_path(
             Mode::Memory,
-            format!(
+            stepped(format!(
                 "estimated {:.0} MB, within the {:.0} MB data may take of its {:.0} MB budget",
                 mb(e.total),
                 mb(data_limit),
                 mb(limit)
-            ),
+            )),
         );
         info!(
             "Source '{}': building in memory (zoom {}-{}): {}",
@@ -681,6 +1082,10 @@ async fn auto_build(
             max_z,
             status.plan().reason
         );
+        if (min_z..=max_z).all(|z| progress.zooms.contains(&z)) {
+            status.add_resumed((max_z - min_z) as u64 + 1);
+            return Ok(());
+        }
         budget
             .reserve_before_loading(e.total, wait_cancelled(&status))
             .await?;
@@ -696,12 +1101,13 @@ async fn auto_build(
                 sink.write_bounds(&extent).await?;
                 cut_blocking(
                     source,
+                    reader,
                     Arc::new(data),
                     Region {
                         start: start_tiles(&extent, min_z),
                         zooms: (min_z, max_z),
                         extent,
-                        zoom_progress: true,
+                        whole: Some(progress.zooms.clone()),
                     },
                     budget,
                     jobs,
@@ -711,7 +1117,8 @@ async fn auto_build(
                 return Ok(());
             }
             Err(err) if is_over_budget(&err) => {
-                scale = rescale(1.0, needed(&err, &budget), e.overhead, e.data);
+                scale = rescale(scale, needed(&err, &budget), e.overhead, e.data);
+                sink.set_scale(scale).await?;
                 status.add_switch();
                 status.finish_load(false);
                 m.memory_build_switches.with(&[name]).inc();
@@ -735,8 +1142,15 @@ async fn auto_build(
     };
     sink.write_bounds(&extent).await?;
     let deepest = max_z.saturating_sub(CHUNK_DEPTH);
-    let chunkable = estimate.is_some() && max_z >= CHUNK_DEPTH;
+    let chunkable = estimate.is_some() && max_z >= CHUNK_DEPTH && !step.per_tile_only();
     let (mode, reason) = match &estimate {
+        Some(e) if chunkable && !step.allows_memory() => (
+            Mode::Chunked,
+            format!(
+                "estimated {:.0} MB, not held at once",
+                mb(e.overhead + (e.data as f64 * scale) as u64)
+            ),
+        ),
         Some(e) if chunkable => (
             Mode::Chunked,
             format!(
@@ -747,13 +1161,14 @@ async fn auto_build(
                 mb(limit)
             ),
         ),
+        Some(_) if step.per_tile_only() => (Mode::PerTile, "tile by tile".to_string()),
         Some(_) => (
             Mode::PerTile,
             format!("the data doesn't fit its {:.0} MB budget, and zooms {min_z}-{max_z} are too few to split", mb(limit)),
         ),
         None => (Mode::PerTile, "no size estimate".to_string()),
     };
-    status.plan_path(mode, reason);
+    status.plan_path(mode, stepped(reason));
     info!(
         "Source '{}': building {} (zoom {}-{}): {}",
         name,
@@ -795,7 +1210,7 @@ async fn auto_build(
     };
     let mut chunks: VecDeque<(TileCoord, u64)> = VecDeque::new();
     // Tiles whose chunk didn't fit after all: rendered one by one.
-    let mut forced: HashSet<TileCoord> = HashSet::new();
+    let mut forced: HashSet<TileCoord> = progress.forced.clone();
     let concurrency = reader.max_connections().max(1);
     let est = estimate.as_ref();
     let buffer = source.memory_buffer_units();
@@ -814,7 +1229,7 @@ async fn auto_build(
                                 let data = e
                                     .within(source, reader, chunk_bounds(t, buffer), &extent)
                                     .await?;
-                                let bytes = e.overhead + (data as f64 * scale) as u64;
+                                let bytes = e.overhead + (data as f64 * scale * factor) as u64;
                                 (bytes <= data_limit).then_some(data)
                             }
                             _ => None,
@@ -840,8 +1255,16 @@ async fn auto_build(
             }
             if !render.is_empty() {
                 render.sort_by_key(|t| (t.z, t.x, t.y));
-                let deeper =
-                    render_tiles(source, reader, render, sink, &mut budget, &mut jobs).await?;
+                let deeper = render_tiles(
+                    source,
+                    reader,
+                    render,
+                    sink,
+                    &mut budget,
+                    &mut jobs,
+                    progress,
+                )
+                .await?;
                 frontier.extend(children_within(&deeper, &extent));
             }
             continue;
@@ -849,9 +1272,16 @@ async fn auto_build(
         let Some((chunk, data)) = chunks.pop_front() else {
             break;
         };
+        if progress.chunks.contains(&chunk) {
+            // Cut before a crash.
+            status.chunk_done(chunk.z);
+            status.add_resumed(1);
+            m.memory_build_resumed_units.with(&[name]).inc();
+            continue;
+        }
         let overhead = est.map_or(0, |e| e.overhead);
         let estimated = overhead + (data as f64 * scale) as u64;
-        if estimated > data_limit {
+        if overhead + (data as f64 * scale * factor) as u64 > data_limit {
             // Planned before a load raised the scale: plan it again.
             status.drop_chunk();
             frontier.push(chunk);
@@ -887,12 +1317,13 @@ async fn auto_build(
                 let rows = data.rows;
                 let (_, b, j) = cut_blocking(
                     source,
+                    reader,
                     Arc::new(data),
                     Region {
                         start,
                         zooms: (chunk.z.max(min_z), max_z),
                         extent,
-                        zoom_progress: false,
+                        whole: None,
                     },
                     budget,
                     jobs,
@@ -901,6 +1332,12 @@ async fn auto_build(
                 .await?;
                 budget = b;
                 jobs = j;
+                // Every tile of the chunk is committed: so is the chunk.
+                sink.write(Batch {
+                    tiles: Vec::new(),
+                    units: vec![Unit::Chunk(chunk)],
+                })
+                .await?;
                 status.finish_load(true);
                 status.chunk_done(chunk.z);
                 m.memory_build_chunks.with(&[name]).inc();
@@ -918,6 +1355,7 @@ async fn auto_build(
                 // from now on, and split this chunk (or render its tile on
                 // its own and re-plan below it).
                 scale = rescale(scale, needed(&err, &budget), overhead, data);
+                sink.set_scale(scale).await?;
                 status.add_switch();
                 status.drop_chunk();
                 status.finish_load(false);
@@ -932,6 +1370,11 @@ async fn auto_build(
                     frontier.extend(split_above_min(chunk));
                 } else {
                     forced.insert(chunk);
+                    sink.write(Batch {
+                        tiles: Vec::new(),
+                        units: vec![Unit::Forced(chunk)],
+                    })
+                    .await?;
                     frontier.push(chunk);
                 }
             }
@@ -991,9 +1434,55 @@ fn chunk_bounds(t: TileCoord, buffer: f64) -> Bounds {
     }
 }
 
+/// What rendering a tile from PostGIS gave: the tile, whether any row
+/// came back, the features its size limits dropped, the memory it took.
+type Rendered = (Option<Vec<u8>>, bool, usize, usize);
+
+/// [`render`] in a task of its own, so a panic ends only it: tried again
+/// once, then given up on (`None`), counted and logged.
+async fn render_guarded(
+    source: Arc<SourceConfig>,
+    reader: PostgisReader,
+    tile: TileCoord,
+    status: Arc<BuildStatus>,
+) -> Result<Option<Rendered>> {
+    let name = source.name.clone();
+    let m = metrics();
+    for round in 0..2 {
+        let (s, r) = (source.clone(), reader.clone());
+        match tokio::spawn(async move { render(&s, &r, tile).await }).await {
+            Ok(result) => {
+                if round > 0 {
+                    m.memory_tile_panics.with(&[&name, "retried"]).inc();
+                }
+                return result.map(Some);
+            }
+            Err(e) if e.is_panic() => {
+                status.add_panic();
+                error!(
+                    "Source '{}': rendering tile {}/{}/{} panicked{}",
+                    name,
+                    tile.z,
+                    tile.x,
+                    tile.y,
+                    if round == 0 {
+                        "; trying it again"
+                    } else {
+                        " again; leaving it out"
+                    }
+                );
+            }
+            Err(e) => return Err(e).context("the tile's render task failed"),
+        }
+    }
+    m.memory_tile_panics.with(&[&name, "skipped"]).inc();
+    Ok(None)
+}
+
 /// Render `tiles` one by one from PostGIS, as many at once as memory (and
-/// the pool) allows, and write them. Returns the tiles to descend from, as
-/// the native backend decides it.
+/// the pool) allows, and write them with the units they finish. Tiles
+/// `progress` has are not rendered again. Returns the tiles to descend
+/// from, as the native backend decides it.
 async fn render_tiles(
     source: &SourceConfig,
     reader: &PostgisReader,
@@ -1001,15 +1490,19 @@ async fn render_tiles(
     sink: &Sink,
     budget: &mut Budget,
     jobs: &mut Jobs,
+    progress: &Progress,
 ) -> Result<Vec<TileCoord>> {
     let name = source.name.as_str();
     let status = sink.status.clone();
+    let shared = Arc::new(source.clone());
     // Progress counts zooms until a chunk is planned (then chunks).
     let zoom_progress = status.plan().chunks_planned == 0;
     let connections = reader.max_connections().max(1);
     let mut descend = Vec::new();
-    let mut batch: Batch = Vec::new();
+    let mut batch = Batch::default();
+    let mut committed = Instant::now();
     let mut written = 0;
+    let mut resumed = 0;
     let mut zoom = None;
     let mut at = 0;
     status.set_phase(Phase::Cutting);
@@ -1025,7 +1518,7 @@ async fn render_tiles(
             zoom = Some(z);
             jobs.next_zoom();
         }
-        let n = jobs.reserve(budget, 0, Some(&status)).min(connections);
+        let n = jobs.reserve(budget, 0, Some(&status))?.min(connections);
         let end = tiles[at..]
             .iter()
             .position(|t| t.z != z)
@@ -1040,30 +1533,50 @@ async fn render_tiles(
             .filter(|l| source.layer_zoom_range(l).0 > z)
             .collect();
         let (active, pending) = (&active, &pending);
-        let mut results = stream::iter(slice.iter().copied().map(|tile| async move {
-            let (data, rows, dropped, work) = render(source, reader, tile).await?;
-            let deeper = rows
-                || crate::generator::has_unthinned_features(reader, active, &tile).await?
-                || crate::generator::any_layer_has_features(reader, pending, &tile).await?;
-            Ok::<_, anyhow::Error>((tile, data, deeper, dropped, work))
+        let mut results = stream::iter(slice.iter().copied().map(|tile| {
+            let (shared, status) = (shared.clone(), status.clone());
+            async move {
+                if let Some(&deeper) = progress.tiles.get(&tile) {
+                    // Rendered before a crash.
+                    return Ok::<_, anyhow::Error>((tile, None, deeper, 0, 0, true));
+                }
+                let Some((data, rows, dropped, work)) =
+                    render_guarded(shared, reader.clone(), tile, status).await?
+                else {
+                    // Left out after panics: go on below it.
+                    return Ok((tile, None, true, 0, 0, false));
+                };
+                let deeper = rows
+                    || crate::generator::has_unthinned_features(reader, active, &tile).await?
+                    || crate::generator::any_layer_has_features(reader, pending, &tile).await?;
+                Ok((tile, data, deeper, dropped, work, false))
+            }
         }))
         .buffer_unordered(n);
         while let Some(result) = results.next().await {
-            let (tile, data, deeper, dropped, work) = result?;
+            let (tile, data, deeper, dropped, work, kept) = result?;
             jobs.observe(work);
             if deeper && tile.z < status.max_zoom {
                 descend.push(tile);
             }
-            if let Some(data) = data {
-                batch.push((tile, data));
+            if kept {
+                resumed += 1;
+                continue;
             }
+            if let Some(data) = data {
+                batch.tiles.push((tile, data));
+            }
+            batch.units.push(Unit::Tile(tile, deeper));
             status.add_tiles(0, dropped as u64);
         }
         drop(results);
-        if batch.len() >= BATCH_TILES {
+        if batch.tiles.len() >= BATCH_TILES
+            || (!batch.is_empty() && committed.elapsed() >= PER_TILE_COMMIT)
+        {
             let n = sink.write(std::mem::take(&mut batch)).await?;
             status.add_tiles(n, 0);
             written += n;
+            committed = Instant::now();
         }
     }
     let n = sink.write(batch).await?;
@@ -1074,46 +1587,58 @@ async fn render_tiles(
     }
     budget.release_all();
     status.add_per_tile(tiles.len() as u64);
+    if resumed > 0 {
+        status.add_resumed(resumed);
+        metrics()
+            .memory_build_resumed_units
+            .with(&[name])
+            .add(resumed);
+    }
     metrics().memory_build_tiles.with(&[name]).add(written);
     Ok(descend)
 }
 
 /// Pre-build zooms `min_zoom..=prebuild_max_zoom` of an on-demand source
-/// into the store it serves from, reporting into `status`: in memory, by
-/// chunks or tile by tile, as `auto` does. Waits for a build slot first;
-/// stops as soon as `status` is cancelled.
+/// into a work file, reporting into `status`: in memory, by chunks or tile
+/// by tile, as `auto` does; then copy the tiles into `store`, the store the
+/// source serves from. Waits for a build slot first; stops as soon as
+/// `status` is cancelled.
 pub(crate) async fn prebuild(
     source: &SourceConfig,
     reader: &PostgisReader,
-    store: Arc<tokio::sync::Mutex<MbtilesStore>>,
+    store: work::Shared,
     status: Arc<BuildStatus>,
+) -> Result<()> {
+    prebuild_with(source, reader, store, status, false).await
+}
+
+/// [`prebuild`]; `fresh` discards a work file an earlier attempt left.
+pub(crate) async fn prebuild_with(
+    source: &SourceConfig,
+    reader: &PostgisReader,
+    store: work::Shared,
+    status: Arc<BuildStatus>,
+    fresh: bool,
 ) -> Result<()> {
     let name = source.name.as_str();
     let started = Instant::now();
-    let result = async {
-        let slot = tokio::select! {
-            slot = scheduler().acquire() => slot,
-            _ = wait_cancelled(&status) => return Err(Cancelled.into()),
-        };
-        status.check_cancelled()?;
-        let _running = Running::new();
-        info!(
-            "Pre-building source '{}' (zoom {}-{}); deeper zooms render on demand",
-            name, status.min_zoom, status.max_zoom
-        );
-        let sink = Sink {
-            store,
-            status: status.clone(),
-            live: true,
-        };
-        let result = auto_build(source, reader, &sink, (status.min_zoom, status.max_zoom)).await;
-        drop(slot);
-        result
-    }
+    info!(
+        "Pre-building source '{}' (zoom {}-{}); deeper zooms render on demand",
+        name, status.min_zoom, status.max_zoom
+    );
+    let result = drive(
+        source,
+        reader,
+        &status,
+        &Output::Live(store),
+        How::Auto,
+        fresh,
+    )
     .await;
     let m = metrics();
     m.memory_build_duration.with(&[name]).observe_since(started);
     match &result {
+        Ok(()) if status.phase() == Phase::Disabled => {}
         Ok(()) => {
             status.set_phase(Phase::Done);
             m.memory_builds.with(&[name, "success"]).inc();
@@ -1147,7 +1672,10 @@ async fn render(
     source: &SourceConfig,
     reader: &PostgisReader,
     tile: TileCoord,
-) -> Result<(Option<Vec<u8>>, bool, usize, usize)> {
+) -> Result<Rendered> {
+    if plan::test::should_panic(source, tile) {
+        panic!("test panic rendering tile {}/{}/{}", tile.z, tile.x, tile.y);
+    }
     if let Some(b) = plan::configured_bounds(source) {
         // A build cuts no tile outside its bounds.
         if intersect(&tile.bounds(), &b).is_none() {
@@ -1183,9 +1711,18 @@ pub(crate) async fn render_tile(
 }
 
 /// Start pre-building an on-demand source with `prebuild_max_zoom` in the
-/// background, into the store it serves from. Tiles not built yet render on
-/// demand meanwhile. `None` for a source that doesn't pre-build.
+/// background. Tiles not built yet render on demand meanwhile. `None` for a
+/// source that doesn't pre-build.
 pub(crate) fn spawn_prebuild(live: &Arc<crate::registry::LiveSource>) -> Option<Arc<BuildStatus>> {
+    spawn_prebuild_with(live, false)
+}
+
+/// [`spawn_prebuild`]; `fresh` discards a work file left from before (the
+/// source's data was regenerated).
+pub(crate) fn spawn_prebuild_with(
+    live: &Arc<crate::registry::LiveSource>,
+    fresh: bool,
+) -> Option<Arc<BuildStatus>> {
     let max = live.config.prebuild_max_zoom()?;
     let status = Arc::new(BuildStatus::new(live.config.min_zoom, max));
     live.set_build(status.clone());
@@ -1195,9 +1732,39 @@ pub(crate) fn spawn_prebuild(live: &Arc<crate::registry::LiveSource>) -> Option<
     let source = live.clone();
     let build = status.clone();
     tokio::spawn(async move {
-        let _ = prebuild(&source.config, &source.reader, source.store.clone(), build).await;
+        let _ = prebuild_with(
+            &source.config,
+            &source.reader,
+            source.store.clone(),
+            build,
+            fresh,
+        )
+        .await;
     });
     Some(status)
+}
+
+/// The work file a pre-build of `source` uses, `None` for a source that
+/// doesn't pre-build.
+pub(crate) fn prebuild_work(source: &SourceConfig) -> Option<std::path::PathBuf> {
+    let max = source.prebuild_max_zoom()?;
+    let fingerprint = crash::fingerprint(source, "prebuild", (source.min_zoom, max));
+    Some(crash::work_path(source, "prebuild", &fingerprint))
+}
+
+/// Delete a pre-build's work file and journal once no build holds them.
+pub(crate) async fn discard_work(work: std::path::PathBuf) {
+    let lock = crash::work_lock(&work);
+    let _held = lock.lock().await;
+    crash::remove_work(&work);
+}
+
+/// Start an on-demand source's pre-build over after an admin reset: its
+/// crash count back to zero, a new build in the background.
+pub(crate) fn reset_prebuild(live: &Arc<crate::registry::LiveSource>) -> Option<Arc<BuildStatus>> {
+    let work = prebuild_work(&live.config)?;
+    crash::reset(&work);
+    spawn_prebuild(live)
 }
 
 #[cfg(test)]

@@ -687,6 +687,7 @@ mod tests {
             channel: None,
             max_concurrent_renders: None,
             memory: Default::default(),
+            build_dir: None,
         }
     }
 

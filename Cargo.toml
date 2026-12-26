@@ -67,7 +67,7 @@ clap = { version = "4", features = ["derive"] }
 
 # HTTP server (for tile serving)
 axum = "0.8"
-tower-http = { version = "0.6", features = ["cors", "compression-gzip"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "catch-panic"] }
 
 # Hashing (for ETags and HMAC signing)
 sha2 = "0.10"

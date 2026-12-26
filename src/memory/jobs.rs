@@ -61,6 +61,41 @@ pub(crate) fn room(budget: &Budget, held: u64) -> Room {
     room
 }
 
+/// The system can't give even one job the memory it needs: the build stops
+/// before the process is killed for it.
+#[derive(Debug, Clone)]
+pub(crate) struct LowMemory {
+    pub needed: u64,
+    pub available: u64,
+    pub by: &'static str,
+}
+
+impl std::fmt::Display for LowMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stopped before running out of memory: one tile needs about {:.1} MB, and {} leaves {:.1} MB",
+            mb(self.needed),
+            self.by,
+            mb(self.available)
+        )
+    }
+}
+
+impl std::error::Error for LowMemory {}
+
+/// Whether the system leaves too little for one job taking `needed` bytes
+/// (as measured, without slack), when the build's jobs hold `own` now.
+fn too_little(needed: u64, own: u64, system: Option<sysmem::SystemRoom>) -> Option<LowMemory> {
+    let system = system?;
+    let available = system.bytes + own;
+    (needed > 0 && available < needed).then(|| LowMemory {
+        needed,
+        available,
+        by: system.source.as_str(),
+    })
+}
+
 /// The job count of one build.
 pub(crate) struct Jobs {
     source: String,
@@ -181,14 +216,19 @@ impl Jobs {
         budget: &mut Budget,
         held: u64,
         status: Option<&BuildStatus>,
-    ) -> usize {
+    ) -> Result<usize, LowMemory> {
         let per_job = self.per_job();
         let mut jobs = self.plan(room(budget, held), status);
         while jobs > 1 && budget.try_charge(held + jobs as u64 * per_job).is_err() {
             jobs -= 1;
         }
         if jobs == 1 {
-            // One job always runs: a build holds at least that.
+            // One job always runs, unless the system hasn't the memory for
+            // it: then the build stops here rather than be killed.
+            let own = budget.reserved().saturating_sub(held);
+            if let Some(low) = too_little(self.this_zoom.max(self.last_zoom), own, sysmem::room()) {
+                return Err(low);
+            }
             let _ = budget.try_charge(held + per_job);
         }
         if jobs != self.current {
@@ -201,7 +241,7 @@ impl Jobs {
                 status.set_jobs(jobs, self.configured, &self.reason);
             }
         }
-        jobs
+        Ok(jobs)
     }
 }
 
@@ -226,6 +266,25 @@ mod tests {
         assert_eq!(jobs, 8);
         assert!(reason.starts_with("8 jobs: 410 MB"), "{reason}");
         assert_eq!(decide(8, 500 << 20, room(10)).0, 1, "never fewer than one");
+    }
+
+    #[test]
+    fn a_job_the_system_cant_hold_stops_the_build() {
+        let system = |mb: u64| {
+            Some(sysmem::SystemRoom {
+                bytes: mb << 20,
+                source: sysmem::RoomSource::Cgroup,
+            })
+        };
+        assert!(too_little(10 << 20, 0, system(100)).is_none());
+        assert!(too_little(10 << 20, 0, None).is_none(), "unknown: go on");
+        assert!(too_little(0, 0, system(0)).is_none(), "unmeasured: go on");
+        let low = too_little(10 << 20, 2 << 20, system(5)).unwrap();
+        assert_eq!(low.available, 7 << 20);
+        assert_eq!(
+            low.to_string(),
+            "stopped before running out of memory: one tile needs about 10.0 MB, and cgroup leaves 7.0 MB"
+        );
     }
 
     #[test]

@@ -388,6 +388,16 @@ pub struct Metrics {
     pub memory_build_estimate_bytes: Family<Gauge>,
     /// Tiles a build cuts (or renders) at once now.
     pub memory_build_jobs: Family<Gauge>,
+    /// Builds of the source's current definition that didn't finish.
+    pub memory_build_crashes: Family<Gauge>,
+    /// 1 while the source's pre-build is disabled after repeated crashes.
+    pub memory_prebuild_disabled: Family<Gauge>,
+    /// Finished units a build skipped because it resumed a work file.
+    pub memory_build_resumed_units: Family<Counter>,
+    /// Tile jobs that panicked, by source and what was done about it.
+    pub memory_tile_panics: Family<Counter>,
+    /// Tile requests that panicked and were answered 500.
+    pub tile_request_panics: Family<Counter>,
     /// Render time of tiles drawn on request or by updates, by zoom only
     /// (sources stay in `tilefeed_tile_render_duration_seconds`).
     pub tile_render_zoom_duration: Family<Histogram>,
@@ -629,6 +639,36 @@ impl Metrics {
                 &["source"],
                 Gauge::default,
             ),
+            memory_build_crashes: Family::new(
+                "tilefeed_memory_build_crashes",
+                "Builds of the source's current definition that did not finish (the process died or ran out of memory), since its last finished build or reset.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_prebuild_disabled: Family::new(
+                "tilefeed_memory_prebuild_disabled",
+                "1 while the source's pre-build is disabled after repeated crashes and its tiles render on demand only.",
+                &["source"],
+                Gauge::default,
+            ),
+            memory_build_resumed_units: Family::new(
+                "tilefeed_memory_build_resumed_units_total",
+                "Zooms, chunks and tiles a build did not redo because a work file left by an earlier attempt had them, by source.",
+                &["source"],
+                Counter::default,
+            ),
+            memory_tile_panics: Family::new(
+                "tilefeed_memory_tile_panics_total",
+                "Tile jobs that panicked, by source and outcome (retried, per_tile, skipped).",
+                &["source", "outcome"],
+                Counter::default,
+            ),
+            tile_request_panics: Family::new(
+                "tilefeed_tile_request_panics_total",
+                "Tile requests that panicked and were answered 500.",
+                &[],
+                Counter::default,
+            ),
             tile_render_zoom_duration: Family::new(
                 "tilefeed_tile_render_zoom_duration_seconds",
                 "Time spent rendering one tile from PostGIS (on request or for an update), by zoom.",
@@ -815,6 +855,10 @@ impl Metrics {
         self.memory_build_switches.forget_source(source);
         self.memory_build_estimate_bytes.forget_source(source);
         self.memory_build_jobs.forget_source(source);
+        self.memory_build_crashes.forget_source(source);
+        self.memory_prebuild_disabled.forget_source(source);
+        self.memory_build_resumed_units.forget_source(source);
+        self.memory_tile_panics.forget_source(source);
         self.memory_build_peak_bytes.forget_source(source);
         self.memory_build_tiles.forget_source(source);
         self.memory_features_dropped.forget_source(source);
@@ -867,6 +911,11 @@ impl Metrics {
         self.memory_build_switches.encode(&mut out);
         self.memory_build_estimate_bytes.encode(&mut out);
         self.memory_build_jobs.encode(&mut out);
+        self.memory_build_crashes.encode(&mut out);
+        self.memory_prebuild_disabled.encode(&mut out);
+        self.memory_build_resumed_units.encode(&mut out);
+        self.memory_tile_panics.encode(&mut out);
+        self.tile_request_panics.encode(&mut out);
         self.memory_build_peak_bytes.encode(&mut out);
         self.memory_build_tiles.encode(&mut out);
         self.memory_features_dropped.encode(&mut out);

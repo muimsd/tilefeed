@@ -175,6 +175,7 @@ async fn main() -> Result<()> {
             // Commands that need the full config
             let app_config = Arc::new(config::load_config(&cli.config)?);
             memory::budget::configure(&app_config.memory);
+            memory::crash::configure(&app_config.memory);
             let publisher =
                 storage::StoragePublisher::from_config(&app_config.publish)?.map(Arc::new);
 
@@ -225,7 +226,12 @@ async fn main() -> Result<()> {
             match cli.command {
                 Commands::Generate => {
                     let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                    generate_all_sources(&app_config, &reader, &event_tx, true).await?;
+                    if or_shutdown(generate_all_sources(&app_config, &reader, &event_tx, true))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
                     publish_after_generate(&app_config, publisher.as_deref()).await?;
                     info!("Tile generation complete");
                 }
@@ -237,7 +243,12 @@ async fn main() -> Result<()> {
                         info!("Skipping generation, watching existing MBTiles for updates...");
                     } else {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
-                        generate_all_sources(&app_config, &reader, &event_tx, true).await?;
+                        if or_shutdown(generate_all_sources(&app_config, &reader, &event_tx, true))
+                            .await?
+                            .is_none()
+                        {
+                            return Ok(());
+                        }
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting incremental watcher...");
                     }
@@ -249,7 +260,12 @@ async fn main() -> Result<()> {
                     } else if !app_config.sources.is_empty() {
                         let reader = postgis::PostgisReader::connect(&app_config.database).await?;
                         // Pre-builds run in the background once serving.
-                        generate_all_sources(&app_config, &reader, &event_tx, false).await?;
+                        if or_shutdown(generate_all_sources(&app_config, &reader, &event_tx, false))
+                            .await?
+                            .is_none()
+                        {
+                            return Ok(());
+                        }
                         publish_after_generate(&app_config, publisher.as_deref()).await?;
                         info!("Tile generation complete, starting server and watcher...");
                     }
@@ -271,6 +287,61 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Run `work` (a startup generation) unless tilefeed is asked to stop
+/// first: then its builds are stopped, recorded as interrupted rather than
+/// crashed, their work files kept for the next start to resume. `None`
+/// when stopped.
+async fn or_shutdown<T>(work: impl std::future::Future<Output = Result<T>>) -> Result<Option<T>> {
+    tokio::select! {
+        result = work => result.map(Some),
+        _ = shutdown_signal() => {
+            memory::crash::stop_all();
+            info!("Stopped during generation");
+            Ok(None)
+        }
+    }
+}
+
+/// MBTiles a crash left open (their WAL still beside them) are checked
+/// before they are served: SQLite replays the WAL as it opens them, then
+/// `PRAGMA quick_check` and the metadata. One that fails is generated
+/// again (an on-demand source's prepared afresh).
+async fn check_left_open(
+    config: &config::AppConfig,
+    reader: &postgis::PostgisReader,
+) -> Result<()> {
+    for source in &config.sources {
+        let path = source.mbtiles_path.as_str();
+        if !mbtiles::MbtilesStore::left_open(path) {
+            continue;
+        }
+        let checked = mbtiles::MbtilesStore::open(path).and_then(|s| s.check_integrity());
+        match checked {
+            Ok(()) => info!(
+                "Source '{}': {} was not closed cleanly; checked, it is sound",
+                source.name, path
+            ),
+            Err(e) => {
+                warn!(
+                    "Source '{}': {} was left damaged ({:#}); generating it again",
+                    source.name, path, e
+                );
+                mbtiles::MbtilesStore::remove_files(path);
+                let own = generation_reader(config, source)?;
+                generator::generate_source(
+                    source,
+                    own.as_ref().unwrap_or(reader),
+                    config.tippecanoe_bin.as_deref(),
+                    config.ogr2ogr_bin.as_deref(),
+                )
+                .await
+                .with_context(|| format!("Regenerating source '{}'", source.name))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -474,6 +545,7 @@ async fn watch_updates(
     }
     // Nothing renders on demand here; the reader is only a placeholder.
     let reader = postgis::PostgisReader::lazy(&config.database)?;
+    check_left_open(&config, &reader).await?;
     let registry = open_registry(&config, &pools, &reader)?;
 
     info!(
@@ -505,6 +577,7 @@ async fn watch_updates(
             file_watch_stopped(result)?;
         }
         _ = shutdown_signal() => {
+            memory::crash::stop_all();
             listener_task.abort();
             let _ = listener_task.await;
             info!("Incremental watcher shut down");
@@ -533,6 +606,7 @@ async fn serve_and_watch(
     // even while PostgreSQL is unreachable, and rendering starts once it is.
     // Renders of sources on `[database]` use this pool of their own.
     let render_reader = postgis::PostgisReader::lazy(&config.database)?;
+    check_left_open(&config, &render_reader).await?;
     let registry = open_registry(&config, &pools, &render_reader)?;
     if prebuild {
         // Into the stores just prepared; their tiles render on demand meanwhile.
@@ -621,6 +695,8 @@ async fn serve_and_watch(
             file_watch_stopped(result)?;
         }
         _ = shutdown_signal() => {
+            // Pre-builds stop and keep their work files for the next start.
+            memory::crash::stop_all();
             listener_task.abort();
             server_task.abort();
             admin_task.abort();

@@ -400,6 +400,72 @@ impl MbtilesStore {
         Ok(())
     }
 
+    /// Insert a tile unless one is stored at its place already.
+    /// Returns whether it was inserted.
+    pub fn put_tile_if_absent(&self, z: u8, x: u32, y: u32, data: &[u8]) -> Result<bool> {
+        let tms_y = (1u32 << z) - 1 - y;
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
+            params![z as i32, x as i32, tms_y as i32, data],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The connection, for tables of tilefeed's own next to the tiles (a
+    /// build's progress).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// SQLite's `quick_check` and the MBTiles basics: a `metadata` table
+    /// with at least one row. Errors say what is wrong.
+    pub fn check_integrity(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA quick_check")?;
+        let problems: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if problems != ["ok"] {
+            bail!(
+                "quick_check: {}",
+                problems.into_iter().take(3).collect::<Vec<_>>().join("; ")
+            );
+        }
+        let metadata: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'metadata' AND type IN ('table', 'view')",
+                [],
+                |row| row.get(0),
+            )
+            .context("reading the schema")?;
+        if metadata == 0 {
+            bail!("no metadata table");
+        }
+        let rows: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM metadata", [], |row| row.get(0))?;
+        if rows == 0 {
+            bail!("no metadata");
+        }
+        Ok(())
+    }
+
+    /// Whether a process that had `path` open left without closing it: its
+    /// WAL or rollback journal is still there. (A clean close folds the WAL
+    /// into the file and removes it.)
+    pub fn left_open(path: &str) -> bool {
+        ["-wal", "-journal"]
+            .iter()
+            .any(|s| Path::new(&format!("{path}{s}")).exists())
+    }
+
+    /// Delete an MBTiles file and its WAL, shared memory and journal.
+    pub fn remove_files(path: &str) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
+
     /// Delete a tile
     pub fn delete_tile(&self, z: u8, x: u32, y: u32) -> Result<()> {
         let tms_y = (1u32 << z) - 1 - y;

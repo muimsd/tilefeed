@@ -2595,6 +2595,7 @@ async fn auto_matches_native_in_memory_by_chunks_and_tile_by_tile() {
             limit_bytes: Some(o + d * 3 / 5),
             estimate_scale: Some(0.01),
             chunk_scale: Some(0.05),
+            ..Override::default()
         },
     );
     let mut views = Vec::new();

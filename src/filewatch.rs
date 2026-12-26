@@ -231,9 +231,22 @@ pub fn spawn(
                     "Source '{}': watched files changed, regenerating",
                     source.name
                 );
+                // A pre-build of the old contents must not write them after
+                // the swap: it stops now, and the new contents are built
+                // afresh once swapped in.
+                let prebuilds = source.prebuild_max_zoom().is_some();
+                if prebuilds {
+                    if let Some(build) = live.build_status() {
+                        build.cancel();
+                    }
+                }
                 let started = std::time::Instant::now();
                 let result = regenerate(&config, reader, source, store).await;
                 crate::generator::record_generation(&source.name, started, &result);
+                if prebuilds {
+                    // After a failure too: the data changed either way.
+                    crate::memory::spawn_prebuild_with(&live, true);
+                }
                 match result {
                     Ok(()) => {
                         watch.succeeded();
