@@ -224,7 +224,13 @@ mod tests {
         assert!(!Arc::ptr_eq(&plain, &timed));
         assert!(!Arc::ptr_eq(&named, &timed));
         // Without a password (trust authentication), as JIT is the point.
-        let trusted = || db("carol", "");
+        let trusted = || -> DatabaseConfig {
+            serde_json::from_value(serde_json::json!({
+                "host": "127.0.0.1", "port": 1, "user": "carol", "dbname": "tenant",
+                "sslmode": "disable",
+            }))
+            .unwrap()
+        };
         let off = pools.get(&trusted()).unwrap();
         let kept = pools
             .get(&DatabaseConfig {
