@@ -35,6 +35,7 @@ pub struct PoolKey {
     sslrootcert: Option<String>,
     statement_timeout_ms: Option<u64>,
     application_name: Option<String>,
+    jit: bool,
     /// SHA-256 of the password: a changed password is a new pool, and the
     /// key holds no copy of it.
     password: [u8; 32],
@@ -51,6 +52,7 @@ impl PoolKey {
             sslrootcert: db.sslrootcert.clone(),
             statement_timeout_ms: db.statement_timeout_ms,
             application_name: db.application_name.clone(),
+            jit: db.jit,
             password: Sha256::digest(db.password.as_bytes()).into(),
         }
     }
@@ -177,6 +179,7 @@ mod tests {
             sslrootcert: None,
             statement_timeout_ms: None,
             application_name: None,
+            jit: false,
         }
     }
 
@@ -217,9 +220,16 @@ mod tests {
                 ..db("alice", "pw")
             })
             .unwrap();
+        let jit = pools
+            .get(&DatabaseConfig {
+                jit: true,
+                ..db("alice", "pw")
+            })
+            .unwrap();
         assert!(!Arc::ptr_eq(&plain, &named));
         assert!(!Arc::ptr_eq(&plain, &timed));
         assert!(!Arc::ptr_eq(&named, &timed));
+        assert!(!Arc::ptr_eq(&plain, &jit), "JIT kept is another pool");
     }
 
     #[test]

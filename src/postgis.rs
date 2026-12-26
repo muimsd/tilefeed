@@ -491,7 +491,9 @@ impl PostgisReader {
         pg.connect_timeout(limits.connect_timeout);
         if config.statement_timeout_ms.is_none() {
             let ms = limits.query_timeout.as_millis() as u64;
-            pg.options(crate::config::statement_timeout_option(ms));
+            if let Some(options) = config.startup_options(Some(ms)) {
+                pg.options(options);
+            }
         }
         let manager = Manager::from_config(
             pg,

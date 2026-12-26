@@ -2029,6 +2029,7 @@ mod tests {
             sslrootcert: None,
             statement_timeout_ms: None,
             application_name: None,
+            jit: false,
         };
         (source, PostgisReader::lazy(&db).unwrap())
     }

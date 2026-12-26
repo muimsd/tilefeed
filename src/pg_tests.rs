@@ -8169,3 +8169,91 @@ table = "t"
         .get(0);
     assert_eq!(left, 0, "the role is left");
 }
+
+/// Every tilefeed connection runs with JIT off (tile queries are short,
+/// and compiling them took most of a zoom-0 tile's time): the main pool,
+/// a source pool (with its statement timeout too), and the LISTEN
+/// connection, which connects with the same `pg_config`. `jit = true`
+/// keeps the server's setting.
+#[tokio::test]
+async fn sessions_run_with_jit_off_unless_jit_is_kept() {
+    let Some(db) = TestDb::new(
+        "it_jit",
+        "CREATE TABLE t (id int);",
+        r#"
+[[sources]]
+name = "it_jit"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 0
+
+[[sources.layers]]
+name = "t"
+schema = "it_jit"
+table = "t"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    async fn setting(client: &tokio_postgres::Client) -> (String, String) {
+        let row = client
+            .query_one(
+                "SELECT current_setting('jit'), current_setting('statement_timeout')",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+    // What the server gives a session without options.
+    let mut bare = db.config.database.pg_config();
+    bare.options("");
+    let tls = crate::pgtls::make_tls_connector(&db.config.database).unwrap();
+    let (client, connection) = bare.connect(tls.clone()).await.unwrap();
+    tokio::spawn(connection);
+    let (server_jit, _) = setting(&client).await;
+
+    let main = db.reader().await;
+    assert_eq!(
+        setting(&main.client().await.unwrap()).await.0,
+        "off",
+        "main pool"
+    );
+    let pools = crate::pools::Pools::new(&Default::default());
+    let source_db = crate::config::SourceDatabaseConfig::default()
+        .resolve_for_pool(&db.config.database)
+        .unwrap();
+    let pool = pools.get(&source_db).unwrap();
+    let (jit, timeout) = setting(&pool.reader.client().await.unwrap()).await;
+    assert_eq!(jit, "off", "source pool");
+    assert_ne!(timeout, "0", "and its statement timeout");
+    let (client, connection) = db
+        .config
+        .database
+        .pg_config()
+        .connect(tls.clone())
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    assert_eq!(
+        setting(&client).await.0,
+        "off",
+        "the LISTEN connection's config"
+    );
+
+    // Kept: the server's, everywhere.
+    let mut kept = db.config.database.clone();
+    kept.jit = true;
+    let main = crate::postgis::PostgisReader::connect(&kept).await.unwrap();
+    assert_eq!(setting(&main.client().await.unwrap()).await.0, server_jit);
+    let source_db = crate::config::SourceDatabaseConfig::default()
+        .resolve_for_pool(&kept)
+        .unwrap();
+    let pool = pools.get(&source_db).unwrap();
+    assert_eq!(
+        setting(&pool.reader.client().await.unwrap()).await.0,
+        server_jit
+    );
+}

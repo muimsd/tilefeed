@@ -153,7 +153,7 @@ The config defines `[[sources]]`, each producing an independent MBTiles file wit
 
 Sources are defined under `[[sources]]` with: `name`, `mbtiles_path`, `min_zoom`, `max_zoom`, `generation_backend`, `watch_files`.
 Layers within each source are defined under `[[sources.layers]]` with: `name`, `table`, `schema`, `geometry_column`, `geometry_columns`, `id_column`, `srid`, `properties`, `filter`, `simplify_tolerance`, `property_rules`, `generate_label_points`, `label_point_method`, `label_point_column`, `generate_boundary_lines`, `min_zoom`, `max_zoom` (per-layer zoom range inside the source's; derived layers inherit it; validated by `AppConfig::validate()` in `load_config`). The `name` field must match the trigger argument in `sql/setup_notify.sql`.
-Database settings live under `[database]` (`host`, `port`, `user`, `password`, `password_env` (read into `password` by `load_config`), `dbname`, `pool_size`, `sslmode`, `sslrootcert`).
+Database settings live under `[database]` (`host`, `port`, `user`, `password`, `password_env` (read into `password` by `load_config`), `dbname`, `pool_size`, `sslmode`, `sslrootcert`, `statement_timeout_ms`, `application_name`, `jit`). Every connection's startup options come from `DatabaseConfig::startup_options` (`-c jit=off` unless `jit = true`).
 Incremental settings live under `[updates]` (`debounce_ms`, `worker_concurrency`, `listen`, `file_poll_secs`).
 Publishing settings live under `[publish]` (`backend`, `destination`, `command`, `args`, `publish_on_generate`, `publish_on_update`).
 HTTP serve settings live under `[serve]` (`host`, `port`, `cors_origins`, `max_age_secs`, `preview`, `public_url`), the tile cache under `[serve.cache]` (`enabled`, `max_size_mb`, `ttl_secs`).

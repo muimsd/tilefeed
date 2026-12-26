@@ -179,8 +179,8 @@ settings, the `memory` settings that shape tiles (`bounds`, `buffer`,
 the memory encoder, or another database host, port, `dbname` or `user`
 (another role may see other rows). A change of `password`, TLS settings, `channel` or
 `max_concurrent_renders` keeps them (the tiles are still right), and reads
-nothing from the database. So does a change of `database.statement_timeout_ms`
-or `database.application_name`.
+nothing from the database. So does a change of `database.statement_timeout_ms`,
+`database.application_name` or `database.jit`.
 
 The listener starts LISTENing on a channel no other source used moments after
 the response; `GET /admin/health` lists the channels it LISTENs on.
@@ -514,8 +514,10 @@ out comes from `[database]`:
   of the pool's connections.
 - `database.application_name` names the pool's connections in
   `pg_stat_activity`; it defaults to `[database]`'s (see the
-  [configuration reference](configuration.md#database)). Sources that differ in
-  either key don't share a pool. Neither changes a source's pre-build
+  [configuration reference](configuration.md#database)). `database.jit`
+  (`true` keeps the server's JIT; by default the pool's connections run with
+  `jit = off`, see [JIT](configuration.md#jit)) defaults to `[database]`'s too.
+  Sources that differ in any of these keys don't share a pool. Neither changes a source's pre-build
   fingerprint (nor do `password`, `password_env`, `sslmode` and
   `sslrootcert`), so changing them keeps its crash journal and work file.
 - Passwords never appear in logs, errors, the admin API, metrics or TileJSON.
