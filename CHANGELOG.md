@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
 ### Added
 
 - **Sources at runtime (admin API).** With an `[admin]` section (`bind`, a TCP address or Unix socket; `cache_dir`; a bearer token in `TILEFEED_ADMIN_TOKEN`, without which `serve` won't start), `serve` takes `PUT /admin/sources/{id}` (create or replace a source from a full JSON definition), `DELETE /admin/sources/{id}`, `GET /admin/sources[/{id}]` and `GET /admin/health`. Definitions are checked exactly as config file sources are, and a refused PUT leaves the running source serving. A replace swaps atomically: requests already under way finish on the old definition, and cached tiles are dropped only when the change alters them. Ids are `[a-z0-9][a-z0-9_-]{0,63}` and files stay inside `cache_dir`. **Nothing is persisted**: after a restart, PUT the sources again. Off without `[admin]`; existing configs behave as before. See [docs/admin-api.md](docs/admin-api.md).
@@ -198,7 +200,8 @@ Initial release.
 - CI with tests on all platforms, clippy, formatting checks, and release builds
 - Local-parks example with end-to-end walkthrough
 
-[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.16.0
 [0.15.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.15.0
 [0.14.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.14.0
 [0.13.1]: https://github.com/muimsd/tilefeed/releases/tag/v0.13.1
