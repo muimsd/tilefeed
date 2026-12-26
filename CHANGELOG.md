@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`generate` with every source on its own `database` no longer connects through `[database]`.** `generate`, and `run` and `serve` when they generate, connected `[database]` first whatever the sources used, so a builder's job file whose sources each have their own `database` (with `password_env`) failed with "password authentication failed" unless `[database]` held a working password too. `[database]` is now connected only when some source is generated through it.
-- **Environment variables override nested keys.** `TILES_DATABASE__PASSWORD` and the other `TILES_<SECTION>__<KEY>` variables in the docs were never applied (only top-level keys such as `TILES_TIPPECANOE_BIN` were), so `docker compose up`, which sets the database's host and credentials that way, connected to the `config.toml` database instead. `__` now separates a section from its keys.
+- **Environment variables override nested keys.** `TILES_DATABASE__PASSWORD` and the other `TILES_<SECTION>__<KEY>` variables in the docs were never applied (only top-level keys such as `TILES_TIPPECANOE_BIN` were), so `docker compose up`, which sets the database's host and credentials that way, connected to the `config.toml` database instead. `__` now separates a section from its keys. The list keys `[serve] cors_origins`, `[webhook] urls` and `[publish] args` are comma-separated there. Variables without `__` are read as before.
 
 ## [0.17.0] - 2026-12-26
 

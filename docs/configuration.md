@@ -1,6 +1,6 @@
 # Configuration Reference
 
-tilefeed reads a TOML configuration file (default: `config.toml`). All fields can be overridden with environment variables using the `TILES_` prefix and `__` between a section and its keys (`TILES_DATABASE__PASSWORD` is `[database] password`; a top-level key is `TILES_` and its name, e.g. `TILES_TIPPECANOE_BIN`). A variable takes precedence over the file.
+tilefeed reads a TOML configuration file (default: `config.toml`). Every key outside `[[sources]]` can be overridden with an environment variable: `TILES_`, then the key, with `__` between a section and its keys (`TILES_DATABASE__PASSWORD` is `[database] password`, `TILES_SERVE__CACHE__MAX_SIZE_MB` is `[serve.cache] max_size_mb`, and a top-level key is `TILES_` and its name, e.g. `TILES_TIPPECANOE_BIN`). A variable takes precedence over the file. `TILES_` variables that name no key are ignored, except in `[memory]`, which refuses unknown keys.
 
 ## Environment Variables
 
@@ -11,6 +11,17 @@ export TILES_DATABASE__USER=myuser
 export TILES_DATABASE__PASSWORD=secret
 export TILES_DATABASE__DBNAME=geodata
 ```
+
+Values are taken as written and converted to the key's type (`"0123"` stays
+`0123` for a string key). The list keys `[serve] cors_origins`, `[webhook] urls`
+and `[publish] args` are comma-separated there, so an item can't contain a
+comma (set such a list in the file):
+
+```bash
+export TILES_SERVE__CORS_ORIGINS=https://a.example,https://b.example
+```
+
+Keys inside `[[sources]]` (and their layers) can't be set from the environment.
 
 Or keep only the password out of the file with `[database] password_env`,
 which names the variable to read it from:

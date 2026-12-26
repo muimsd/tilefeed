@@ -5429,7 +5429,7 @@ async fn generate_job(db: &TestDb, schema: &str, database: &str, own: &str) -> u
     let path = db.dir.join(format!("{schema}.toml"));
     std::fs::write(&path, toml).unwrap();
     let job = load_config(path.to_str().unwrap()).expect("job config");
-    let reader = crate::default_generation_reader(&job)
+    let reader = crate::default_generation_reader(&job, false)
         .await
         .expect("[database] reader");
     crate::generate_all_sources(&job, &reader, &create_event_bus(), true, Default::default())

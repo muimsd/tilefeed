@@ -1473,7 +1473,7 @@ pub fn load_config(path: &str) -> anyhow::Result<AppConfig> {
 }
 
 /// [`load_config`], with `env` as the environment layer.
-fn load_config_with(path: &str, env: config::Environment) -> anyhow::Result<AppConfig> {
+fn load_config_with(path: &str, env: EnvLayer) -> anyhow::Result<AppConfig> {
     let settings = config::Config::builder()
         .add_source(config::File::with_name(path))
         .add_source(env)
@@ -1487,11 +1487,59 @@ fn load_config_with(path: &str, env: config::Environment) -> anyhow::Result<AppC
 
 /// The environment layer over the config file: `TILES_` then the key, with
 /// `__` between nested keys (`TILES_DATABASE__PASSWORD` is `[database]
-/// password`, `TILES_TIPPECANOE_BIN` is `tippecanoe_bin`).
-fn environment() -> config::Environment {
-    config::Environment::with_prefix("TILES")
-        .prefix_separator("_")
-        .separator("__")
+/// password`, `TILES_TIPPECANOE_BIN` is `tippecanoe_bin`). Values are
+/// strings, never parsed (a password `0123` stays `0123`), except the
+/// [`ENV_LIST_KEYS`], which are split at commas.
+fn environment() -> EnvLayer {
+    EnvLayer(
+        config::Environment::with_prefix("TILES")
+            .prefix_separator("_")
+            .separator("__"),
+    )
+}
+
+/// The list-typed keys outside `[[sources]]`, which the environment can
+/// reach: comma-separated there (`TILES_SERVE__CORS_ORIGINS=https://a,https://b`),
+/// so an item can't contain a comma. Keys inside `[[sources]]` can't be set
+/// from the environment at all.
+const ENV_LIST_KEYS: &[&str] = &["serve.cors_origins", "webhook.urls", "publish.args"];
+
+/// [`config::Environment`], with the [`ENV_LIST_KEYS`] split into lists.
+/// (`Environment::list_separator` only works with `try_parsing`, which would
+/// turn every value that looks like a number or a boolean into one.)
+#[derive(Clone, Debug)]
+struct EnvLayer(config::Environment);
+
+impl EnvLayer {
+    #[cfg(test)]
+    fn source(self, vars: Option<config::Map<String, String>>) -> Self {
+        Self(self.0.source(vars))
+    }
+}
+
+impl config::Source for EnvLayer {
+    fn clone_into_box(&self) -> Box<dyn config::Source + Send + Sync> {
+        Box::new(self.clone())
+    }
+
+    fn collect(&self) -> Result<config::Map<String, config::Value>, config::ConfigError> {
+        let mut vars = self.0.collect()?;
+        for key in ENV_LIST_KEYS {
+            if let Some(value) = vars.get_mut(*key) {
+                let origin = value.origin().map(str::to_owned);
+                let items: Vec<config::Value> = value
+                    .clone()
+                    .into_string()?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(|item| config::Value::new(origin.as_ref(), item))
+                    .collect();
+                *value = config::Value::new(origin.as_ref(), items);
+            }
+        }
+        Ok(vars)
+    }
 }
 
 impl AppConfig {
@@ -2647,14 +2695,83 @@ mod tests {
                 ("TILES_DATABASE__PASSWORD", "from-env"),
                 ("TILES_DATABASE__PORT", "6543"),
                 ("TILES_TIPPECANOE_BIN", "/opt/tippecanoe"),
+                ("TILES_SERVE__CACHE__MAX_SIZE_MB", "64"),
+                ("TILES_UPDATES__LISTEN", "false"),
             ],
         )
         .unwrap();
+        assert_eq!(cfg.serve.cache.max_size_mb, Some(64));
+        assert!(!cfg.updates.listen_enabled());
         assert_eq!(cfg.database.password, "from-env");
         assert_eq!(cfg.database.port, 6543);
         assert_eq!(cfg.database.host, "db");
         // A top-level key with `_` in its name is still one key.
         assert_eq!(cfg.tippecanoe_bin.as_deref(), Some("/opt/tippecanoe"));
+    }
+
+    #[test]
+    fn list_keys_are_comma_separated_in_the_environment() {
+        let toml = format!(
+            "[database]\nhost = \"db\"\nport = 5432\nuser = \"u\"\ndbname = \"d\"\n\n\
+             [publish]\nbackend = \"command\"\ncommand = \"true\"\n\n{ONE_SOURCE}"
+        );
+        let cfg = load_with_env(
+            &toml,
+            &[
+                (
+                    "TILES_SERVE__CORS_ORIGINS",
+                    "https://a.example, https://b.example",
+                ),
+                ("TILES_WEBHOOK__URLS", "https://hooks.example/1"),
+                ("TILES_PUBLISH__ARGS", "--flag,value"),
+                // Strings stay strings, even when they look like numbers.
+                ("TILES_DATABASE__PASSWORD", "0123"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.serve.cors_origins,
+            Some(vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string()
+            ])
+        );
+        assert_eq!(
+            cfg.webhook.urls,
+            vec!["https://hooks.example/1".to_string()]
+        );
+        assert_eq!(
+            cfg.publish.args,
+            Some(vec!["--flag".to_string(), "value".to_string()])
+        );
+        assert_eq!(cfg.database.password, "0123");
+        // In the file a list is still a list.
+        let in_file = format!("{toml}\n[serve]\ncors_origins = \"https://a.example\"\n");
+        assert!(load_with_env(&in_file, &[]).is_err());
+    }
+
+    /// Variables without `__` are top-level keys, as they always were; ones
+    /// no key has are ignored (MapSocket's environment has these two).
+    #[test]
+    fn unknown_top_level_variables_are_ignored() {
+        let toml = format!(
+            "[database]\nhost = \"db\"\nport = 5432\nuser = \"u\"\npassword = \"p\"\n\
+             dbname = \"d\"\n\n[serve]\npublic_url = \"https://tiles.example\"\n\n{ONE_SOURCE}"
+        );
+        let cfg = load_with_env(
+            &toml,
+            &[
+                ("TILES_DOMAIN", "tiles.example.org"),
+                ("TILES_PUBLIC_URL", "https://other.example"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.database.password, "p");
+        // `public_url` is `[serve]`'s: the top-level variable doesn't reach it.
+        assert_eq!(
+            cfg.serve.public_url.as_deref(),
+            Some("https://tiles.example")
+        );
     }
 
     #[test]
