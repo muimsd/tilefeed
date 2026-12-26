@@ -98,9 +98,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - name: Install Zig
+        # From PyPI: mlugg/setup-zig's community mirrors timed out for 7
+        # minutes on a cold cache, and a tag's run always starts cold.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet "ziglang==$ZIG_VERSION"
+          ZIG_DIR=$("$RUNNER_TEMP/zig/bin/python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild@0.25.1
