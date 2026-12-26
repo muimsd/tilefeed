@@ -1,5 +1,5 @@
 PackageIdentifier: muimsd.tilefeed
-PackageVersion: 0.17.0
+PackageVersion: 0.18.0
 PackageName: tilefeed
 Publisher: muimsd
 License: MIT
@@ -15,8 +15,8 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: zip
-    InstallerUrl: https://github.com/muimsd/tilefeed/releases/download/v0.17.0/tilefeed-x86_64-pc-windows-msvc.zip
-    InstallerSha256: 468d10d6358a3b5677eb862ae9f10cca7f18ab92dbf1f4c6fa1eacf68617b55a
+    InstallerUrl: https://github.com/muimsd/tilefeed/releases/download/v0.18.0/tilefeed-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 929863f101ce4de76b3b92eb2a37a98fac6af8fa3309584fbb58deae4dffc9a5
     NestedInstallerType: portable
     NestedInstallerFiles:
       - RelativeFilePath: tilefeed.exe
