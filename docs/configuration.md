@@ -285,7 +285,7 @@ after it. Sources added through the admin API while nothing listened catch up
 too. So does the first connection, when an attempt before it failed. When none
 did, an on-demand source that rendered tiles before it drops those, from the
 render cache and the tile cache, since nothing listened while they were drawn,
-and a render still running then doesn't store its tile; it sends SSE clients and
+and a render still running then doesn't store its tile (a request after it renders afresh rather than share it); it sends SSE clients and
 webhooks an `update_complete` without `areas` if it rendered anything. Only
 those: tiles it didn't render (an earlier run's, under `serve --skip-generate`)
 stay, and nothing else catches up. Past 10,000 such tiles, the source catches up

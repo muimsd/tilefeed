@@ -1649,6 +1649,9 @@ async fn regenerate(
     m.catchup_regenerating.with(&[name]).set(1);
     let mut held = Held::new(catchup.held_limit());
     let mut open = true;
+    // First-LISTEN results for an on-demand successor, merged as the
+    // worker merges a batch's: handled once the regeneration ends.
+    let mut heard: Option<Heard> = None;
     let ended = {
         let generation = generate_scratch(shared, &source.config, &scratch, &lock);
         tokio::pin!(generation);
@@ -1667,9 +1670,14 @@ async fn regenerate(
                         catchup.reconnected(&source);
                         held.again = true;
                     }
-                    // For an on-demand definition this one replaced: a
-                    // regenerated source has no renders to drop.
-                    Some(Job::Heard(_)) => {}
+                    // For an on-demand definition that replaced this one:
+                    // kept for it (its catch-up or event must not be lost).
+                    Some(Job::Heard(told)) => {
+                        heard = Some(match heard.take() {
+                            Some(earlier) => Heard::merge(earlier, told),
+                            None => told,
+                        });
+                    }
                     // Removed: finish, and swap nothing in.
                     None => open = false,
                 },
@@ -1712,6 +1720,9 @@ async fn regenerate(
         crate::filewatch::remove_scratch(&source.config, &scratch, false);
         drop(turn);
         if current.is_some() {
+            if let Some(told) = heard {
+                hear(shared, registry, name, told, catchup).await;
+            }
             catchup.backlog.extend(held.events);
             if held.overflowed || held.again {
                 start_catch_up(shared, registry, name, catchup, false).await;
@@ -1795,6 +1806,11 @@ async fn regenerate(
             catchup.failed(&source, CatchupKind::Regenerate, &e);
             crate::generator::record_generation(name, started, &Err(e));
         }
+    }
+    // Only an on-demand definition is told; should one have replaced this
+    // one since, it is handled as in the worker.
+    if let Some(told) = heard {
+        hear(shared, registry, name, told, catchup).await;
     }
 }
 
@@ -3501,6 +3517,62 @@ mod tests {
             "a read from before the let-go rows still covers it"
         );
         assert_eq!(base.store.lock().await.catch_up_writes(), 1);
+    }
+
+    /// A first-LISTEN result for an on-demand definition that replaced a
+    /// regenerating one reaches the successor once the regeneration ends: a
+    /// `Failed` still starts its catch-up.
+    #[tokio::test]
+    async fn a_heard_during_a_regeneration_reaches_the_successor() {
+        let base = crate::registry::tests::test_source("rg_heard", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let shared = offline_shared(UpdateOutputs::default());
+        let mut catchup = Catchup {
+            requested: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn = shared.regenerations.clone().acquire_owned().await.unwrap();
+        let gate = test::hold_next_generation_start("rg_heard");
+        test::fake_next_generation("rg_heard");
+        let successor = Arc::new(crate::registry::tests::on_demand_test_source(
+            "rg_heard",
+            "c",
+            &["parks"],
+        ));
+        successor
+            .store
+            .lock()
+            .await
+            .put_tile(5, 1, 1, b"rendered before LISTEN")
+            .unwrap();
+        let replaced = async {
+            gate.started.notified().await;
+            registry.insert(successor.clone());
+            let failed = Heard::Failed(anyhow::anyhow!("more than 10000 tiles were rendered"));
+            tx.send(Job::Heard(failed)).unwrap();
+            // Taken in by the regeneration before it goes on
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gate.go.notify_one();
+        };
+        let mut widening = None;
+        let regeneration = regenerate(
+            &shared,
+            &registry,
+            "rg_heard",
+            &mut catchup,
+            &mut rx,
+            &mut widening,
+            turn,
+        );
+        tokio::join!(regeneration, replaced);
+        assert_eq!(
+            tile(&successor).await,
+            None,
+            "the successor didn't catch up"
+        );
+        successor.retire();
     }
 
     /// A catch-up started again (a retry, held updates given up on, a
