@@ -139,6 +139,7 @@ fn build_router(config: &AppConfig, state: AppState) -> Result<Router> {
         .route("/{source_json}", get(serve_tilejson))
         .route("/", get(serve_preview))
         .route("/health", get(health_check))
+        .route("/status", get(serve_status))
         .route("/events", get(sse_handler))
         .layer(cors)
         // A panic answering one request answers it 500, and only it.
@@ -639,6 +640,28 @@ const PREVIEW_HTML: &str = include_str!("preview.html");
 
 async fn health_check() -> &'static str {
     "ok"
+}
+
+/// `GET /status`: each config source's update status (see
+/// [`crate::status`]), `{"sources": [{"id": …, "status": {…}}]}`. Only the
+/// config file's sources, as on the preview page: the names of sources added
+/// through the admin API may identify tenants, and the admin API shows theirs.
+async fn serve_status(State(state): State<AppState>) -> Response {
+    if !state.config.serve.status_enabled() {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    let sources: Vec<serde_json::Value> = state
+        .registry
+        .list()
+        .iter()
+        .filter(|s| s.origin == Origin::Config)
+        .map(|s| serde_json::json!({ "id": s.name(), "status": s.status.view() }))
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        axum::Json(serde_json::json!({ "sources": sources })),
+    )
+        .into_response()
 }
 
 /// `GET /events[?bbox=w,s,e,n][&zoom=z][&source=a,b][&since=id]`.
@@ -1316,12 +1339,68 @@ mod tests {
 
     #[test]
     fn test_metrics_path_colliding_with_builtin_is_rejected() {
-        let mut config = make_test_config();
-        config.metrics.path = Some("/health".to_string());
+        for path in ["/health", "/status"] {
+            let mut config = make_test_config();
+            config.metrics.path = Some(path.to_string());
 
-        let err = try_make_app_with_events(config, HashMap::new(), None)
-            .expect_err("a colliding metrics path must be reported, not panic inside axum");
-        assert!(err.to_string().contains("collides"));
+            let err = try_make_app_with_events(config, HashMap::new(), None)
+                .expect_err("a colliding metrics path must be reported, not panic inside axum");
+            assert!(err.to_string().contains("collides"), "{path}");
+        }
+    }
+
+    /// `GET /status` shows each config source's status, and nothing of the
+    /// admin API's sources; `[serve] status = false` turns it off.
+    #[tokio::test]
+    async fn test_status_shows_config_sources_only() {
+        let config = Arc::new(make_test_config());
+        let registry = registry_for(&config, HashMap::new());
+        registry.insert(Arc::new(crate::registry::tests::test_source(
+            "tenant_a",
+            "tile_update",
+            &["parks"],
+        )));
+        let config_source = registry.get("test_source").unwrap();
+        config_source.status.updated(5);
+        let waiting = config_source.status.heard();
+        registry.get("tenant_a").unwrap().status.updated(1);
+        let state = app_state(&config, registry.clone(), None, None, None).unwrap();
+        let app = build_router(&config, state).unwrap();
+
+        let response = send_request(app.clone(), get("/status")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sources = body["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1, "{body}");
+        assert_eq!(sources[0]["id"], "test_source");
+        let status = &sources[0]["status"];
+        assert_eq!(status["state"], "updating");
+        assert_eq!(status["pending_updates"], 1);
+        assert_eq!(status["last_update_tiles"], 5);
+        assert!(status["last_change_at"].is_string());
+        assert_eq!(
+            status.as_object().unwrap().len(),
+            7,
+            "only the status fields: {status}"
+        );
+        drop(waiting);
+
+        let mut off = make_test_config();
+        off.serve.status = Some(false);
+        let off = Arc::new(off);
+        let state = app_state(&off, registry, None, None, None).unwrap();
+        let app = build_router(&off, state).unwrap();
+        assert_eq!(
+            send_request(app, get("/status")).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]

@@ -14,14 +14,30 @@ use crate::mbtiles::MbtilesStore;
 use crate::metrics::metrics;
 use crate::postgis::{Bounds, PostgisReader};
 use crate::registry::{LiveSource, Origin, Registry};
+use crate::status::{Generated, Pending};
 use crate::storage::StoragePublisher;
 use crate::tiles::{tile_ranges_for_bounds, tiles_for_bounds, TileCoord, TileRange};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct UpdateEvent {
     layer_name: String,
     feature_id: i64,
     old_bounds: Option<Bounds>,
+    /// Counts the notification in its source's `pending_updates` until it
+    /// is drawn or let go (see [`crate::status`]).
+    pending: Pending,
+}
+
+impl UpdateEvent {
+    /// This event for a source it is routed to, counted there as `pending`.
+    fn counted(&self, pending: Pending) -> Self {
+        Self {
+            layer_name: self.layer_name.clone(),
+            feature_id: self.feature_id,
+            old_bounds: self.old_bounds,
+            pending,
+        }
+    }
 }
 
 /// Where an applied update is reported: publishing, webhooks/SSE, tile cache.
@@ -369,7 +385,8 @@ impl Workers {
         }
         metrics().notifications.with(&["routed"]).inc();
         for source in sources {
-            self.send(registry, source.name(), Job::Update(event.clone()));
+            let event = event.counted(source.status.heard());
+            self.send(registry, source.name(), Job::Update(event));
         }
     }
 
@@ -470,18 +487,25 @@ struct LowZooms {
     /// however many follow, so a steady stream of edits still lands.
     due: Option<Instant>,
     failures: u32,
+    /// The notifications whose changes these are, pending until they are
+    /// applied (or given up on).
+    pending: Pending,
 }
 
 impl LowZooms {
+    /// Hold back `areas`, the low-zoom changes of the notifications that
+    /// `pending` counts (from the batch `layers`).
     fn add(
         &mut self,
         areas: Vec<crate::events::ChangedArea>,
         layers: &[UpdateEvent],
         wait: Duration,
+        pending: Pending,
     ) {
         if areas.is_empty() {
             return;
         }
+        self.pending.absorb(pending);
         self.areas.extend(areas);
         self.layers
             .extend(layers.iter().map(|e| e.layer_name.clone()));
@@ -542,8 +566,12 @@ async fn flush_low_zooms(
         .with(&[name])
         .observe_since(started);
     match result {
-        Ok(()) => {
+        Ok(tiles) => {
             metrics().low_zoom_flushes.with(&[name]).inc();
+            if let Some(tiles) = tiles {
+                source.status.updated(tiles);
+            }
+            // Their notifications stop counting now.
             *low = LowZooms::default();
         }
         Err(e) => {
@@ -706,6 +734,9 @@ async fn source_worker_with(
             return;
         }
         settle(&shared, &registry, &name, &mut catchup).await;
+        if let Some(source) = registry.get(&name) {
+            source.status.set_catching_up(catchup.owes());
+        }
         let mut held = false;
         let jobs = if retry.is_empty() && catchup.backlog.is_empty() {
             // Wait for a notification, for the low zooms to come due, or for
@@ -785,9 +816,18 @@ async fn source_worker_with(
             }
         };
         match result {
-            Ok(deferred) => {
+            Ok(applied) => {
                 failures = 0;
-                low.add(deferred, &events, low_wait);
+                if let Some(tiles) = applied.tiles {
+                    source.status.updated(tiles);
+                }
+                // Pending until their low zooms are flushed; the rest stop
+                // counting as the batch goes.
+                let mut deferred = Pending::default();
+                for &i in &applied.deferred_events {
+                    deferred.absorb(std::mem::take(&mut events[i].pending));
+                }
+                low.add(applied.deferred, &events, low_wait, deferred);
             }
             Err(e) => {
                 metrics().update_errors.with(&[&name]).inc();
@@ -816,8 +856,12 @@ async fn source_worker_with(
                     tokio::time::sleep(wait).await;
                 } else if held {
                     // Changes the regenerated file doesn't have: a catch-up
-                    // reads them from the database instead.
+                    // reads them from the database instead, and they wait
+                    // for it.
                     failures = 0;
+                    for event in &mut events {
+                        catchup.owed.absorb(std::mem::take(&mut event.pending));
+                    }
                     error!(
                         "Failed to apply {} update(s) held while source '{}' regenerated; \
                          catching it up again for them: {:#}",
@@ -867,9 +911,18 @@ async fn apply_before_shutdown(
         let Some(source) = registry.get(name) else {
             return;
         };
-        let events = catchup.backlog_chunk();
+        let mut events = catchup.backlog_chunk();
         match apply_batch(shared, &source, &events).await {
-            Ok(deferred) => low.add(deferred, &events, wait),
+            Ok(applied) => {
+                if let Some(tiles) = applied.tiles {
+                    source.status.updated(tiles);
+                }
+                let mut deferred = Pending::default();
+                for &i in &applied.deferred_events {
+                    deferred.absorb(std::mem::take(&mut events[i].pending));
+                }
+                low.add(applied.deferred, &events, wait, deferred);
+            }
             Err(e) => {
                 error!(
                     "Source '{}': applying held updates before shutting down failed, {} left \
@@ -1009,18 +1062,22 @@ fn mark_pending(source: &LiveSource, catchup: &mut Catchup) {
 /// (count it, publish the file with every held update in it, send the
 /// event), and remove its [`pending_marker`].
 async fn settle(shared: &WorkerShared, registry: &Registry, name: &str, catchup: &mut Catchup) {
-    if catchup.owes() || (catchup.done.is_none() && !catchup.marked) {
+    if catchup.owes() {
         return;
     }
-    let source = registry.get(name);
-    if let (Some(done), Some(source)) = (catchup.done.take(), &source) {
-        caught_up(shared, source, done.kind, done.tiles, done.started).await;
-    }
-    if std::mem::take(&mut catchup.marked) {
-        if let Some(source) = &source {
-            clear_pending_catchup(&source.config);
+    if catchup.done.is_some() || catchup.marked {
+        let source = registry.get(name);
+        if let (Some(done), Some(source)) = (catchup.done.take(), &source) {
+            caught_up(shared, source, done.kind, done.tiles, done.started).await;
+        }
+        if std::mem::take(&mut catchup.marked) {
+            if let Some(source) = &source {
+                clear_pending_catchup(&source.config);
+            }
         }
     }
+    // What it let go is in the source now.
+    catchup.owed = Pending::default();
 }
 
 /// A source's catch-up after the listener reconnected. It runs in the
@@ -1063,6 +1120,10 @@ struct Catchup {
     done: Option<Done>,
     /// The one widening of an on-demand source's `bounds` running.
     widening: Option<tokio::task::JoinHandle<()>>,
+    /// Notifications the catch-up let go (held past its limit, or given up
+    /// on after a regeneration) for a later step to read from the database:
+    /// pending until it owes nothing more ([`settle`]).
+    owed: Pending,
 }
 
 /// A step of a catch-up that finished, for [`settle`] to tell.
@@ -1264,11 +1325,16 @@ async fn start_catch_up(
 /// Updates that arrived while a source regenerated, each row and old place
 /// once (each old place has to be redrawn): applying an update reads the
 /// row as it is then, so one application stands for every notification of
-/// it. At most `limit` of them; past it they are let go.
+/// it, and its `pending` counts them all. At most `limit` of them; past it
+/// they are let go.
 struct Held {
     limit: usize,
     events: Vec<UpdateEvent>,
-    seen: std::collections::HashSet<(String, i64, Option<[u64; 4]>)>,
+    /// Where each held update is in `events`.
+    seen: HashMap<(String, i64, Option<[u64; 4]>), usize>,
+    /// The notifications let go past the limit, for the catch-up that
+    /// reads them from the database.
+    let_go: Pending,
     /// Notifications received, duplicates included.
     arrived: usize,
     /// More than `limit` distinct ones: let go, regenerate again.
@@ -1283,33 +1349,40 @@ impl Held {
             limit,
             events: Vec::new(),
             seen: Default::default(),
+            let_go: Pending::default(),
             arrived: 0,
             overflowed: false,
             again: false,
         }
     }
 
-    fn add(&mut self, event: UpdateEvent) {
+    fn add(&mut self, mut event: UpdateEvent) {
         self.arrived += 1;
         if self.overflowed {
+            self.let_go.absorb(std::mem::take(&mut event.pending));
             return;
         }
         let old = event
             .old_bounds
             .as_ref()
             .map(|b| [b.min_lon, b.min_lat, b.max_lon, b.max_lat].map(f64::to_bits));
-        if !self
-            .seen
-            .insert((event.layer_name.clone(), event.feature_id, old))
-        {
+        let key = (event.layer_name.clone(), event.feature_id, old);
+        if let Some(&at) = self.seen.get(&key) {
+            self.events[at]
+                .pending
+                .absorb(std::mem::take(&mut event.pending));
             return;
         }
         if self.events.len() >= self.limit {
             self.overflowed = true;
-            self.events = Vec::new();
+            for mut held in std::mem::take(&mut self.events) {
+                self.let_go.absorb(std::mem::take(&mut held.pending));
+            }
+            self.let_go.absorb(std::mem::take(&mut event.pending));
             self.seen = Default::default();
             return;
         }
+        self.seen.insert(key, self.events.len());
         self.events.push(event);
     }
 }
@@ -1377,6 +1450,7 @@ async fn regenerate(
         name
     );
     m.catchup_regenerating.with(&[name]).set(1);
+    source.status.set_catching_up(true);
     let mut held = Held::new(catchup.held_limit());
     let mut open = true;
     let ended = {
@@ -1412,6 +1486,9 @@ async fn regenerate(
     };
     m.catchup_regenerating.with(&[name]).set(0);
     m.catchup_held_updates.with(&[name]).set(0);
+    // Let go for the next regeneration to read; dropped with the worker if
+    // the source went.
+    catchup.owed.absorb(std::mem::take(&mut held.let_go));
     if held.overflowed {
         // Their rows changed before now, maybe after a watched file's
         // regeneration started reading.
@@ -1471,6 +1548,10 @@ async fn regenerate(
     match swapped {
         Ok(Swap::Done) => {
             crate::generator::record_generation(name, started, &Ok(()));
+            source.status.generated(Generated {
+                at: std::time::SystemTime::now(),
+                duration: started.elapsed(),
+            });
             catchup.failures = 0;
             if let Some(cache) = &shared.outputs.cache {
                 cache.clear_source(name);
@@ -1647,6 +1728,8 @@ async fn drop_rendered(
     }
     let deleted = deleted?;
     metrics().tiles_deleted.with(&[name]).add(deleted as u64);
+    // Its rendered tiles were dropped: an on-demand source's update.
+    source.status.updated(deleted);
     if source.config.prebuild_max_zoom().is_some() {
         crate::memory::spawn_prebuild(source);
     }
@@ -1812,6 +1895,7 @@ async fn redraw_page(
     let Some(last) = page.last().copied() else {
         let redraw = catchup.redraw.take().expect("a redraw");
         catchup.failures = 0;
+        source.status.updated(redraw.tiles);
         info!(
             "Source '{}': redrew {} stored tile(s) after the reconnect in {:.1}s",
             name,
@@ -1994,13 +2078,24 @@ fn whole_source_changed(source: &LiveSource, tiles: usize) -> crate::events::Til
     )
 }
 
-/// Apply `events` to `source` once, with its metrics. Returns the changes
-/// held back for the low-zoom flush.
+/// What applying a batch did.
+#[derive(Debug, Default)]
+struct Applied {
+    /// The changes held back for the low-zoom flush.
+    deferred: Vec<crate::events::ChangedArea>,
+    /// The batch's events some of whose changes are in `deferred`.
+    deferred_events: Vec<usize>,
+    /// The tiles brought up to date now; `None` when every change was held
+    /// back.
+    tiles: Option<usize>,
+}
+
+/// Apply `events` to `source` once, with its metrics.
 async fn apply_batch(
     shared: &WorkerShared,
     source: &LiveSource,
     events: &[UpdateEvent],
-) -> Result<Vec<crate::events::ChangedArea>> {
+) -> Result<Applied> {
     let name = source.name();
     info!(
         "Processing batch of {} notification(s) for source '{}'",
@@ -2058,6 +2153,7 @@ fn parse_notification(payload: &str) -> Result<UpdateEvent> {
             layer_name,
             feature_id,
             old_bounds,
+            pending: Pending::default(),
         });
     }
 
@@ -2070,6 +2166,7 @@ fn parse_notification(payload: &str) -> Result<UpdateEvent> {
         layer_name: parts[0].to_string(),
         feature_id: parts[1].parse()?,
         old_bounds: None,
+        pending: Pending::default(),
     })
 }
 
@@ -2091,8 +2188,9 @@ async fn update_source(
     events: &[&UpdateEvent],
     build: Option<&crate::memory::status::BuildStatus>,
     defer_low: Option<u8>,
-) -> Result<Vec<crate::events::ChangedArea>> {
+) -> Result<Applied> {
     let mut areas: Vec<crate::events::ChangedArea> = Vec::new();
+    let mut deferred_events = Vec::new();
 
     // Current bounds of every changed feature, one query per layer: a batch
     // of hundreds of rows would otherwise be hundreds of round trips.
@@ -2113,13 +2211,14 @@ async fn update_source(
         current.insert(layer_name, reader.get_feature_bounds(layer, &ids).await?);
     }
 
-    for event in events {
+    for (i, event) in events.iter().enumerate() {
         let layer = match source.find_layer(&event.layer_name) {
             Some(l) => l,
             None => continue,
         };
 
         let (min_zoom, max_zoom) = source.layer_zoom_range(layer);
+        let before = areas.len();
         if let Some(bounds) = current
             .get(event.layer_name.as_str())
             .and_then(|b| b.get(&event.feature_id))
@@ -2130,6 +2229,10 @@ async fn update_source(
             areas.push(crate::events::ChangedArea::new(
                 old_bounds, min_zoom, max_zoom,
             ));
+        }
+        // `split_low_zooms` holds back an area reaching `defer_low`.
+        if areas.len() > before && defer_low.is_some_and(|low| min_zoom <= low) {
+            deferred_events.push(i);
         }
     }
 
@@ -2143,11 +2246,15 @@ async fn update_source(
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
-    apply_areas(
+    let tiles = apply_areas(
         config, reader, source, mbtiles, outputs, &now, &areas, layers,
     )
     .await?;
-    Ok(deferred)
+    Ok(Applied {
+        deferred,
+        deferred_events,
+        tiles,
+    })
 }
 
 fn area_bounds(a: &crate::events::ChangedArea) -> Bounds {
@@ -2194,7 +2301,9 @@ fn split_low_zooms(
 /// Bring the tiles of `areas` up to date: re-render them, or for an
 /// on-demand source drop them for the next request to render. `bounds` is
 /// widened to cover `widen` (every area of the batch, deferred ones too).
-/// Reports the update to the publisher, webhooks and SSE.
+/// Reports the update to the publisher, webhooks and SSE. Returns the tiles
+/// it covered (as the event's `tiles`), `None` when `areas` is empty for
+/// being held back.
 #[allow(clippy::too_many_arguments)]
 async fn apply_areas(
     config: &AppConfig,
@@ -2205,7 +2314,7 @@ async fn apply_areas(
     areas: &[crate::events::ChangedArea],
     widen: &[crate::events::ChangedArea],
     layers: Vec<String>,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let publisher = outputs.publisher.as_ref();
     let event_tx = outputs.event_tx.as_ref();
     let cache = outputs.cache.as_ref();
@@ -2226,10 +2335,10 @@ async fn apply_areas(
         if ranges.is_empty() {
             if !widen.is_empty() && areas.is_empty() {
                 // Every change is at deferred zooms: nothing to do yet.
-                return Ok(());
+                return Ok(None);
             }
             info!("No affected tiles for source '{}'", source.name);
-            return Ok(());
+            return Ok(Some(0));
         }
         // Dropping the tiles is enough: the server renders them afresh the
         // next time they are requested.
@@ -2249,10 +2358,10 @@ async fn apply_areas(
         all_affected.dedup();
         if all_affected.is_empty() {
             if !widen.is_empty() && areas.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             info!("No affected tiles for source '{}'", source.name);
-            return Ok(());
+            return Ok(Some(0));
         }
         // A watched-file regeneration swapping in a new file while we encode
         // would be overwritten by tiles drawn before it: encode again.
@@ -2303,7 +2412,7 @@ async fn apply_areas(
         );
     }
 
-    Ok(())
+    Ok(Some(affected))
 }
 
 /// Write re-encoded tiles (deleting those now empty) and widen `bounds`, in
@@ -2511,6 +2620,7 @@ mod tests {
                 max_lon: x + 1.0,
                 max_lat: x + 1.0,
             }),
+            pending: Pending::default(),
         }
     }
 
@@ -2579,26 +2689,34 @@ mod tests {
 
     #[test]
     fn held_updates_are_kept_once_and_let_go_past_their_limit() {
+        let status = crate::status::SourceStatus::new();
         let mut held = Held::new(HELD_LIMIT);
         for _ in 0..3 {
-            held.add(event("parks", 1, None));
+            held.add(heard(&status, "parks", 1));
         }
         assert_eq!(
             held.events.len(),
             1,
             "an edit repeated in place is held once"
         );
-        held.add(event("parks", 1, Some(10.0)));
-        held.add(event("roads", 1, None));
+        assert_eq!(held.events[0].pending.count(), 3, "for each notification");
+        held.add(event("parks", 1, Some(10.0)).counted(status.heard()));
+        held.add(heard(&status, "roads", 1));
         assert_eq!(held.events.len(), 3, "a move and another layer are kept");
+        assert_eq!(status.pending(), 5);
         for id in 2..=HELD_LIMIT as i64 + 1 {
-            held.add(event("parks", id, None));
+            held.add(heard(&status, "parks", id));
         }
         assert!(held.overflowed);
         assert!(held.events.is_empty() && held.seen.is_empty(), "freed");
-        held.add(event("parks", -1, None));
+        held.add(heard(&status, "parks", -1));
         assert!(held.events.is_empty());
         assert_eq!(held.arrived, HELD_LIMIT + 6, "every notification counted");
+        // Let go for the next regeneration, still pending.
+        assert_eq!(held.let_go.count(), HELD_LIMIT as u64 + 6);
+        assert_eq!(status.pending(), HELD_LIMIT as u64 + 6);
+        drop(held);
+        assert_eq!(status.pending(), 0);
     }
 
     /// An on-demand source's drop after a reconnect queries nothing: with
@@ -2929,6 +3047,148 @@ mod tests {
             .await
             .expect("the worker stops")
             .unwrap();
+    }
+
+    /// `event`, counted in `status`.
+    fn heard(status: &crate::status::SourceStatus, layer: &str, id: i64) -> UpdateEvent {
+        event(layer, id, None).counted(status.heard())
+    }
+
+    /// Wait (on the paused clock) until `done`.
+    async fn until(mut done: impl FnMut() -> bool, what: &str) {
+        for _ in 0..6000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never {what}");
+    }
+
+    /// A batch that keeps failing is pending while it is retried, and stops
+    /// counting once it is given up on.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_batch_stops_counting_once_given_up() {
+        let source = Arc::new(crate::registry::tests::test_source(
+            "st_fail",
+            "c",
+            &["parks"],
+        ));
+        let registry = Arc::new(Registry::new());
+        registry.insert(source.clone());
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = offline_reader(&config);
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for id in 1..=2 {
+            tx.send(Job::Update(heard(&source.status, "parks", id)))
+                .unwrap();
+        }
+        assert_eq!(source.status.pending(), 2);
+        let worker = tokio::spawn(source_worker(shared, registry, "st_fail".to_string(), rx));
+        let failures = || {
+            source
+                .stats
+                .update_failures
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        until(|| failures() >= 1, "failed").await;
+        assert_eq!(source.status.pending(), 2, "pending while retried");
+        until(|| source.status.pending() == 0, "given up on").await;
+        assert_eq!(failures(), 1 + u64::from(UPDATE_RETRIES));
+        let view = source.status.view();
+        assert_eq!(view.last_update_at, None, "nothing was drawn");
+        assert!(view.last_change_at.is_some());
+        drop(tx);
+        worker.await.unwrap();
+    }
+
+    /// Updates held during a regeneration and given up on are read by the
+    /// catch-up that follows: they count until it is done, not before.
+    #[tokio::test(start_paused = true)]
+    async fn held_updates_given_up_count_until_the_catch_up_reads_them() {
+        let base = crate::registry::tests::test_source("st_owed", "c", &["parks"]);
+        let source = config_source(&base);
+        let registry = Arc::new(Registry::new());
+        registry.insert(source.clone());
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = offline_reader(&config);
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), None)
+            .shared
+            .clone();
+        let catchup = Catchup {
+            backlog: (0..3)
+                .map(|id| heard(&source.status, "parks", id))
+                .collect(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(source_worker_with(
+            shared,
+            registry,
+            "st_owed".to_string(),
+            rx,
+            catchup,
+        ));
+        let m = metrics();
+        let regenerations = || m.generate_total.with(&["st_owed", "failure"]).get();
+        until(|| regenerations() > 0, "caught up again").await;
+        assert_eq!(source.status.pending(), 3, "still owed");
+        assert_eq!(source.status.state(), crate::status::State::CatchingUp);
+        // The worker stops (its source removed): nothing is pending any more.
+        drop(tx);
+        worker.await.unwrap();
+        assert_eq!(source.status.pending(), 0);
+    }
+
+    /// A catch-up lets go of what it owes only once it owes nothing more.
+    #[tokio::test]
+    async fn a_catch_up_releases_what_it_let_go_once_settled() {
+        let source = crate::registry::tests::test_source("st_settle", "c", &["parks"]);
+        let registry = Registry::new();
+        let source = Arc::new(source);
+        registry.insert(source.clone());
+        let shared = offline_shared(UpdateOutputs::default());
+        let mut catchup = Catchup {
+            redraw: Some(Redraw::new(source.version)),
+            ..Default::default()
+        };
+        catchup.owed.absorb(source.status.heard());
+        catchup.owed.absorb(source.status.heard());
+        settle(&shared, &registry, "st_settle", &mut catchup).await;
+        assert_eq!(source.status.pending(), 2, "a redraw is still owed");
+        catchup.redraw = None;
+        settle(&shared, &registry, "st_settle", &mut catchup).await;
+        assert_eq!(source.status.pending(), 0);
+    }
+
+    /// Low-zoom changes held back keep their notifications counted until
+    /// they are flushed or given up on.
+    #[test]
+    fn held_low_zooms_count_their_notifications() {
+        let status = crate::status::SourceStatus::new();
+        let batch = [heard(&status, "parks", 1), heard(&status, "parks", 2)];
+        let area = crate::events::ChangedArea {
+            bbox: [1.0, 2.0, 3.0, 4.0],
+            min_zoom: 0,
+            max_zoom: 4,
+        };
+        let mut low = LowZooms::default();
+        let [mut one, two] = batch;
+        let pending = std::mem::take(&mut one.pending);
+        low.add(
+            vec![area],
+            std::slice::from_ref(&one),
+            Duration::from_secs(1),
+            pending,
+        );
+        drop((one, two));
+        assert_eq!(status.pending(), 1, "the one with low zooms waits");
+        low = LowZooms::default();
+        assert_eq!(status.pending(), 0);
+        drop(low);
     }
 
     /// Shared state of a worker over the offline config, with `outputs`.

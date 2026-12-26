@@ -47,6 +47,7 @@ Full generation exports PostGIS layers through one of four backends (Tippecanoe,
 - [TLS to PostgreSQL](docs/configuration.md#database) (`sslmode`, `sslrootcert`) for managed databases such as Supabase, Neon, RDS and Cloud SQL
 - Built-in HTTP tile server with ETag caching, CORS, configurable `Cache-Control`, and [TileJSON 3.0.0](docs/serving.md)
 - [Map preview](docs/serving.md#map-preview) at `/`: every source on a MapLibre map, framed on the data, with feature popups and live updates as rows change
+- [Update status](docs/serving.md#update-status) per source (`GET /status`, and `status` in the admin API): how many updates are waiting, when the data last changed, and when its tiles were last updated or generated
 - [In-memory tile cache](docs/serving.md#tile-cache) for `serve`, cleared tile by tile as updates land, and per source when another process writes the MBTiles
 - [Derived geometry layers](docs/derived-layers.md): auto-generated label points (point on surface, centroid, or your own point column) and boundary lines from polygons
 - Native generator that only visits tiles inside the data's extent, descending the quadtree below non-empty tiles

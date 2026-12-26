@@ -985,6 +985,9 @@ pub struct ServeConfig {
     pub cache: TileCacheConfig,
     /// Serve a map of every source at `/` (default: true).
     pub preview: Option<bool>,
+    /// Serve the config file's sources' update status at `/status`
+    /// (default: true).
+    pub status: Option<bool>,
     /// The address clients reach the server at, e.g. `https://tiles.example.com`
     /// behind a proxy. Used for the tile URLs in TileJSON; without it they are
     /// built from the request's `Host` (and `X-Forwarded-Proto`).
@@ -1003,6 +1006,7 @@ impl Default for ServeConfig {
             max_age_secs: None,
             cache: TileCacheConfig::default(),
             preview: None,
+            status: None,
             public_url: None,
             max_concurrent_renders: None,
         }
@@ -1054,6 +1058,10 @@ impl ServeConfig {
         self.preview.unwrap_or(true)
     }
 
+    pub fn status_enabled(&self) -> bool {
+        self.status.unwrap_or(true)
+    }
+
     pub fn max_concurrent_renders(&self) -> usize {
         self.max_concurrent_renders.unwrap_or(64)
     }
@@ -1068,7 +1076,7 @@ impl ServeConfig {
 
 /// Paths the tile server already owns; mounting metrics on one of them would
 /// panic axum at startup, so the config is rejected instead.
-pub const RESERVED_SERVER_PATHS: &[&str] = &["/health", "/events"];
+pub const RESERVED_SERVER_PATHS: &[&str] = &["/health", "/events", "/status"];
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct MetricsConfig {

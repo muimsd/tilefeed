@@ -1863,14 +1863,23 @@ pub(crate) fn spawn_prebuild_with(
     let source = live.clone();
     let build = status.clone();
     tokio::spawn(async move {
-        let _ = prebuild_with(
+        let generating = source.status.generating();
+        let started = std::time::Instant::now();
+        let result = prebuild_with(
             &source.config,
             &source.reader,
             source.store.clone(),
-            build,
+            build.clone(),
             start,
         )
         .await;
+        drop(generating);
+        if result.is_ok() && build.phase() == Phase::Done {
+            source.status.generated(crate::status::Generated {
+                at: std::time::SystemTime::now(),
+                duration: started.elapsed(),
+            });
+        }
     });
     Some(status)
 }

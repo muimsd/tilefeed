@@ -20,6 +20,7 @@ mod postgis;
 mod registry;
 mod server;
 mod shutdown;
+mod status;
 mod storage;
 mod tiles;
 mod updater;
@@ -29,6 +30,7 @@ mod webhook;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -303,31 +305,37 @@ async fn main() -> Result<()> {
                     watch_updates(app_config, publisher, event_tx, baseline, pools).await?;
                 }
                 Commands::Serve { skip_generate } => {
+                    let mut generated = HashMap::new();
                     if skip_generate {
                         info!("Skipping generation, serving the existing MBTiles...");
                     } else if !app_config.sources.is_empty() {
                         let reader = default_generation_reader(&app_config, true).await?;
                         // Pre-builds run in the background once serving.
-                        if or_shutdown(
+                        let Some(done) = or_shutdown(
                             "generation",
                             generate_all_sources(&app_config, &reader, &event_tx, false, start),
                         )
                         .await?
+                        else {
+                            return Ok(());
+                        };
+                        generated = done;
+                        if or_shutdown(
+                            "publishing",
+                            publish_after_generate(&app_config, publisher.as_deref()),
+                        )
+                        .await?
                         .is_none()
-                            || or_shutdown(
-                                "publishing",
-                                publish_after_generate(&app_config, publisher.as_deref()),
-                            )
-                            .await?
-                            .is_none()
                         {
                             return Ok(());
                         }
                         info!("Tile generation complete, starting server and watcher...");
                     }
                     let prebuild = !skip_generate;
-                    serve_and_watch(app_config, publisher, event_tx, baseline, pools, prebuild)
-                        .await?;
+                    serve_and_watch(
+                        app_config, publisher, event_tx, baseline, pools, prebuild, generated,
+                    )
+                    .await?;
                 }
                 Commands::Validate => {
                     let valid = validate::validate_config(&app_config, &pools).await?;
@@ -423,14 +431,16 @@ async fn check_left_open(
 
 /// Generate every config source. With `prebuild`, on-demand sources with
 /// `prebuild_max_zoom` are pre-built here too, before this returns (`serve`
-/// pre-builds them in the background instead, while serving).
+/// pre-builds them in the background instead, while serving). Returns when
+/// each finished, for the sources' status.
 async fn generate_all_sources(
     config: &config::AppConfig,
     reader: &postgis::PostgisReader,
     event_tx: &events::EventSender,
     prebuild: bool,
     how: memory::Start,
-) -> Result<()> {
+) -> Result<HashMap<String, status::Generated>> {
+    let mut generated = HashMap::new();
     for source in &config.sources {
         let start = std::time::Instant::now();
         let own = generation_reader(config, source)?;
@@ -453,13 +463,20 @@ async fn generate_all_sources(
         // run left unfinished is done.
         updater::clear_pending_catchup(source);
 
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration = start.elapsed();
+        generated.insert(
+            source.name.clone(),
+            status::Generated {
+                at: std::time::SystemTime::now(),
+                duration,
+            },
+        );
         let _ = event_tx.send(events::TileEvent::GenerateComplete {
             source: source.name.clone(),
-            duration_ms,
+            duration_ms: duration.as_millis() as u64,
         });
     }
-    Ok(())
+    Ok(generated)
 }
 
 /// Pre-build an on-demand source's low zooms into its (just prepared) MBTiles.
@@ -712,6 +729,7 @@ async fn serve_and_watch(
     baseline: filewatch::Baseline,
     pools: Arc<pools::Pools>,
     prebuild: bool,
+    generated: HashMap<String, status::Generated>,
 ) -> Result<()> {
     // Lazy, like the watcher: with --skip-generate, stored tiles are served
     // even while PostgreSQL is unreachable, and rendering starts once it is.
@@ -729,6 +747,12 @@ async fn serve_and_watch(
     let registry = open_registry(&config, &pools, &render_reader)?;
     if shutdown::is_requested() {
         return Ok(());
+    }
+    // The startup generation, in each source's status.
+    for (name, done) in generated {
+        if let Some(live) = registry.get(&name) {
+            live.status.generated(done);
+        }
     }
     if prebuild {
         // Into the stores just prepared; their tiles render on demand meanwhile.

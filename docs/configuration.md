@@ -64,6 +64,7 @@ port = 3000
 cors_origins = ["http://localhost:8080"]
 max_age_secs = 300  # Cache-Control max-age for tiles; 0 sends no-cache
 preview = true      # map of every source at / (default)
+status = true       # each source's update status at /status (default)
 # public_url = "https://tiles.example.com"  # behind a proxy or CDN: the URL clients use
 
 [serve.cache]
@@ -293,6 +294,7 @@ viewport receives it), or a `generate_complete` for a regeneration.
 | `max_age_secs` | int | 300 | `Cache-Control: max-age` for tiles. `0` sends `no-cache` (clients revalidate with the ETag). |
 | `public_url` | string | unset | The address clients reach the server at, e.g. `https://tiles.example.com` behind a proxy or CDN, used for the tile URLs in TileJSON. Unset, they come from the request's `Host` header, with `https` when the proxy sends `X-Forwarded-Proto: https`. |
 | `preview` | bool | true | Serve a [map preview](serving.md#map-preview) of every source at `/`. `false` makes `/` return 404. |
+| `status` | bool | true | Serve the config file's sources' [update status](serving.md#update-status) at `/status`. `false` makes `/status` return 404. |
 | `max_concurrent_renders` | int | 64 | On-demand renders running at once, over every source. Each source has its own cap too (`max_concurrent_renders` in `[[sources]]`). |
 
 ### `[serve.cache]`

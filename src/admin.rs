@@ -555,6 +555,7 @@ impl Admin {
                 "pool": pool,
                 "build": source.build_status().map(|b| b.view()),
             },
+            "status": source.status.view(),
         })
     }
 
@@ -950,6 +951,15 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
     });
     if on_demand {
         live = live.delete_files_when_dropped();
+    }
+    // The worker applies what waited for the old definition to the new one,
+    // so the count and the last change carry over; the update and
+    // generation times only with the tiles they made.
+    if let Some(old) = &existing {
+        live = live.with_status(match reuse {
+            Some(_) => old.status.clone(),
+            None => Arc::new(old.status.successor()),
+        });
     }
     let live = Arc::new(live);
 
