@@ -139,6 +139,7 @@ fn build_router(config: &AppConfig, state: AppState) -> Result<Router> {
         .route("/{source_json}", get(serve_tilejson))
         .route("/", get(serve_preview))
         .route("/health", get(health_check))
+        .route("/status", get(serve_status))
         .route("/events", get(sse_handler))
         .layer(cors)
         // A panic answering one request answers it 500, and only it.
@@ -639,6 +640,28 @@ const PREVIEW_HTML: &str = include_str!("preview.html");
 
 async fn health_check() -> &'static str {
     "ok"
+}
+
+/// `GET /status`: each config source's update status (see
+/// [`crate::status`]), `{"sources": [{"id": …, "status": {…}}]}`. Only the
+/// config file's sources, as on the preview page: the names of sources added
+/// through the admin API may identify tenants, and the admin API shows theirs.
+async fn serve_status(State(state): State<AppState>) -> Response {
+    if !state.config.serve.status_enabled() {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    let sources: Vec<serde_json::Value> = state
+        .registry
+        .list()
+        .iter()
+        .filter(|s| s.origin == Origin::Config)
+        .map(|s| serde_json::json!({ "id": s.name(), "status": s.status.view() }))
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        axum::Json(serde_json::json!({ "sources": sources })),
+    )
+        .into_response()
 }
 
 /// `GET /events[?bbox=w,s,e,n][&zoom=z][&source=a,b][&since=id]`.
