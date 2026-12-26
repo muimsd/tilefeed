@@ -764,6 +764,38 @@ pub(crate) async fn any_layer_has_features(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Export directories a killed process left go before the next export
+    /// (and at startup); a live process's, this one's, and another
+    /// source's stay.
+    #[cfg(unix)]
+    #[test]
+    fn exports_left_by_a_dead_process_are_removed() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let tmp = std::env::temp_dir();
+        let dir = |name: String| {
+            let d = tmp.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("parks.geojson"), b"{}").unwrap();
+            d
+        };
+        let gone = dir(format!("tilefeed-export-gen_stale-{dead}-0"));
+        let mine = dir(format!(
+            "tilefeed-export-gen_stale-{}-7",
+            std::process::id()
+        ));
+        // pid 1 always runs (and belongs to another user)
+        let live = dir("tilefeed-export-gen_stale-1-0".to_string());
+        let other = dir(format!("tilefeed-export-gen_stale-b-{dead}-0"));
+        remove_stale_exports("gen_stale");
+        assert!(!gone.exists(), "a dead process's exports stay");
+        assert!(mine.exists() && live.exists() && other.exists());
+        for d in [mine, live, other] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
     use crate::config::*;
 
     fn sample_source(backend: GenerationBackend) -> SourceConfig {
