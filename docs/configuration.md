@@ -202,6 +202,22 @@ sslrootcert = "/etc/ssl/certs/provider-ca.pem"
 | `low_zoom_max` | int | 4 | [`memory`](memory-backend.md#live-updates) sources re-render zooms up to this one at most once per `low_zoom_debounce_ms` |
 | `low_zoom_debounce_ms` | int | 2000 | How long those low-zoom re-renders collect changes before they run. `0` re-renders them with every batch. |
 
+#### Notifications
+
+Each notification names a layer and a row. `sql/setup_notify.sql` sends JSON:
+
+```json
+{"layer": "parks", "id": 42, "op": "update",
+ "old_bounds": {"min_lon": 2.3, "min_lat": 48.8, "max_lon": 2.4, "max_lat": 48.9}}
+```
+
+`id` is a number for an integer id column and a string for any other type
+(`"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"`), or `null`; it is looked up as the
+layer's id column needs ([Feature ids](#feature-ids)). `old_bounds`, on
+updates and deletes, is where the row was, which is redrawn (or cleared) too.
+A plain `layer:id` payload works as well, the id being everything after the
+first `:`.
+
 #### After a lost connection
 
 PostgreSQL doesn't keep notifications for a listener that isn't connected, so
@@ -406,7 +422,7 @@ Turns on the [admin API](admin-api.md) of `serve`, which adds, replaces and remo
 | `schema` | string | no | Database schema (default: `"public"`) |
 | `table` | string | yes | Source table name |
 | `geometry_column` | string | no | Geometry column (default: `"geom"`) |
-| `id_column` | string | no | Feature ID column |
+| `id_column` | string | no | Feature ID column (default `"id"`), of any type. A `smallint`, `integer` or `bigint` id (or a domain over one) is the MVT feature id itself; any other (uuid, text, numeric, …) gets a 53-bit hash of its text. See [Feature ids](#feature-ids) |
 | `srid` | int | no | SRID of geometries stored without one (SRID 0, as `shp2pgsql` without `-s` or an OGR_FDW source with no recognized projection leaves them). Geometries with an SRID are always transformed from their own, whatever this says. Pass the same value as the trigger's second argument (see `sql/setup_notify.sql`). `tilefeed validate` reports SRID-0 geometries on a layer without it |
 | `properties` | string[] | no | Properties to include in tiles. Omit it to include every column except geometry and geography columns |
 | `filter` | string | no | SQL WHERE clause to filter features |
@@ -466,6 +482,58 @@ All generation backends honour it:
 Incremental updates only re-encode tiles inside the changed layer's range, and a
 re-encoded tile only contains the layers whose range covers its zoom. The TileJSON
 endpoint reports each layer's range as `minzoom`/`maxzoom` in `vector_layers`.
+
+#### Feature ids
+
+Every feature in a tile has an MVT id, taken from the layer's `id_column`,
+which may be of any type:
+
+- **`smallint`, `integer`, `bigint`** (and domains over them): the id is the
+  value, exactly as in every earlier version (a negative one as its 64-bit
+  two's complement).
+- **Any other type** (uuid, text, varchar, numeric, …): the id is the low 53
+  bits of `hashtextextended(id::text, 0)`, computed in PostgreSQL, so every
+  backend (native, memory, on demand, Tippecanoe and GDAL through the
+  GeoJSON export), every update and every PostgreSQL version give a row the
+  same id, and a client that keeps ids in a double (JavaScript, MapLibre's
+  `feature-state`) sees them exactly. Two different ids can share a hash:
+  among n rows the chance that any two do is about n²/2⁵⁴, one in 18,000 for a
+  million rows. MVT ids are only hints for clients, so such a pair is drawn
+  correctly, with its own geometry and properties; it would only share
+  feature state in a client that keys state by id. Use a property (or
+  `promoteId`) when a client must tell every feature apart for certain.
+  Point thinning uses the same hash, so it is unchanged by the id type.
+
+A row whose id is NULL is drawn with id 0, as before. It can't be looked up
+by id, so its insert or update is drawn when its tiles are redrawn for
+another reason (a neighbour's change, a regeneration); its delete, and a
+move away, clear its old place, since the notification carries the old
+bounds. Rows sharing an id are each drawn, and a notification of that id
+redraws every one of them where it is now.
+
+Incremental updates find a changed row by the id its notification gives:
+
+- An integer column is looked up as before, `id = ANY($1::bigint[])`; an id
+  that isn't an integer is ignored, with a warning.
+- Any other type is compared in the column's own type (each id text cast to
+  it, as `format_type` names it), so the column's index is used and another
+  spelling of the same value finds the row: an upper-case uuid, or `1.5` for
+  a numeric `1.50`. An id the type rejects (a malformed uuid) is ignored with
+  a warning, without holding up the rest of its batch. A type without an `=`
+  operator (`json`) is compared as text, which no index answers.
+
+The notify function of [`sql/setup_notify.sql`](../sql/setup_notify.sql)
+sends an integer id as a JSON number, unchanged, and any other as a JSON
+string of its text, which survives quotes, backslashes and any Unicode. A
+table whose id isn't an integer needs this version of the function: the one
+before kept the id in a `BIGINT` and failed every write of such a row
+(`tilefeed validate` reports a trigger running it). The id text counts
+towards PostgreSQL's 8000-byte limit on a notification's payload, so a write
+with a text id of several kilobytes fails in the trigger.
+
+A build's work file records the kind of ids each layer was drawn with, so
+`generate --resume` never mixes them: after an id column changes between an
+integer and another type, it starts over.
 
 ### `[[sources.layers.property_rules]]`
 
@@ -565,7 +633,8 @@ above it every feature is kept, unchanged.
 
 - **Points** (and label points) are kept with probability `drop_rate^-(base - z)`:
   with the default 2.5, 40% one zoom below the base, 16% two below, and so on. The
-  choice is a hash of the feature id (any type: integer, uuid or text), made in
+  choice is a hash of the feature id (any type: integer, uuid or text; the
+  one non-integer ids take as their [MVT id](#feature-ids)), made in
   PostgreSQL, so the dropped rows are never transferred. Full generation,
   on-demand renders and incremental updates keep the same points, a point kept at
   one zoom is kept at every deeper one, and an edit never changes which other
