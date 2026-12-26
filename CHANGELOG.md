@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Each source's update status**, in memory and cheap to read: `status` in the admin API's source views (`GET /admin/sources`, `GET /admin/sources/{id}`, a PUT's response), and `GET /status` on the tile port for the config file's sources (`[serve] status = false` turns it off). It has `state` (`idle`, `updating`, `generating` or `catching_up`), `pending_updates` (notifications heard and not yet drawn: waiting out the debounce, in a batch being drawn or retried, held with a `memory` source's low zooms, or held or let go by a catch-up after a lost connection; back to 0 once each is drawn or given up on), `last_change_at` (when the last notification was heard), `last_update_at` and `last_update_tiles` (the last incremental update; for an on-demand source, when rendered tiles were last dropped), and `last_generate_at` and `last_generate_ms` (the last full generation: at startup, for a watched file, a catch-up's, or a pre-build). Times are RFC 3339 in UTC. A PUT that keeps a source's tiles keeps its status; one with new tiles keeps what waits and the last change. Existing fields and event payloads are unchanged. See [Update status](docs/serving.md#update-status).
+
 ## [0.18.0] - 2026-12-26
 
 ### Added
