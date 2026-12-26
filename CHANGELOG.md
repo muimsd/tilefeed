@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The LISTEN reconnect backoff starts over.** It never reset after a good connection, so from a process's sixth lost connection on, every reconnect waited 60 s, and writes made meanwhile reached tiles only after it. A connection that stayed up 60 s now starts it over: the next loss is retried after 2 s again.
+- **The LISTEN connection gives up connecting after 10 s.** An attempt the server never answered (a dropped SYN, a stalled proxy) held the listener until the operating system gave up, with nothing listening; it now fails, is retried with backoff, and the connection after it catches up.
+- **Tiles rendered before the listener first connects are dropped.** The first connection caught up only when an attempt before it had failed, so an on-demand tile rendered before it (by `serve --skip-generate` from the render cache, or a request answered while the listener was still connecting) could keep a row changed meanwhile. On-demand sources with tiles stored or a pre-build started then drop them once it LISTENs, as after a reconnect. See [After a lost connection](docs/configuration.md#after-a-lost-connection).
+
 ## [0.18.0] - 2026-12-26
 
 ### Added

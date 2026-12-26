@@ -207,8 +207,11 @@ sslrootcert = "/etc/ssl/certs/provider-ca.pem"
 PostgreSQL doesn't keep notifications for a listener that isn't connected, so
 whatever is written while the LISTEN connection is down (a database restart, a
 failover, a dropped network) is announced to nobody. The listener reconnects
-with backoff, and once it LISTENs on every channel again it brings each source
-up to date, since nothing says what changed in the gap:
+with backoff (2, 4, 8, 16, 32, then 60 s; a connection that stayed up 60 s
+starts it over, so the next loss is retried after 2 s again), and an attempt
+that gets no answer gives up after 10 s and counts as failed. Once it LISTENs
+on every channel again it brings each source up to date, since nothing says
+what changed in the gap:
 
 - **On-demand sources** drop every tile they rendered, from the render cache
   file and the [tile cache](serving.md#tile-cache), at once and without a
@@ -279,7 +282,10 @@ up to date, since nothing says what changed in the gap:
 The order makes it safe: LISTEN first, then the catch-up, so a change committed
 after the reconnect is either seen by the catch-up or announced and applied
 after it. Sources added through the admin API while nothing listened catch up
-too. When a source is done, `tilefeed_reconnect_refreshes_total` counts it and
+too. So does the first connection, when an attempt before it failed; when none
+did, on-demand sources that rendered tiles (or started a pre-build) before it
+drop them all the same, since nothing listened while they were drawn. When a
+source is done, `tilefeed_reconnect_refreshes_total` counts it and
 SSE clients and webhooks get an `update_complete` without `areas` (every
 viewport receives it), or a `generate_complete` for a regeneration.
 
@@ -683,7 +689,8 @@ generation_backend = "on_demand"
   tiles stay empty until the row changes again or the server restarts.
 - **A restart starts over.** Startup generation replaces the file, because the data
   may have changed while nothing was listening. `serve --skip-generate` keeps the
-  tiles already rendered (they may be stale if rows changed in the meantime); it
+  tiles already rendered and serves them until the listener first connects, then
+  drops them (rows may have changed in the meantime); it
   still starts without the database, serves what is stored, and renders once
   PostgreSQL is reachable.
 - **Only `serve` renders.** `watch` and `run` keep the MBTiles consistent by dropping
