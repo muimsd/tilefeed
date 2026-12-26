@@ -169,7 +169,9 @@ fn gzip_tile(tile: Tile) -> Result<Vec<u8>> {
 }
 
 /// Whether the geometry's bounding box is under one tile unit (1/4096 of
-/// the tile) both wide and tall, so it would draw as at most a unit.
+/// the tile) both wide and tall, so it would draw as at most a unit. The
+/// height is measured in Web Mercator, as the tile draws it: a degree of
+/// latitude spans more of a tile towards the poles.
 fn is_tiny(geometry: &JsonValue, tile_coord: &TileCoord) -> bool {
     fn visit(coords: &JsonValue, bbox: &mut [f64; 4]) {
         let Some(items) = coords.as_array() else {
@@ -199,10 +201,11 @@ fn is_tiny(geometry: &JsonValue, tile_coord: &TileCoord) -> bool {
     if bbox[0] > bbox[2] {
         return false;
     }
-    let b = tile_coord.bounds();
-    let unit = f64::from(EXTENT);
-    let wide = (bbox[2] - bbox[0]) / (b.max_lon - b.min_lon) * unit;
-    let tall = (bbox[3] - bbox[1]) / (b.max_lat - b.min_lat) * unit;
+    let units = (1u64 << tile_coord.z) as f64 * f64::from(EXTENT);
+    let (west, north) = crate::tiles::lonlat_to_world(bbox[0], bbox[3]);
+    let (east, south) = crate::tiles::lonlat_to_world(bbox[2], bbox[1]);
+    let wide = (east - west) * units;
+    let tall = (south - north) * units;
     wide < 1.0 && tall < 1.0
 }
 
@@ -1073,6 +1076,8 @@ mod tests {
             ]]})
         };
         let unit = ux;
+        // (At the tile's middle latitude a Mercator unit is 1/4096 of its
+        // latitude span to within 0.3%.)
         assert!(is_tiny(&rect(lon, lat, 0.8), &z5));
         // Straddling a unit boundary doesn't make it bigger.
         let edge = c.min_lon + ux * 100.0;
@@ -1085,6 +1090,35 @@ mod tests {
         let short =
             json!({"type": "LineString", "coordinates": [[lon, lat], [lon + unit * 0.5, lat]]});
         assert!(is_tiny(&short, &z5));
+    }
+
+    #[test]
+    fn tiny_measures_height_in_web_mercator() {
+        // The z1 tile from the equator to 85°N: 1/4096 of its latitude span
+        // is 0.0208°, which at 80°N draws over two tile units tall, and at
+        // 1°N under half of one.
+        let z1 = TileCoord { z: 1, x: 1, y: 0 };
+        let b = z1.bounds();
+        let linear_unit = (b.max_lat - b.min_lat) / 4096.0;
+        let box_at = |lat: f64, height: f64| {
+            json!({"type": "Polygon", "coordinates": [[
+                [10.0, lat], [10.001, lat], [10.001, lat + height], [10.0, lat + height], [10.0, lat]
+            ]]})
+        };
+        assert!(!is_tiny(&box_at(80.0, linear_unit * 0.8), &z1));
+        assert!(is_tiny(&box_at(1.0, linear_unit * 0.8), &z1));
+        // 0.8 units tall in Mercator, at 80°N: world y to latitude
+        let lat_of = |wy: f64| {
+            (std::f64::consts::PI * (1.0 - 2.0 * wy))
+                .sinh()
+                .atan()
+                .to_degrees()
+        };
+        let (_, wy) = crate::tiles::lonlat_to_world(10.0, 80.0);
+        let top = lat_of(wy - 0.8 / (2.0 * 4096.0));
+        assert!(is_tiny(&box_at(80.0, top - 80.0), &z1));
+        let top = lat_of(wy - 1.2 / (2.0 * 4096.0));
+        assert!(!is_tiny(&box_at(80.0, top - 80.0), &z1));
     }
 
     #[test]
