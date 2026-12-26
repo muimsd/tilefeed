@@ -146,6 +146,7 @@ The config defines `[[sources]]`, each producing an independent MBTiles file wit
 - **Update events say where they changed**: emit `UpdateComplete` with `.with_areas(...)` (bbox + the layer's zoom range per changed geometry, old and new). Without areas the viewport filter has to send the event to every client. Areas may only ever be widened when merged or compacted — narrowing one makes a client miss a visible change.
 - **Geometry reaches EPSG:4326 only through `LayerConfig::to_4326` / `col_4326`**: never write `ST_Transform(col, 4326)` directly. It applies the layer's `srid` to geometries stored with SRID 0 (only to those: a stored SRID always wins), which a bare `ST_Transform` rejects.
 - **Server tests build the production router**: `build_router()` is what both `start_server` and the tests use. Tests must never declare their own route patterns — a test harness that did exactly that hid a startup panic through two releases.
+- **Tests that make a tile request panic hold `metrics::REQUEST_PANICS_TEST_LOCK`**: `tilefeed_tile_request_panics_total` is process-wide, and a test that counts panics exactly would count a concurrent test's too.
 
 ### Config (`config.toml`)
 
