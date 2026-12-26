@@ -516,10 +516,11 @@ Incremental updates find a changed row by the id its notification gives:
 - An integer column is looked up as before, `id = ANY($1::bigint[])`; an id
   that isn't an integer is ignored, with a warning.
 - Any other type is compared in the column's own type (each id text cast to
-  it, as `format_type` names it), so the column's index is used and another
-  spelling of the same value finds the row: an upper-case uuid, or `1.5` for
-  a numeric `1.50`. An id the type rejects (a malformed uuid) is ignored with
-  a warning, without holding up the rest of its batch. A type without an `=`
+  it, as `format_type` names it with the column's modifier), so the
+  column's index is used and another spelling of the same value finds the
+  row: an upper-case uuid, or `1.5` for a numeric `1.50`. An id the type
+  rejects (a malformed uuid, or one a domain's `CHECK` refuses) is ignored
+  with a warning, without holding up the rest of its batch. A type without an `=`
   operator (`json`) is compared as text, which no index answers.
 
 The notify function of [`sql/setup_notify.sql`](../sql/setup_notify.sql)
