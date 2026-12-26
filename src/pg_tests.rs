@@ -10022,8 +10022,9 @@ generation_backend = "native"
         .collect();
     let (mut checked, mut walked, mut sampled) = (0, 0, [0, 0]);
     for z in 0..=14u8 {
-        // (table layers, the filter's) tiles' points by quadkey
-        let mut by_tile: [BTreeMap<(u32, u32), Vec<(u64, f64, i64)>>; 2] = Default::default();
+        // Each tile's (quadkey, position, id): all points, then the filter's.
+        type Tiles = BTreeMap<(u32, u32), Vec<(u64, f64, i64)>>;
+        let mut by_tile: [Tiles; 2] = Default::default();
         for &(id, lon, lat) in &points {
             let (x, y) = crate::tiles::lonlat_to_world(lon, lat);
             let t = tile_at(lon, lat, z);
