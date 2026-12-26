@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-26
+
 ### Added
 
 - **Memory backend.** `generation_backend = "memory"` reads each layer from PostGIS once (one query per layer, in one read-only snapshot), holds the rows in RAM (Web Mercator coordinates, an R-tree, interned properties) and cuts every tile from memory in parallel, clipped to the tile plus a buffer. It selects the same features as the native backend, with its thinning, property rules and derived layers; the tiles differ only where documented (clipped geometry, mainly). A geometry collection, never drawn, is in a tile (for its label points) where one of its members touches it. It writes MBTiles like every backend, so PMTiles export, publishing and incremental updates work as before. In the included benchmark (100,000 points and 20,000 polygons, zoom 0–14) it took about 1 s and 11 queries where the native backend took about 19 s and 186,823. See [docs/memory-backend.md](docs/memory-backend.md).
@@ -217,7 +219,8 @@ Initial release.
 - CI with tests on all platforms, clippy, formatting checks, and release builds
 - Local-parks example with end-to-end walkthrough
 
-[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/muimsd/tilefeed/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.17.0
 [0.16.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.16.0
 [0.15.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.15.0
 [0.14.0]: https://github.com/muimsd/tilefeed/releases/tag/v0.14.0
