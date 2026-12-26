@@ -1436,15 +1436,29 @@ mod tests {
         );
         drop(waiting);
 
-        let mut off = make_test_config();
-        off.serve.status = Some(false);
-        let off = Arc::new(off);
-        let state = app_state(&off, registry, None, None, None).unwrap();
-        let app = build_router(&off, state).unwrap();
-        assert_eq!(
-            send_request(app, get("/status")).await.status(),
-            StatusCode::NOT_FOUND
-        );
+        // Off by itself, by following `preview = false`, or on despite it.
+        for (preview, status, served) in [
+            (None, Some(false), false),
+            (Some(false), None, false),
+            (Some(false), Some(true), true),
+        ] {
+            let mut config = make_test_config();
+            config.serve.preview = preview;
+            config.serve.status = status;
+            let config = Arc::new(config);
+            let state = app_state(&config, registry.clone(), None, None, None).unwrap();
+            let app = build_router(&config, state).unwrap();
+            let want = if served {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(
+                send_request(app, get("/status")).await.status(),
+                want,
+                "preview {preview:?}, status {status:?}"
+            );
+        }
     }
 
     #[tokio::test]

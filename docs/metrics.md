@@ -259,7 +259,11 @@ they were written to catch.
 **Exposure.** The metrics route is deliberately left out of the tile server's CORS
 layer, so a page in the operator's browser can't read it cross-origin even though the
 tile API allows any origin by default. On a publicly bound tile server, prefer a
-separate `[metrics] port` on an internal interface — or `enabled = false`.
+separate `[metrics] port` on an internal interface — or `enabled = false`. The
+[update status](serving.md#update-status) at `GET /status` *is* on the tile port and
+behind its CORS, naming every config source and when it changes; it follows
+`[serve] preview` unless `[serve] status` is set, so set `status = false` on a public
+server that shouldn't show that.
 
 **Reserved paths.** `[metrics] path` may not be `/health`, `/events` or `/status`; the server
 reports a config error at startup rather than letting the route collide.

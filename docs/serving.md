@@ -78,7 +78,7 @@ Sources added through the [admin API](admin-api.md) are served on the same route
 
 ### Update status
 
-`GET /status` tells, for each source of the config file, whether updates are waiting and how many, when its data last changed, and when its tiles were last updated or generated. It is read from memory (nothing touches the database or the MBTiles), so it can be polled. `[serve] status = false` turns it off (`404`). Sources added through the [admin API](admin-api.md) aren't listed (their ids may identify tenants); the admin API shows the same object as `status` in each [source view](admin-api.md#update-status).
+`GET /status` tells, for each source of the config file, whether updates are waiting and how many, when its data last changed, and when its tiles were last updated or generated. It is read from memory (nothing touches the database or the MBTiles), so it can be polled. `[serve] status = false` turns it off (`404`); unset, it follows `[serve] preview`, so a server with `preview = false` doesn't list its sources here either. Like the tiles, it answers any origin (the tile CORS settings apply), so on a publicly bound server anyone can read the config sources' ids and when they change: set `status = false` there unless that is fine (the admin API shows the same status behind its token). Sources added through the [admin API](admin-api.md) aren't listed (their ids may identify tenants); the admin API shows the same object as `status` in each [source view](admin-api.md#update-status).
 
 ```json
 {

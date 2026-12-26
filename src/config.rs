@@ -1000,7 +1000,7 @@ pub struct ServeConfig {
     /// Serve a map of every source at `/` (default: true).
     pub preview: Option<bool>,
     /// Serve the config file's sources' update status at `/status`
-    /// (default: true).
+    /// (default: as `preview`, which lists the same source names).
     pub status: Option<bool>,
     /// The address clients reach the server at, e.g. `https://tiles.example.com`
     /// behind a proxy. Used for the tile URLs in TileJSON; without it they are
@@ -1072,8 +1072,10 @@ impl ServeConfig {
         self.preview.unwrap_or(true)
     }
 
+    /// `status`, else `preview`'s setting: `/status` names the sources the
+    /// preview lists, so a server that hides them stays hidden.
     pub fn status_enabled(&self) -> bool {
-        self.status.unwrap_or(true)
+        self.status.unwrap_or_else(|| self.preview_enabled())
     }
 
     pub fn max_concurrent_renders(&self) -> usize {
