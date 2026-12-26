@@ -1431,14 +1431,16 @@ async fn drop_unheard(shared: &WorkerShared, source: &LiveSource) -> Heard {
         })
     };
     drop(store);
-    // Either way: a render in flight caches nothing under the old generation.
-    let dropped = if deleted.is_ok() {
-        unheard.tiles.as_slice()
-    } else {
-        &[]
-    };
     if let Some(cache) = &shared.outputs.cache {
-        cache.invalidate(source.name(), dropped.iter().copied());
+        if unheard.rendered {
+            // Its renders' tiles, stored or not (one may have been discarded
+            // and cached all the same)
+            cache.clear_source(source.name());
+        } else {
+            // Nothing rendered, nothing cached from it; a render in flight
+            // caches nothing under the old generation
+            cache.invalidate(source.name(), std::iter::empty());
+        }
     }
     match deleted {
         Ok(()) => Heard::Dropped {
