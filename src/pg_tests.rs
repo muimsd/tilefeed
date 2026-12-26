@@ -5779,10 +5779,11 @@ table = "parks"
     listener.abort();
 }
 
-/// A notification that arrives while a catch-up regeneration runs is applied
-/// to the served file at once, and again over the regenerated tiles once
-/// they are swapped in: the regeneration read the database before it, and
-/// must not take it away.
+/// A notification that arrives while a catch-up regeneration runs waits in
+/// the source's worker: the served file doesn't change under it, and once
+/// the regenerated tiles are swapped in it is applied over them (the
+/// regeneration read the database before it, and must not take it away).
+/// While it waits, the worker says so in its metrics.
 #[tokio::test]
 async fn a_notification_during_a_catch_up_regeneration_is_kept() {
     let Some(db) = TestDb::new_with_updates(
@@ -5835,15 +5836,25 @@ table = "parks"
         square(PARIS.0 + 0.001, PARIS.1, 0.0005)
     ))
     .await;
-    next_update(&mut rx, "it_rc_during").await;
-    assert!(
-        names(&*store.lock().await).contains("During"),
-        "applied at once"
+    let m = crate::metrics::metrics();
+    let held = || m.catchup_held_updates.with(&["it_rc_during"]).get();
+    for _ in 0..200 {
+        if held() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(held(), 1, "the update isn't held");
+    assert_eq!(m.catchup_regenerating.with(&["it_rc_during"]).get(), 1);
+    assert_eq!(
+        names(&*store.lock().await),
+        BTreeSet::from(["Luxembourg".to_string()]),
+        "the served file changed while it regenerated"
     );
 
     gate.go.notify_one();
     caught_up(&mut rx, &["it_rc_during"]).await;
-    // The swap put the regenerated tiles in; the update is applied again over them.
+    // The swap put the regenerated tiles in; the update is applied over them.
     let want = BTreeSet::from(["Gap".to_string(), "During".to_string()]);
     let mut seen = BTreeSet::new();
     for _ in 0..100 {
@@ -5857,7 +5868,205 @@ table = "parks"
         seen, want,
         "the update made during the regeneration was lost"
     );
+    assert_eq!(held(), 0);
+    assert_eq!(m.catchup_regenerating.with(&["it_rc_during"]).get(), 0);
     listener.abort();
+}
+
+/// The listener never waits for a source that regenerates: hundreds of
+/// notifications for it, held until its swap, don't delay another
+/// source's update, and all of them are applied once it is in.
+#[tokio::test]
+async fn a_regenerating_source_never_holds_up_another() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_rc_busy",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks SELECT g, 'p' || g, {} FROM generate_series(1, 300) g;
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_rcb_parks', '', 'it_rc_busy_a');
+             CREATE TABLE lakes (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO lakes VALUES (1, 'Before', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON lakes
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_rcb_lakes', '', 'it_rc_busy_b');",
+            square(PARIS.0, PARIS.1, 0.002),
+            square(TOKYO.0, TOKYO.1, 0.002),
+        ),
+        r#"
+[[sources]]
+name = "it_rc_busy_a"
+mbtiles_path = "{dir}/a.mbtiles"
+channel = "it_rc_busy_a"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_rcb_parks"
+schema = "it_rc_busy"
+table = "parks"
+
+[[sources]]
+name = "it_rc_busy_b"
+mbtiles_path = "{dir}/b.mbtiles"
+channel = "it_rc_busy_b"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_rcb_lakes"
+schema = "it_rc_busy"
+table = "lakes"
+"#,
+        "",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let a = Arc::new(Mutex::new(db.store(0)));
+    let b = Arc::new(Mutex::new(db.store(1)));
+    let (registry, mut rx, listener) = listen_to_config_sources(
+        &db,
+        HashMap::from([
+            ("it_rc_busy_a".to_string(), a.clone()),
+            ("it_rc_busy_b".to_string(), b.clone()),
+        ]),
+    );
+    let parks = |store: &MbtilesStore| names_at(store, "it_rcb_parks", PARIS, 12);
+    let gate = crate::updater::test::hold_next_regeneration("it_rc_busy_a");
+
+    kill_listener(&db, &registry, "it_rc_busy").await;
+    tokio::time::timeout(Duration::from_secs(30), gate.started.notified())
+        .await
+        .expect("no catch-up regeneration");
+    // 300 notifications for the regenerating source, then one for the other
+    db.exec("UPDATE parks SET name = name || '!'").await;
+    db.exec("UPDATE lakes SET name = 'After' WHERE id = 1")
+        .await;
+    let updated = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), next_update(&mut rx, "it_rc_busy_b"))
+        .await
+        .expect("the other source's update waited for the regeneration");
+    assert!(updated.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        names_at(&*b.lock().await, "it_rcb_lakes", TOKYO, 12),
+        BTreeSet::from(["After".to_string()])
+    );
+    let held = || {
+        crate::metrics::metrics()
+            .catchup_held_updates
+            .with(&["it_rc_busy_a"])
+            .get()
+    };
+    for _ in 0..200 {
+        if held() == 300 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(held(), 300, "the regenerating source's updates aren't held");
+    assert!(
+        parks(&*a.lock().await).iter().all(|n| !n.ends_with('!')),
+        "applied before the swap"
+    );
+
+    gate.go.notify_one();
+    let want: BTreeSet<String> = (1..=300).map(|g| format!("p{g}!")).collect();
+    let mut seen = BTreeSet::new();
+    for _ in 0..200 {
+        seen = parks(&*a.lock().await);
+        if seen == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen, want, "held updates lost");
+    listener.abort();
+}
+
+/// A shutdown during a catch-up regeneration stops it at once (the worker
+/// doesn't wait for it to finish) and leaves its scratch file, which a
+/// cancelled build may still be writing, for the next start to remove.
+#[tokio::test]
+async fn shutdown_stops_a_catch_up_regeneration_at_once() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_rc_stop",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_rcs_parks', '', 'it_rc_stop');",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        r#"
+[[sources]]
+name = "it_rc_stop"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "it_rcs_parks"
+schema = "it_rc_stop"
+table = "parks"
+"#,
+        "channel = \"it_rc_stop\"",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let registry = crate::registry::tests::registry_for(
+        &db.config,
+        HashMap::from([("it_rc_stop".to_string(), store.clone())]),
+    );
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let listener = tokio::spawn(crate::updater::start_listener_until(
+        Arc::new(db.config.clone()),
+        registry.clone(),
+        UpdateOutputs::default(),
+        Some(stopped),
+    ));
+    // Holds the regeneration as a long one would run
+    let gate = crate::updater::test::hold_next_regeneration("it_rc_stop");
+    kill_listener(&db, &registry, "it_rc_stop").await;
+    tokio::time::timeout(Duration::from_secs(30), gate.started.notified())
+        .await
+        .expect("no catch-up regeneration");
+
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), listener)
+        .await
+        .expect("the shutdown waited for the regeneration")
+        .unwrap()
+        .unwrap();
+    let source = &db.config.sources[0];
+    let scratch = crate::updater::catchup_scratch(source);
+    assert!(
+        std::path::Path::new(&scratch).exists(),
+        "removed while its writer may still run"
+    );
+    assert_eq!(
+        crate::metrics::metrics()
+            .catchup_regenerating
+            .with(&["it_rc_stop"])
+            .get(),
+        0
+    );
+    assert_eq!(
+        names_at(&*store.lock().await, "it_rcs_parks", PARIS, 12),
+        BTreeSet::from(["Luxembourg".to_string()]),
+        "swapped in"
+    );
+    // The next start
+    crate::filewatch::remove_stale_scratch(source);
+    assert!(!std::path::Path::new(&scratch).exists());
 }
 
 /// An admin source serving a file tilefeed doesn't generate has its stored
