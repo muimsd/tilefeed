@@ -520,7 +520,10 @@ Incremental updates find a changed row by the id its notification gives:
   column's index is used and another spelling of the same value finds the
   row: an upper-case uuid, or `1.5` for a numeric `1.50`. An id the type
   rejects (a malformed uuid, or one a domain's `CHECK` refuses) is ignored
-  with a warning, without holding up the rest of its batch. A type without an `=`
+  with a warning, without holding up the rest of its batch; whether it does
+  is decided by casting each id alone. Any other error of the lookup (a
+  `filter` dividing by zero on the changed row) fails the batch, which is
+  retried, as for integer ids. A type without an `=`
   operator (`json`) is compared as text, which no index answers.
 
 The notify function of [`sql/setup_notify.sql`](../sql/setup_notify.sql)
