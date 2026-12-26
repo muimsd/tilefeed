@@ -79,7 +79,13 @@ async-stream = "0.3"
 
 [package.metadata.deb]
 maintainer = "muimsd"
-depends = "$auto"
+# The release binary is linked against glibc 2.28's symbols (GLIBC_FLOOR in
+# .github/workflows/release.yml, which fails a binary that needs a newer one)
+# and needs only libc6's libraries. `$auto` gave `libc6 (>= 2.34)`, which
+# Debian 10 and Ubuntu 20.04 refuse: the binary links libpthread.so.0 and
+# libdl.so.2 (merged into libc.so.6 in glibc 2.34) without using a symbol of
+# them, and dpkg-shlibdeps on the runner's 2.39 maps those to 2.34.
+depends = "libc6 (>= 2.28)"
 section = "utils"
 priority = "optional"
 assets = [

@@ -124,7 +124,14 @@ jobs:
             echo "::error::tilefeed needs GLIBC_$NEWEST, newer than the $GLIBC_FLOOR floor"
             exit 1
           fi
-          objdump -p "$BIN" | grep NEEDED
+          # The .deb's Depends (Cargo.toml) is written by hand as libc6 alone
+          NEEDED=$(objdump -p "$BIN" | awk '/NEEDED/ {print $2}')
+          echo "$NEEDED"
+          OTHER=$(echo "$NEEDED" | grep -Ev '^(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|ld-linux.*)$' || true)
+          if [ -n "$OTHER" ]; then
+            echo "::error::tilefeed links libraries libc6 doesn't provide: $OTHER (update the .deb's depends in Cargo.toml)"
+            exit 1
+          fi
       - name: Package tar.gz
         run: tar czf "$ARCHIVE" -C target/${{ matrix.target }}/release tilefeed
       - name: Package .deb
@@ -133,6 +140,11 @@ jobs:
         run: |
           cargo deb --no-build --target ${{ matrix.target }} --output "$DEB"
           dpkg-deb --info "$DEB"
+          DEPENDS=$(dpkg-deb -f "$DEB" Depends)
+          if [ "$DEPENDS" != "libc6 (>= $GLIBC_FLOOR)" ]; then
+            echo "::error::.deb Depends is '$DEPENDS', not libc6 (>= $GLIBC_FLOOR): update Cargo.toml"
+            exit 1
+          fi
       - name: Package .rpm
         if: matrix.rpm
         run: |
