@@ -216,8 +216,9 @@ up to date, since nothing says what changed in the gap:
   render afresh on their next request. A running
   [pre-build](memory-backend.md) writes nothing more and starts over. Then
   `bounds` widens to the data's current extent (rows added outside it would
-  otherwise never render) in the background, two sources at a time, retried
-  with backoff until it works; if it grew, the tile cache is cleared again and
+  otherwise never render) in the background, two sources at a time and once
+  per source (a newer reconnect replaces a widening still running), tried 5
+  times with backoff; if it grew, the tile cache is cleared again and
   clients get another `update_complete` without `areas`.
 - **Sources tilefeed generates** (the config file's) are generated again with
   their own backend into a scratch file beside the MBTiles
@@ -228,7 +229,9 @@ up to date, since nothing says what changed in the gap:
   once), and are then applied over them, 1,000 at a time. A batch of them
   that still fails after the usual retries isn't dropped: the source catches
   up again, reading those rows from the database. So a change made during
-  the regeneration is never lost to it. While updates wait, the log says
+  the regeneration is never lost to it. The catch-up is published
+  (`publish_on_generate`) and announced (`generate_complete`) once those
+  updates are in. While updates wait, the log says
   so every 30 seconds, and `tilefeed_catchup_regenerating` and
   `tilefeed_catchup_held_updates` show it. Other sources' updates never wait
   for it. One source regenerates at a time (`memory` and `auto` builds also
@@ -251,8 +254,12 @@ up to date, since nothing says what changed in the gap:
   crash journal, so the next attempt steps down as a startup generation
   would.
 
+  Two tilefeed processes serving the same config use the same scratch file;
+  a lock beside it (`.catchup.lock`) keeps one from removing or generating
+  into it while the other does, and the second tries again 30 seconds later.
+
   While a source catches up, `<mbtiles_path>.pending-catchup` is beside its
-  MBTiles. A tilefeed stopped or killed before the catch-up ends leaves it,
+  MBTiles, until every held update is applied. A tilefeed stopped or killed before the catch-up ends leaves it,
   and the next start catches the source up as soon as it LISTENs, also under
   `serve --skip-generate` and `watch`, which don't generate at startup. A
   startup generation removes it.

@@ -5854,19 +5854,12 @@ table = "parks"
 
     gate.go.notify_one();
     caught_up(&mut rx, &["it_rc_during"]).await;
-    // The swap put the regenerated tiles in; the update is applied over them.
-    let want = BTreeSet::from(["Gap".to_string(), "During".to_string()]);
-    let mut seen = BTreeSet::new();
-    for _ in 0..100 {
-        seen = names(&*store.lock().await);
-        if seen == want {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // The swap put the regenerated tiles in, and the update is applied over
+    // them before the catch-up is told (and published).
     assert_eq!(
-        seen, want,
-        "the update made during the regeneration was lost"
+        names(&*store.lock().await),
+        BTreeSet::from(["Gap".to_string(), "During".to_string()]),
+        "told before the update made during the regeneration was in, or it was lost"
     );
     assert_eq!(held(), 0);
     assert_eq!(m.catchup_regenerating.with(&["it_rc_during"]).get(), 0);
