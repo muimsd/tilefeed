@@ -880,6 +880,7 @@ mod tests {
                 sslrootcert: None,
                 statement_timeout_ms: None,
                 application_name: None,
+                jit: false,
             },
             sources: vec![SourceConfig {
                 name: "test_source".to_string(),

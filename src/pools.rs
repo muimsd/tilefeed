@@ -35,6 +35,7 @@ pub struct PoolKey {
     sslrootcert: Option<String>,
     statement_timeout_ms: Option<u64>,
     application_name: Option<String>,
+    jit: bool,
     /// SHA-256 of the password: a changed password is a new pool, and the
     /// key holds no copy of it.
     password: [u8; 32],
@@ -51,6 +52,7 @@ impl PoolKey {
             sslrootcert: db.sslrootcert.clone(),
             statement_timeout_ms: db.statement_timeout_ms,
             application_name: db.application_name.clone(),
+            jit: db.jit,
             password: Sha256::digest(db.password.as_bytes()).into(),
         }
     }
@@ -177,6 +179,7 @@ mod tests {
             sslrootcert: None,
             statement_timeout_ms: None,
             application_name: None,
+            jit: false,
         }
     }
 
@@ -220,6 +223,22 @@ mod tests {
         assert!(!Arc::ptr_eq(&plain, &named));
         assert!(!Arc::ptr_eq(&plain, &timed));
         assert!(!Arc::ptr_eq(&named, &timed));
+        // Without a password (trust authentication), as JIT is the point.
+        let trusted = || -> DatabaseConfig {
+            serde_json::from_value(serde_json::json!({
+                "host": "127.0.0.1", "port": 1, "user": "carol", "dbname": "tenant",
+                "sslmode": "disable",
+            }))
+            .unwrap()
+        };
+        let off = pools.get(&trusted()).unwrap();
+        let kept = pools
+            .get(&DatabaseConfig {
+                jit: true,
+                ..trusted()
+            })
+            .unwrap();
+        assert!(!Arc::ptr_eq(&off, &kept), "JIT kept is another pool");
     }
 
     #[test]

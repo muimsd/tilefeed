@@ -144,6 +144,7 @@ min_zoom = 6   # only in tiles at zoom 6-14 (the source's max_zoom)
 | `sslrootcert` | string | no | PEM file with the CA certificate(s) to verify the server against. Required for `verify-ca`; for `verify-full` defaults to the bundled Mozilla (webpki) roots |
 | `statement_timeout_ms` | int | no | `statement_timeout` of every connection, in milliseconds; `0` turns it off. Unset: the server's default (a role's `ALTER ROLE … SET statement_timeout`, say), except in [`[source_pools]`](#source_pools) pools, which use `query_timeout_secs`. |
 | `application_name` | string | no | `application_name` of every connection (1–63 printable ASCII characters), as `pg_stat_activity` shows it |
+| `jit` | bool | no | `true` keeps the server's JIT setting. Unset or `false` (default): every connection runs with `jit = off` (see [JIT](#jit)) |
 
 `statement_timeout_ms` and `application_name` are sent when each connection
 opens (`statement_timeout` as the startup option `-c statement_timeout=…`,
@@ -165,6 +166,31 @@ key is part of what a build's work file and crash journal are matched by, so
 statement_timeout_ms = 600000          # 10 minutes, this process only
 application_name = "tile-build-42"     # find its backends in pg_stat_activity
 ```
+
+#### JIT
+
+By default every connection tilefeed makes runs with PostgreSQL's JIT
+compilation off: once connected, before its first query, each connection runs
+`SET jit = off` (the pools for generation, renders and updates, source and admin
+pools, memory backend loads, and the LISTEN connection), one round trip per new
+connection. PostgreSQL decides to JIT-compile a query by its estimated cost, and a
+low-zoom tile's query over a large table is estimated far past its thresholds
+although it runs in a fraction of a second: on a million points, the zoom-0 tile
+query took 1.5 s with JIT (PostgreSQL's default), 1.4 s of it compiling, and
+0.13 s without. Tile queries are short and gain nothing from JIT.
+
+`jit = true` runs no such statement and keeps the server's (or role's or
+database's) setting. A [source's `database`](#sourcesdatabase) inherits
+`[database]`'s `jit` unless it sets its own. It is not a startup option, so a
+pooler that rejects unknown startup parameters (PgBouncer, RDS Proxy) connects as
+before. Behind a pooler in transaction pooling mode, the `SET` applies to the
+server connection it ran on, which other clients of the pooler may then use with
+JIT off too (harmless: JIT only changes how fast a query runs), while tilefeed's
+later queries may run on another one, with the server's setting; there, turn JIT
+off for tilefeed's role instead (`ALTER ROLE … SET jit = off`).
+PostgreSQL 10 and older have no `jit` setting; there the statement is skipped
+(logged at debug level). `jit` isn't part of what a build's work file and crash
+journal are matched by.
 
 `sslmode` applies to both the connection pool and the LISTEN/NOTIFY connection:
 
@@ -366,7 +392,7 @@ A source's own connection settings. Every key left out comes from `[database]`.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `host`, `port`, `dbname`, `user`, `sslmode`, `sslrootcert`, `statement_timeout_ms`, `application_name` | | As in `[database]` |
+| `host`, `port`, `dbname`, `user`, `sslmode`, `sslrootcert`, `statement_timeout_ms`, `application_name`, `jit` | | As in `[database]` |
 | `password` | string | The password. Not with `password_env`. |
 | `password_env` | string | Read the password from this environment variable instead (for admin API definitions it must start with `[admin] password_env_prefix`) |
 

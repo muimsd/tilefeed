@@ -122,6 +122,15 @@ pub struct DatabaseConfig {
     /// it.
     #[serde(default)]
     pub application_name: Option<String>,
+    /// Keep the server's JIT setting. Unset or false: every connection runs
+    /// `SET jit = off` once it is made ([`session_setup`](Self::session_setup)),
+    /// as tile queries are short and JIT compiling them took most of a
+    /// zoom-0 tile's time. Not a startup option: poolers that reject unknown
+    /// startup parameters, and PostgreSQL 10 and older (no `jit`, and an
+    /// unknown `-c` setting fails the connection), would refuse every
+    /// connection.
+    #[serde(default)]
+    pub jit: bool,
 }
 
 /// Written by hand so the password never reaches a log line or error message.
@@ -139,6 +148,7 @@ impl std::fmt::Debug for DatabaseConfig {
             .field("sslrootcert", &self.sslrootcert)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
             .field("application_name", &self.application_name)
+            .field("jit", &self.jit)
             .finish()
     }
 }
@@ -178,6 +188,8 @@ pub struct SourceDatabaseConfig {
     pub sslrootcert: Option<String>,
     pub statement_timeout_ms: Option<u64>,
     pub application_name: Option<String>,
+    /// `[database] jit` of this source's connections; unset: `[database]`'s.
+    pub jit: Option<bool>,
 }
 
 impl std::fmt::Debug for SourceDatabaseConfig {
@@ -193,6 +205,7 @@ impl std::fmt::Debug for SourceDatabaseConfig {
             .field("sslrootcert", &self.sslrootcert)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
             .field("application_name", &self.application_name)
+            .field("jit", &self.jit)
             .finish()
     }
 }
@@ -307,6 +320,7 @@ impl SourceDatabaseConfig {
                 .application_name
                 .clone()
                 .or_else(|| default.application_name.clone()),
+            jit: self.jit.unwrap_or(default.jit),
         })
     }
 
@@ -1149,6 +1163,10 @@ pub fn statement_timeout_option(ms: u64) -> String {
     format!("-c statement_timeout={ms}")
 }
 
+/// The statement turning JIT off on a new connection (see
+/// [`DatabaseConfig::jit`]).
+pub const JIT_OFF_SQL: &str = "SET jit = off";
+
 impl DatabaseConfig {
     /// Read `password_env` into `password`, leaving `password_env` unset so
     /// that the loaded config passes `validate` again (run by `load_config`,
@@ -1179,6 +1197,14 @@ impl DatabaseConfig {
             cfg.options(statement_timeout_option(ms));
         }
         cfg
+    }
+
+    /// What every new connection runs before its first query: `SET jit =
+    /// off` unless [`jit`](Self::jit) keeps the server's
+    /// ([`crate::postgis::set_up_session`]: the pools' `post_create` hook
+    /// and the LISTEN connection).
+    pub fn session_setup(&self) -> Option<&'static str> {
+        (!self.jit).then_some(JIT_OFF_SQL)
     }
 
     /// A host starting with `/` is a Unix-socket directory. PostgreSQL does
@@ -1888,6 +1914,7 @@ mod tests {
             sslrootcert: Some("/ca.pem".into()),
             statement_timeout_ms: None,
             application_name: None,
+            jit: false,
         };
         let with = |json: &str| -> String {
             let db: SourceDatabaseConfig = serde_json::from_str(json).unwrap();
@@ -1968,6 +1995,7 @@ mod tests {
                 sslrootcert: None,
                 statement_timeout_ms: None,
                 application_name: None,
+                jit: false,
             },
             sources,
             updates: UpdateConfig::default(),
@@ -2348,6 +2376,7 @@ mod tests {
             sslrootcert: None,
             statement_timeout_ms: None,
             application_name: None,
+            jit: false,
         };
         let cfg = db.pg_config();
         assert_eq!(cfg.get_ssl_mode(), tokio_postgres::config::SslMode::Require);
@@ -2361,7 +2390,12 @@ mod tests {
         let db = parse_database("").unwrap();
         let cfg = db.pg_config();
         assert_eq!(cfg.get_application_name(), None, "unset: as before");
-        assert_eq!(cfg.get_options(), None);
+        assert_eq!(cfg.get_options(), None, "no startup options: as before");
+        assert_eq!(
+            db.session_setup(),
+            Some("SET jit = off"),
+            "JIT off by default"
+        );
 
         let db =
             parse_database("statement_timeout_ms = 600000\napplication_name = \"tile-build-7\"")
@@ -2375,6 +2409,42 @@ mod tests {
             shown.contains("tile-build-7") && !shown.contains("\"p\""),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn jit_true_keeps_the_servers_jit() {
+        let db = parse_database("jit = true").unwrap();
+        assert!(db.jit);
+        assert_eq!(db.session_setup(), None);
+        assert_eq!(db.pg_config().get_options(), None);
+        let db = parse_database("jit = true\nstatement_timeout_ms = 5").unwrap();
+        assert_eq!(db.pg_config().get_options(), Some("-c statement_timeout=5"));
+        let db = parse_database("jit = false\nstatement_timeout_ms = 7").unwrap();
+        assert_eq!(db.session_setup(), Some("SET jit = off"));
+        assert_eq!(db.pg_config().get_options(), Some("-c statement_timeout=7"));
+        // From the environment too, where every value is a string.
+        let toml = format!(
+            "[database]\nhost = \"db\"\nport = 5432\nuser = \"u\"\ndbname = \"d\"\n\n{ONE_SOURCE}"
+        );
+        let cfg = load_with_env(&toml, &[("TILES_DATABASE__JIT", "true")]).unwrap();
+        assert!(cfg.database.jit);
+        let cfg = load_with_env(&toml, &[]).unwrap();
+        assert!(!cfg.database.jit);
+    }
+
+    #[test]
+    fn a_source_database_inherits_jit_unless_it_sets_its_own() {
+        let resolve = |default: &str, json: &str| {
+            serde_json::from_str::<SourceDatabaseConfig>(json)
+                .unwrap()
+                .resolve_for_pool(&parse_database(default).unwrap())
+                .unwrap()
+                .jit
+        };
+        assert!(!resolve("", "{}"));
+        assert!(resolve("jit = true", "{}"));
+        assert!(!resolve("jit = true", r#"{"jit": false}"#));
+        assert!(resolve("", r#"{"jit": true}"#));
     }
 
     #[test]

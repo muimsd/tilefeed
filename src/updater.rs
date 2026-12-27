@@ -172,16 +172,16 @@ async fn fill_batch<T>(
     batch
 }
 
-/// LISTEN on every source's channel and dispatch notifications until the
-/// connection is lost. With `catch_up`, once LISTEN is in place every source
-/// is brought up to date, for the notifications missed while no connection
-/// listened.
-async fn run_listener(
+/// The LISTEN connection: its client, the task pumping its messages (stops
+/// when dropped) and the notifications it receives. Set up as the pools'
+/// connections are ([`crate::postgis::set_up_session`]).
+pub(crate) async fn connect_listener(
     listen_db: &crate::config::DatabaseConfig,
-    registry: &Arc<Registry>,
-    workers: &Workers,
-    catch_up: bool,
-) -> Result<()> {
+) -> Result<(
+    tokio_postgres::Client,
+    AbortOnDrop,
+    tokio::sync::mpsc::UnboundedReceiver<tokio_postgres::Notification>,
+)> {
     let tls = crate::pgtls::make_tls_connector(listen_db)?;
     let (client, mut connection) = listen_db.pg_config().connect(tls).await.with_context(|| {
         format!(
@@ -190,7 +190,7 @@ async fn run_listener(
         )
     })?;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<tokio_postgres::Notification>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<tokio_postgres::Notification>();
 
     let pump = tokio::spawn(async move {
         let mut stream = futures_util::stream::poll_fn(move |cx| connection.poll_message(cx));
@@ -215,7 +215,26 @@ async fn run_listener(
     });
     // Dropping the client alone leaves the pump running while a query is
     // still in flight; it must stop with this connection.
-    let _pump = AbortOnDrop(pump);
+    let pump = AbortOnDrop(pump);
+    if let Some(setup) = listen_db.session_setup() {
+        crate::postgis::set_up_session(&client, setup)
+            .await
+            .context("Failed to set up the LISTEN/NOTIFY connection")?;
+    }
+    Ok((client, pump, rx))
+}
+
+/// LISTEN on every source's channel and dispatch notifications until the
+/// connection is lost. With `catch_up`, once LISTEN is in place every source
+/// is brought up to date, for the notifications missed while no connection
+/// listened.
+async fn run_listener(
+    listen_db: &crate::config::DatabaseConfig,
+    registry: &Arc<Registry>,
+    workers: &Workers,
+    catch_up: bool,
+) -> Result<()> {
+    let (client, _pump, mut rx) = connect_listener(listen_db).await?;
 
     let mut changes = registry.subscribe();
     let mut listening = BTreeSet::new();
@@ -250,7 +269,7 @@ async fn run_listener(
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

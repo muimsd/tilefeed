@@ -174,6 +174,7 @@ pub(crate) fn fingerprint(source: &SourceConfig, kind: &str, zooms: (u8, u8)) ->
         db.sslrootcert = None;
         db.statement_timeout_ms = None;
         db.application_name = None;
+        db.jit = None;
     }
     let definition = serde_json::to_string(&s).unwrap_or_default();
     let mut h = Sha256::new();
@@ -880,6 +881,7 @@ mod tests {
         let a = with_db(serde_json::json!({
             "host": "db", "user": "reader", "password_env": "PG_A",
             "statement_timeout_ms": 600000, "application_name": "tile-build-1",
+            "jit": true,
         }));
         let b = with_db(serde_json::json!({
             "host": "db", "user": "reader", "password": "other",
