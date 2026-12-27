@@ -16,6 +16,7 @@ pub async fn validate_config(config: &AppConfig, pools: &Pools) -> Result<bool> 
     };
 
     let mut all_valid = true;
+    let mut warned = false;
 
     for source in &config.sources {
         println!("Source: {}", source.name);
@@ -51,12 +52,17 @@ pub async fn validate_config(config: &AppConfig, pools: &Pools) -> Result<bool> 
             );
 
             match reader.validate_layer(layer).await {
-                Ok(issues) => {
-                    if issues.is_empty() {
+                Ok(checks) => {
+                    // Warnings don't fail validation.
+                    for warning in &checks.warnings {
+                        warned = true;
+                        println!("    WARNING: {}", warning);
+                    }
+                    if checks.issues.is_empty() {
                         println!("    OK");
                     } else {
                         all_valid = false;
-                        for issue in &issues {
+                        for issue in &checks.issues {
                             println!("    ISSUE: {}", issue);
                         }
                     }
@@ -74,7 +80,9 @@ pub async fn validate_config(config: &AppConfig, pools: &Pools) -> Result<bool> 
         println!();
     }
 
-    if all_valid {
+    if all_valid && warned {
+        println!("All validations passed, with warnings above.");
+    } else if all_valid {
         println!("All validations passed.");
     } else {
         println!("Some validations failed. See issues above.");
