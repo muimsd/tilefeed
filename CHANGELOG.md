@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-27
+
 ### Added
 
 - **Connections run with PostgreSQL's JIT off.** PostgreSQL JIT-compiles a query by its estimated cost, and a low-zoom tile query over a large table is estimated far past the thresholds while it runs in a fraction of a second: on a million points, the zoom-0 tile took 1.5 s with JIT on (the server default), 1.4 s of it compiling, and 0.13 s with it off. Every connection tilefeed makes (pools, source and admin pools, memory-backend loads, the LISTEN connection) now runs `SET jit = off` once connected, one round trip per new connection; it is not a startup option, so poolers that reject unknown startup parameters are unaffected, and on PostgreSQL 10 and older, which have no `jit`, it is skipped. `[database] jit = true` (or a source's `database.jit`) keeps the server's setting. See [JIT](docs/configuration.md#jit).
