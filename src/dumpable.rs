@@ -14,8 +14,8 @@
 //! What it doesn't cover: root with `CAP_SYS_PTRACE`, anyone who can read the
 //! config file or `.env`, and the programs tilefeed starts. execve makes an
 //! ordinary program dumpable again, so Tippecanoe, ogr2ogr, `aws` and a
-//! `[publish]` command have /proc files of their own, readable as before, and
-//! they inherit tilefeed's environment.
+//! `[publish]` command have /proc files of their own, readable as before;
+//! `child_env.rs` leaves tilefeed's secrets out of their environment.
 //!
 //! What tilefeed reads of itself still answers: `/proc/self/cgroup`,
 //! `/proc/meminfo` and `/sys/fs/cgroup` (`memory/sysmem.rs`), and what std,

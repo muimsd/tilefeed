@@ -1,5 +1,10 @@
+// Tests start processes directly; the binary builds every child with
+// `child_env` (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod admin;
 mod cache;
+mod child_env;
 mod config;
 mod diff;
 mod dumpable;
@@ -202,6 +207,8 @@ async fn run(dumps: dumpable::Outcome) -> Result<()> {
             shutdown::install();
             // Commands that need the full config
             let app_config = Arc::new(config::load_config(&cli.config)?);
+            // Before any child starts: they don't get these secrets.
+            child_env::configure(&app_config);
             memory::budget::configure(&app_config.memory);
             memory::crash::configure(&app_config.memory);
             let publisher =

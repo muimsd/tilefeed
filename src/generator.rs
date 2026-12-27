@@ -182,7 +182,7 @@ pub fn record_generation(source: &str, started: std::time::Instant, result: &Res
 /// Check if a required external binary is available on PATH or at the given path
 pub fn check_binary(name: &str, custom_path: Option<&str>) -> Result<()> {
     let bin = custom_path.unwrap_or(name);
-    match std::process::Command::new(bin)
+    match crate::child_env::std_command(bin)
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -432,7 +432,7 @@ pub(crate) async fn generate_with_tippecanoe(
     let geojson_files = export_all_layers(source, reader, &temp_dir.0, true).await?;
 
     let bin = tippecanoe_bin.unwrap_or("tippecanoe");
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = crate::child_env::command(bin);
     // A generation dropped before it finishes (shutdown, a catch-up given
     // up) must not leave Tippecanoe writing its output.
     cmd.kill_on_drop(true);
@@ -547,7 +547,7 @@ async fn generate_with_gdal(
     for (i, exported) in geojson_files.iter().enumerate() {
         let layer_name = &exported.name;
         let bin = ogr2ogr_bin.unwrap_or("ogr2ogr");
-        let mut cmd = tokio::process::Command::new(bin);
+        let mut cmd = crate::child_env::command(bin);
         cmd.kill_on_drop(true);
 
         if i == 0 {

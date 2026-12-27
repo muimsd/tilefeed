@@ -259,6 +259,7 @@ pub fn build_admin(
 ) -> Result<AdminServer> {
     let admin = config.admin.clone().context("[admin] is not configured")?;
     let token_env = admin.token_env();
+    crate::child_env::hide(token_env);
     let token = std::env::var(token_env).unwrap_or_default();
     if token.trim().len() < MIN_TOKEN_LEN {
         bail!(
