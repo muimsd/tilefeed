@@ -565,11 +565,15 @@ tilefeed's, and the hash doesn't change with them:
 
 Only these types have a key the same in every session: `smallint`,
 `integer`, `bigint`, `uuid`, `text`, `varchar`, `char`, `numeric`, `date`,
-`timestamp`, `timestamptz`, `time` and `timetz`, and domains over them. Any
-other id type still works, hashed from its text, but that text may change
-with the session's settings: an update written by a session with other
-settings than tilefeed's may miss its row, and the MVT ids may change with
-tilefeed's settings. `tilefeed validate` reports such an id column and why:
+`timestamp`, `timestamptz`, `time`, `timetz`, `boolean`, `oid`, `name`,
+`inet`, `cidr`, `macaddr` and `macaddr8` (PostgreSQL's own, in
+`pg_catalog`: a type of the same name in another schema isn't one of them),
+enums, and the `citext` extension's type, and domains over them. Any other
+id type still works, hashed from its text, but that text may change with
+the session's settings: an update written by a session with other settings
+than tilefeed's may miss its row, and the MVT ids may change with
+tilefeed's settings. `tilefeed validate` reports such an id column and why,
+as an issue (it fails, with exit code 1):
 
 - `real`, `double precision` (`extra_float_digits`), `interval`
   (`IntervalStyle`), `money` (`lc_monetary`), `bytea` (`bytea_output`);
@@ -578,9 +582,11 @@ tilefeed's settings. `tilefeed validate` reports such an id column and why:
   composite with a `float8` field `extra_float_digits`);
 - `regclass`, `regtype` and the other `reg*` types (`search_path`);
 - types without `=` (`point`, `polygon`), whose rows an update finds by
-  comparing every row's text, which no index answers;
-- any other type (`geometry`, `inet`, an enum, `citext`, …), which tilefeed
-  doesn't know to keep its text.
+  comparing every row's text, which no index answers.
+
+Any other type (`geometry`, `jsonb`, an extension's type, …), which
+tilefeed doesn't know to keep its text, gets a warning, which doesn't fail
+`validate`.
 
 Use an integer, uuid or text id instead.
 

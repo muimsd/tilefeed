@@ -11121,6 +11121,8 @@ async fn validate_reports_id_types_without_a_stable_key() {
         // Named like stable types, but not pg_catalog's or the extension's.
         ("fake_texts", "it_validate_stable.text", "no = operator"),
         ("fake_dates", "it_validate_stable.date", "no = operator"),
+        // Not pg_catalog's float8: its text follows no setting of floats.
+        ("fake_floats", "it_validate_stable.float8", "no = operator"),
         (
             "fake_citexts",
             "it_validate_stable_other.citext",
@@ -11171,9 +11173,10 @@ async fn validate_reports_id_types_without_a_stable_key() {
          CREATE EXTENSION citext SCHEMA {s};
          DROP SCHEMA IF EXISTS {other} CASCADE;
          CREATE SCHEMA {other};
-         {}{}{}",
+         {}{}{}{}",
         fake(s, "text"),
         fake(s, "date"),
+        fake(s, "float8"),
         fake(other, "citext"),
     );
     let mut layers = String::new();
