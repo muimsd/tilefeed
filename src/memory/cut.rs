@@ -27,7 +27,7 @@ use crate::tiles::TileCoord;
 /// ground) a geometry still counts as touching it. `ST_Intersects` counts a
 /// geometry on the edge, and projecting both to Web Mercator can move either
 /// by a rounding error.
-const EDGE_EPS: f64 = 1e-15;
+pub(crate) const EDGE_EPS: f64 = 1e-15;
 
 /// The most rounds of dropping and simplifying a too-big tile goes through.
 const MAX_ROUNDS: u32 = 10;

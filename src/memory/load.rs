@@ -55,6 +55,12 @@ pub(crate) enum Area {
 /// however its segments bend between the two projections: projecting a box
 /// gives the box of the projected geometry, axis by axis.
 pub(crate) fn mercator_box(t: TileCoord, pad: f64) -> Bounds {
+    mercator_box_with_margin(t, pad, crate::generator::EXTENT_MARGIN_DEG)
+}
+
+/// [`mercator_box`] grown by `margin` degrees instead of
+/// [`crate::generator::EXTENT_MARGIN_DEG`].
+fn mercator_box_with_margin(t: TileCoord, pad: f64, margin: f64) -> Bounds {
     let n = (1u64 << t.z) as f64;
     let lon = |x: f64| x / n * 360.0 - 180.0;
     let lat = |y: f64| {
@@ -70,7 +76,7 @@ pub(crate) fn mercator_box(t: TileCoord, pad: f64) -> Bounds {
         }
     };
     let (x, y) = (f64::from(t.x), f64::from(t.y));
-    let m = crate::generator::EXTENT_MARGIN_DEG;
+    let m = margin;
     Bounds {
         min_lon: (lon(x - pad) - m).max(-180.0),
         min_lat: (lat(y + 1.0 + pad) - m).max(-90.0),
@@ -171,6 +177,19 @@ async fn layer_query(
             Some(super::cut::tile_rect(*t)),
         ),
     };
+    // A tile's own square, as the cut tests a row against it
+    // ([`super::cut::tile_rect`], to within its `EDGE_EPS`), without the
+    // margin the load's box has: what its first points are chosen from.
+    let tile_square = match area {
+        Area::Tile(t) => {
+            let b = mercator_box_with_margin(*t, 0.0, super::cut::EDGE_EPS * 360.0);
+            Some(format!(
+                "ST_MakeEnvelope({:?}, {:?}, {:?}, {:?}, 4326)",
+                b.min_lon, b.min_lat, b.max_lon, b.max_lat
+            ))
+        }
+        _ => None,
+    };
     let touches = |col: &str| {
         if by_box {
             format!("{col} && {envelope}")
@@ -213,22 +232,19 @@ async fn layer_query(
                 .map_or(String::new(), |f| format!(" AND ({f})"));
             let table = format!("{}.{}", quote(schema), quote(&layer.table));
             // The rows a tile's first point is chosen from are those the cut
-            // chooses it from: the rows loaded before thinning, whose
-            // geometry is in the tile. A multipoint's box can meet the tile
-            // with none of its points inside.
-            let candidates = |side: &str, col: &str, col_4326: &str| {
-                let exact = if by_box {
-                    format!(
-                        " AND (GeometryType({col}) = 'POINT' OR ST_Intersects({col_4326}, {envelope}))"
-                    )
-                } else {
-                    String::new()
-                };
+            // chooses it from: the rows loaded before thinning whose
+            // geometry is in the tile's own square. The load's box is wider
+            // (a point just outside the tile is loaded), and a multipoint's
+            // box can meet the tile with none of its points inside.
+            let candidates = |side: &str, col_4326: &str| {
+                let exact = tile_square.as_ref().map_or(String::new(), |square| {
+                    format!(" AND ST_Intersects({col_4326}, {square})")
+                });
                 format!("FROM {table} WHERE {side}{exact}{filter}{within_limit}")
             };
             let first = |rows: &str,
                          point: &str,
-                         within: bool,
+                         within: Option<&str>,
                          walk: Option<&crate::postgis::PointWalk>| {
                 reader.first_point(crate::postgis::first_point_sql(
                     &id, point, rows, within, walk,
@@ -243,17 +259,19 @@ async fn layer_query(
                 reads_keep = true;
                 let points = candidates(
                     &format!("{geom_side} AND GeometryType({g}) IN ('POINT', 'MULTIPOINT')"),
-                    &g,
                     &geom_4326,
                 );
                 // The layer's own points may walk (a label column's are scanned).
                 let walk = reader.point_walk(client, layer, geom_col).await;
-                let mut firsts = vec![first(&points, &geom_4326, false, walk.as_ref())];
+                let mut firsts = vec![first(&points, &geom_4326, None, walk.as_ref())];
                 // A multipoint's label point isn't where its first point is
                 // ordered: the first label of the points may be another row.
                 if label_col.is_none() {
                     for expr in &exprs {
-                        firsts.push(first(&points, expr, true, None));
+                        let within = tile_square
+                            .as_deref()
+                            .unwrap_or(crate::postgis::TILE_ENVELOPE);
+                        firsts.push(first(&points, expr, Some(within), None));
                     }
                 }
                 geom_side = format!(
@@ -272,10 +290,10 @@ async fn layer_query(
                 );
                 if point_keep.is_some() {
                     reads_keep = true;
-                    let rows = candidates(&label_side, &c, &label_4326);
+                    let rows = candidates(&label_side, &label_4326);
                     label_side = format!(
                         "({label_side} AND {})",
-                        keeps(vec![first(&rows, &label_4326, false, None)])
+                        keeps(vec![first(&rows, &label_4326, None, None)])
                     );
                 }
                 predicate = format!("({predicate} OR {label_side})");

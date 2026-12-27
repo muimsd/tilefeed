@@ -1168,6 +1168,29 @@ impl AppConfig {
     }
 }
 
+/// The `--buffer` (`-b`) Tippecanoe's `extra_args` give, which win over
+/// `[sources.tippecanoe] buffer` (they come after it on the command line):
+/// `--buffer=N`, `--buffer N`, `-bN` or `-b N`, the last one given.
+fn tippecanoe_buffer_arg(args: &[String]) -> Option<u32> {
+    let mut buffer = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = if arg == "--buffer" || arg == "-b" {
+            args.next().map(String::as_str)
+        } else if let Some(v) = arg.strip_prefix("--buffer=") {
+            Some(v)
+        } else if let Some(v) = arg.strip_prefix("-b").filter(|v| !v.is_empty()) {
+            Some(v.strip_prefix('=').unwrap_or(v))
+        } else {
+            None
+        };
+        if let Some(px) = value.and_then(|v| v.trim().parse().ok()) {
+            buffer = Some(px);
+        }
+    }
+    buffer
+}
+
 /// The startup `options` setting `statement_timeout` to `ms` milliseconds.
 pub fn statement_timeout_option(ms: u64) -> String {
     format!("-c statement_timeout={ms}")
@@ -1281,7 +1304,14 @@ impl SourceConfig {
     pub fn generator_buffer(&self) -> Option<f64> {
         match self.generation_backend {
             GenerationBackend::Tippecanoe => {
-                Some(f64::from(self.tippecanoe.buffer.unwrap_or(DEFAULT_BUFFER_PX)) / 256.0)
+                let px = self
+                    .tippecanoe
+                    .extra_args
+                    .as_deref()
+                    .and_then(tippecanoe_buffer_arg)
+                    .or(self.tippecanoe.buffer)
+                    .unwrap_or(DEFAULT_BUFFER_PX);
+                Some(f64::from(px) / 256.0)
             }
             GenerationBackend::Gdal => Some(80.0 / 4096.0),
             _ => None,
@@ -3285,6 +3315,24 @@ table = "roads"
         source.tippecanoe.buffer = Some(64);
         assert_eq!(source.generator_buffer(), Some(0.25));
         assert!(source.generator_buffer_wraps());
+        // Tippecanoe's --buffer in extra_args wins, the last one given.
+        let args = |a: &[&str]| Some(a.iter().map(|s| s.to_string()).collect());
+        for (extra, px) in [
+            (&["--buffer=8"][..], 8.0),
+            (&["--buffer", "9"][..], 9.0),
+            (&["-b10"][..], 10.0),
+            (&["-b", "11"][..], 11.0),
+            (
+                &["-b", "11", "--drop-densest-as-needed", "--buffer=12"][..],
+                12.0,
+            ),
+            (&["--buffer=0"][..], 0.0),
+            (&["--base-zoom=5", "-B6"][..], 64.0),
+        ] {
+            source.tippecanoe.extra_args = args(extra);
+            assert_eq!(source.generator_buffer(), Some(px / 256.0), "{extra:?}");
+        }
+        source.tippecanoe.extra_args = None;
         source.generation_backend = GenerationBackend::Gdal;
         assert_eq!(source.generator_buffer(), Some(80.0 / 4096.0));
         assert!(!source.generator_buffer_wraps());

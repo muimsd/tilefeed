@@ -390,6 +390,9 @@ pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
     format!("{}::float8 / 9007199254740992", hashed_id_sql(id_expr))
 }
 
+/// The envelope of a tile query's bounds, `$1..$4`.
+pub(crate) const TILE_ENVELOPE: &str = "ST_MakeEnvelope($1, $2, $3, $4, 4326)";
+
 /// A tile's first point, in the order Tippecanoe reads features: the
 /// quadkey of the point's position (the north-west corner of its box, for a
 /// multipoint), longitude bit before latitude bit, then its
@@ -402,9 +405,9 @@ pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
 /// no point), from the rows of `from_where` (`FROM … WHERE …`, the points a
 /// tile draws before thinning): `point` is each row's point geometry in
 /// EPSG:4326, `id_expr` its id's key
-/// ([`IdKind::key_sql`]). With `within`, only points inside the
-/// envelope `$1..$4` count (label points, whose rows are chosen by their
-/// polygon).
+/// ([`IdKind::key_sql`]). With `within` (an envelope's SQL, such as
+/// [`TILE_ENVELOPE`]), only points inside it count (label points, whose
+/// rows are chosen by their polygon).
 ///
 /// With `walk` (a point column with a spatial index, and not `within`), a
 /// tile of [`WALK_ABOVE`] rows or more walks the quadtree instead of
@@ -423,15 +426,13 @@ pub(crate) fn first_point_sql(
     id_expr: &str,
     point: &str,
     from_where: &str,
-    within: bool,
+    within: Option<&str>,
     walk: Option<&PointWalk>,
 ) -> String {
     let pos = point_keep_position_sql(id_expr);
-    let scan_within = if within {
-        "WHERE ST_Intersects(g, ST_MakeEnvelope($1, $2, $3, $4, 4326)) "
-    } else {
-        ""
-    };
+    let scan_within = within.map_or(String::new(), |envelope| {
+        format!("WHERE ST_Intersects(g, {envelope}) ")
+    });
     let (x, y) = (cell_x_sql("g"), cell_y_sql("g"));
     // Each value once per row: the point, then its cell, then the key.
     let scan = format!(
@@ -441,7 +442,7 @@ pub(crate) fn first_point_sql(
         spread_x = spread_sql("f.x"),
         spread_y = spread_sql("f.y"),
     );
-    let Some(walk) = walk.filter(|_| !within) else {
+    let Some(walk) = walk.filter(|_| within.is_none()) else {
         return scan;
     };
     // Whether the cell (`level`, `cx`, `cy`) holds a row's point.
@@ -994,7 +995,8 @@ impl PostgisReader {
     /// What a [walk](first_point_sql) needs of the layer's point column
     /// `column`, when it can walk: a table (not a view) whose column, in 4326
     /// or 3857, has a GiST or SP-GiST index on it alone, without a
-    /// predicate. Else the first point is always found by a scan, as probes
+    /// predicate, whose operator class answers `&&` (the 2-D ones, not
+    /// PostGIS's `gist_geometry_ops_nd` or `spgist_geometry_ops_3d`/`_nd`). Else the first point is always found by a scan, as probes
     /// without an index would each read the table.
     pub(crate) async fn point_walk(
         &self,
@@ -1020,16 +1022,25 @@ impl PostgisReader {
             None => {
                 let row = client
                     .query_one(
+                        // The index's operator class must answer the probes'
+                        // `&&`: PostGIS's n-D and 3-D classes don't (each
+                        // probe would read the table).
                         "SELECT EXISTS (SELECT 1 FROM pg_index i
                              JOIN pg_class c ON c.oid = i.indrelid
                              JOIN pg_namespace n ON n.oid = c.relnamespace
                              JOIN pg_class ic ON ic.oid = i.indexrelid
                              JOIN pg_am am ON am.oid = ic.relam
                              JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $3
+                             JOIN pg_opclass opc ON opc.oid = i.indclass[0]
                              WHERE n.nspname = $1 AND c.relname = $2
                                AND am.amname IN ('gist', 'spgist')
                                AND i.indnatts = 1 AND i.indkey[0] = a.attnum
-                               AND i.indpred IS NULL AND i.indisvalid)",
+                               AND i.indpred IS NULL AND i.indisvalid
+                               AND EXISTS (SELECT 1 FROM pg_amop ao
+                                   JOIN pg_operator o ON o.oid = ao.amopopr
+                                   WHERE ao.amopfamily = opc.opcfamily AND ao.amopmethod = am.oid
+                                     AND o.oprname = '&&'
+                                     AND o.oprleft = a.atttypid AND o.oprright = a.atttypid))",
                         &[&key.0, &key.1, &key.2],
                     )
                     .await;
@@ -1407,7 +1418,7 @@ impl PostgisReader {
                 &format!(
                     r#"{from_where} AND GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT')"#
                 ),
-                false,
+                None,
                 walk.as_ref(),
             ));
             query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
@@ -1580,7 +1591,7 @@ impl PostgisReader {
                 &key,
                 &geom_transform,
                 &from_where,
-                true,
+                Some(TILE_ENVELOPE),
                 None,
             ));
             query.push_str(&point_keep_sql(&key, None, &first));

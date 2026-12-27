@@ -10354,7 +10354,7 @@ filter = "it_walk_branch.tick()"
             key,
             "geom",
             "FROM it_walk_branch.pts WHERE geom && ST_MakeEnvelope($1, $2, $3, $4, 4326)",
-            false,
+            None,
             Some(&walk),
         );
         let mut sql = format!("SELECT count(*) FROM it_walk_branch.pts WHERE {pos} = {first}");
@@ -10807,4 +10807,139 @@ properties = ["name"]
     }
     assert!(!seen_far, "a map over Paris was told");
     listener.abort();
+}
+
+/// A point column walks only through an index whose operator class
+/// answers `&&`: PostGIS's 2-D GiST and SP-GiST classes, not the n-D GiST
+/// one nor the 3-D and n-D SP-GiST ones, where every probe would read the
+/// table (minutes for zoom 0 of a million 3-D points).
+#[tokio::test]
+async fn walks_only_through_indexes_that_answer_the_box_test() {
+    let classes = [
+        ("gist2d", "gist (geom)", true),
+        ("gistnd", "gist (geom gist_geometry_ops_nd)", false),
+        ("sp2d", "spgist (geom)", true),
+        ("sp3d", "spgist (geom spgist_geometry_ops_3d)", false),
+        ("spnd", "spgist (geom spgist_geometry_ops_nd)", false),
+    ];
+    let mut sql = String::new();
+    let mut layers = String::new();
+    for (table, index, _) in &classes {
+        sql.push_str(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, geom geometry(PointZ, 4326));
+             INSERT INTO {table} VALUES (1, ST_SetSRID(ST_MakePoint(1, 2, 3), 4326));
+             CREATE INDEX ON {table} USING {index};\n"
+        ));
+        layers.push_str(&format!(
+            "\n[[sources.layers]]\nname = \"it_wi_{table}\"\nschema = \"it_walk_index\"\ntable = \"{table}\"\n"
+        ));
+    }
+    let Some(db) = TestDb::new(
+        "it_walk_index",
+        &sql,
+        &format!(
+            r#"
+[[sources]]
+name = "it_walk_index"
+mbtiles_path = "{{dir}}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+generation_backend = "native"
+{layers}"#
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let client = reader.client().await.unwrap();
+    for ((table, _, walks), layer) in classes.iter().zip(&db.config.sources[0].layers) {
+        assert_eq!(
+            reader.point_walk(&client, layer, "geom").await.is_some(),
+            *walks,
+            "{table}"
+        );
+        // Either way, the tile's point.
+        let ids: Vec<i64> = reader
+            .get_features_in_bounds(
+                layer,
+                &TileCoord { z: 0, x: 0, y: 0 }.bounds(),
+                Some(1e-300),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids, [1], "{table}");
+    }
+}
+
+/// A memory tile's first point is chosen from its own square, as the cut
+/// and native choose it: a point 5 cm west of the tile, which the tile's
+/// load reads (its box has a margin) and which comes first in the order,
+/// once was, and the tile drew none of its own points. Its label point
+/// the same.
+#[tokio::test]
+async fn memory_tiles_choose_first_points_inside_the_tile() {
+    let sources: String = ["it_lze_native", "it_lze_memory"]
+        .iter()
+        .map(|n| {
+            let backend = if *n == "it_lze_native" {
+                "native"
+            } else {
+                "auto"
+            };
+            format!(
+                r#"
+[[sources]]
+name = "{n}"
+mbtiles_path = "{{dir}}/{n}.mbtiles"
+min_zoom = 0
+max_zoom = 4
+generation_backend = "{backend}"
+
+[[sources.layers]]
+name = "it_lze_pts"
+schema = "it_lz_edge"
+table = "pts"
+properties = ["name"]
+drop_rate = 1000.0
+generate_label_points = true
+"#
+            )
+        })
+        .collect();
+    let Some(db) = TestDb::new(
+        "it_lz_edge",
+        "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
+         INSERT INTO pts VALUES (1, 'outside', ST_SetSRID(ST_MakePoint(-0.00000045, 10), 4326)),
+             (2, 'inside', ST_SetSRID(ST_MakePoint(100, 30), 4326));",
+        &sources,
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    // Zoom 1's north-east tile: the point outside is in the north-west one.
+    let tile = TileCoord { z: 1, x: 1, y: 0 };
+    let native = render_tile(&db.config.sources[0], &reader, &tile)
+        .await
+        .unwrap();
+    let memory = crate::memory::build::render_tile(&db.config.sources[1], &reader, &tile)
+        .await
+        .unwrap();
+    let names = |data: Option<Vec<u8>>, layer: &str| -> Vec<String> {
+        data.and_then(|d| decode(&d).remove(layer))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p["name"].clone())
+            .collect()
+    };
+    for layer in ["it_lze_pts", "it_lze_pts_labels"] {
+        assert_eq!(names(native.clone(), layer), ["inside"], "native {layer}");
+        assert_eq!(names(memory.clone(), layer), ["inside"], "memory {layer}");
+    }
 }

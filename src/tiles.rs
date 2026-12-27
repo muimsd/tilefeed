@@ -137,7 +137,15 @@ pub fn tiles_for_buffered_bounds(
         let cell = |w: f64| (w * n as f64).floor() as i64;
         let edge = |c: i64| c.clamp(0, n - 1) as u32;
         let m = buffer / n as f64;
-        let (x_min, x_max) = (cell(west - m), cell(east + m));
+        // 180° is the last column's east edge, not the first column: the
+        // column it is in, then as far as the buffer reaches past it.
+        let east_cell = cell(east).min(n - 1);
+        let x_max = if m > 0.0 {
+            cell(east + m).max(east_cell)
+        } else {
+            east_cell
+        };
+        let (x_min, x_max) = (cell(west - m).min(n - 1), x_max);
         let xs: Vec<u32> = if !wrap {
             (edge(x_min)..=edge(x_max)).collect()
         } else if x_max - x_min + 1 >= n {
@@ -597,6 +605,27 @@ mod tests {
                 "z{z}"
             );
         }
+        // 180° itself is in the last column, without a buffer; with one it
+        // reaches the first.
+        let at_180 = point(180.0, 10.0);
+        for z in [0u8, 1, 5] {
+            let last = (1u32 << z) - 1;
+            let y = tiles_for_bounds(&at_180, z, z)[0].y;
+            assert_eq!(
+                tiles_for_buffered_bounds(&at_180, z, z, 0.0, true),
+                vec![tile(z, last, y)],
+                "z{z}"
+            );
+            assert_eq!(
+                tiles_for_buffered_bounds(&at_180, z, z, 0.0, false),
+                vec![tile(z, last, y)],
+                "z{z}"
+            );
+        }
+        assert_eq!(
+            tiles_for_buffered_bounds(&at_180, 3, 3, 0.02, true),
+            vec![tile(3, 0, 3), tile(3, 7, 3)]
+        );
         // At zoom 14, 0.001° is more than a buffer from the edge.
         assert_eq!(
             tiles_for_buffered_bounds(&east, 14, 14, 5.0 / 256.0, true),
