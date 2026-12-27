@@ -241,8 +241,16 @@ pub fn spawn(
                     }
                 }
                 let started = std::time::Instant::now();
+                let generating = live.status.generating();
                 let result = regenerate(&config, reader, source, store).await;
+                drop(generating);
                 crate::generator::record_generation(&source.name, started, &result);
+                if result.is_ok() {
+                    live.status.generated(crate::status::Generated {
+                        at: std::time::SystemTime::now(),
+                        duration: started.elapsed(),
+                    });
+                }
                 if prebuilds {
                     // After a failure too: the data changed either way.
                     crate::memory::spawn_prebuild(&live);

@@ -290,6 +290,15 @@ One [source view](#source-view), or `404` (`not_found`).
     "last_error": null,
     "pool": { "database": "tenant_42@db.internal:5432/tenants", "connections": 1, "idle": 1, "max": 2 },
     "build": null
+  },
+  "status": {
+    "state": "updating",
+    "pending_updates": 2,
+    "last_change_at": "2026-12-26T09:30:00.250Z",
+    "last_update_at": "2026-12-26T09:29:41.912Z",
+    "last_update_tiles": 6,
+    "last_generate_at": null,
+    "last_generate_ms": null
   }
 }
 ```
@@ -308,6 +317,7 @@ One [source view](#source-view), or `404` (`not_found`).
 | `state.last_error` | `{"message": "…", "at": <unix seconds>}` of the latest failed render or update, or `null`. Messages name tables and servers, never passwords. |
 | `state.pool` | The source's connection pool: `database` is `user@host:port/dbname` (no password); `connections` open, `idle` of them, `max`. `null` for a config source on `[database]`. |
 | `state.build` | The source's [pre-build](memory-backend.md#pre-building-an-on-demand-source), `null` when it has none (see below). |
+| `status` | What its updates are doing: updates waiting, the last change, update and generation (see [Update status](#update-status)). |
 
 `state.build`, while a pre-build runs and after it ends:
 
@@ -367,6 +377,24 @@ One [source view](#source-view), or `404` (`not_found`).
 | `recovery` | How the build follows earlier attempts that didn't finish (see [Crashes and recovery](memory-backend.md#crashes-and-recovery)): `attempt`, the attempts at this definition, this one included; `crashes`, the attempts before it that crashed (or stopped short of memory) in a row; `step`, how far it stepped down because of them: `full`, `fewer_jobs`, `chunked`, `deeper_chunks`, `per_tile` or `disabled`; `resumed_units`, zooms, chunks and tiles the work file an earlier attempt left already had, not built again; `panics`, tile jobs that panicked (each tried again, then rendered on its own) |
 | `error` | Why it failed (for example, the memory limit it would have gone over), or why it is disabled, else `null` |
 | `started_at`, `finished_at` | Unix seconds; `finished_at` is `null` until it ends |
+
+### Update status
+
+`status` in a source view is the object `GET /status` on the tile port shows
+for config file sources; its fields, its states and what `pending_updates`
+counts are described in [Update status](serving.md#update-status). For an
+on-demand source, `pending_updates` counts the changes whose rendered tiles
+aren't dropped yet, and `last_update_at` is when rendered tiles were last
+dropped (for an update, or all of them after a lost connection). It is read
+from memory, so polling `GET /admin/sources` for every source's status is
+cheap.
+
+A PUT that replaces a source keeps its whole `status` when the new definition
+keeps its tiles (the same file, or an on-demand source that draws the same).
+Otherwise the new definition keeps `pending_updates` (the updates waiting for
+the old definition are applied to the new one) and `last_change_at`, and its
+`last_update_*` and `last_generate_*` start at `null`. A source removed and
+PUT again starts afresh.
 
 ### `GET /admin/health`
 

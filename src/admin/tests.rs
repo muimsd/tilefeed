@@ -407,6 +407,68 @@ async fn put_get_and_delete_a_source() {
     assert!(h.dir.join("parks.mbtiles").exists());
 }
 
+/// Every view of a source carries its status. A replace that keeps the
+/// tiles keeps all of it; one with new tiles keeps what waits and the last
+/// change, and starts the update and generation times afresh; a source
+/// removed and added again starts afresh.
+#[tokio::test]
+async fn sources_show_their_status_and_a_replace_keeps_what_waits() {
+    let h = Harness::new(offline_config());
+    h.mbtiles("a.mbtiles", b"one");
+    h.mbtiles("b.mbtiles", b"two");
+    let (status, body) = h.put("a", file_source("a.mbtiles")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        body["source"]["status"],
+        json!({
+            "state": "idle",
+            "pending_updates": 0,
+            "last_change_at": null,
+            "last_update_at": null,
+            "last_update_tiles": null,
+            "last_generate_at": null,
+            "last_generate_ms": null,
+        })
+    );
+
+    let a = h.registry.get("a").unwrap();
+    a.status.updated(3);
+    let waiting = a.status.heard();
+    let (_, one) = h.get("/admin/sources/a").await;
+    assert_eq!(one["status"]["state"], "updating");
+    assert_eq!(one["status"]["pending_updates"], 1);
+    assert_eq!(one["status"]["last_update_tiles"], 3);
+    assert!(one["status"]["last_change_at"].is_string());
+    let (_, all) = h.get("/admin/sources").await;
+    assert_eq!(all["sources"][0]["status"], one["status"]);
+    // The fields already there are still there.
+    assert_eq!(one["state"]["update_failures"], 0);
+
+    // The same file: its status carries over whole.
+    let mut same = file_source("a.mbtiles");
+    same["max_concurrent_renders"] = json!(1);
+    let (_, body) = h.put("a", same).await;
+    assert_eq!(body["source"]["status"], one["status"]);
+
+    // Another file: what waits for the old definition is applied to the new
+    // one, so it still counts; the tiles are new.
+    let (_, body) = h.put("a", file_source("b.mbtiles")).await;
+    let status = &body["source"]["status"];
+    assert_eq!(status["pending_updates"], 1);
+    assert_eq!(status["last_change_at"], one["status"]["last_change_at"]);
+    assert_eq!(status["last_update_at"], Value::Null);
+    assert_eq!(status["last_update_tiles"], Value::Null);
+    drop(waiting);
+    let (_, one) = h.get("/admin/sources/a").await;
+    assert_eq!(one["status"]["pending_updates"], 0);
+    assert_eq!(one["status"]["state"], "idle");
+
+    // Removed: its status goes with it.
+    assert_eq!(h.delete("a").await, StatusCode::NO_CONTENT);
+    let (_, body) = h.put("a", file_source("b.mbtiles")).await;
+    assert_eq!(body["source"]["status"]["last_change_at"], Value::Null);
+}
+
 #[tokio::test]
 async fn replacing_swaps_the_source_and_leaves_others_alone() {
     let h = Harness::new(offline_config());

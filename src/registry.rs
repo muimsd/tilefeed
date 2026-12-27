@@ -20,6 +20,7 @@ use crate::config::SourceConfig;
 use crate::mbtiles::MbtilesStore;
 use crate::pools::SharedPool;
 use crate::postgis::PostgisReader;
+use crate::status::SourceStatus;
 
 /// Where a source was defined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,9 @@ pub struct LiveSource {
     /// Deadline of one on-demand render (sources on a source pool).
     pub render_timeout: Option<Duration>,
     pub stats: SourceStats,
+    /// What its updates are doing (`pending_updates`, the last change,
+    /// update and generation).
+    pub status: Arc<SourceStatus>,
     /// The source's latest pre-build (`[sources.memory] prebuild_max_zoom`).
     build: StdMutex<Option<Arc<crate::memory::status::BuildStatus>>>,
     retired: AtomicBool,
@@ -158,6 +162,7 @@ impl LiveSource {
             max_renders,
             render_timeout: parts.render_timeout,
             stats: SourceStats::default(),
+            status: Arc::new(SourceStatus::new()),
             build: StdMutex::new(None),
             retired: AtomicBool::new(false),
             cleanup: FileCleanup::default(),
@@ -202,6 +207,13 @@ impl LiveSource {
 
     pub fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
+    }
+
+    /// The source's status is `status` (a replaced source's, or its
+    /// successor's): see [`SourceStatus`].
+    pub fn with_status(mut self, status: Arc<SourceStatus>) -> Self {
+        self.status = status;
+        self
     }
 
     /// Delete the source's MBTiles files once the last user of this
