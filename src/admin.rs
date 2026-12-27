@@ -883,15 +883,22 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
         .map_err(|e| ApiError::bad_request("invalid_definition", format!("database: {e:#}")))?;
     let limits = admin.pools.limits();
 
+    let channel = definition
+        .channel
+        .clone()
+        .unwrap_or_else(|| admin.config.updates.channel().to_string());
     // The store. An on-demand source keeps its render cache while the tiles
     // in it stay valid, and otherwise gets a new file, never one an older
-    // definition may still have open. A source serving a file keeps the open
+    // definition may still have open. Not on another channel: the writes
+    // announced on it until the listener LISTENs there reach nobody, so its
+    // tiles, the old ones too, are drawn afresh, each listed until then
+    // (`MbtilesStore::note_unheard`). A source serving a file keeps the open
     // store while the file is the same, so there is never a second
     // connection writing to it.
     let reuse = existing.as_ref().filter(|old| {
         old.config.renders_on_demand() == on_demand
             && if on_demand {
-                !redraw
+                !redraw && old.channel == channel
             } else {
                 old.config.mbtiles_path == definition.mbtiles_path
             }
@@ -936,10 +943,6 @@ async fn put(admin: &Admin, id: &str, body: &[u8]) -> Result<Response, ApiError>
         }
     };
 
-    let channel = definition
-        .channel
-        .clone()
-        .unwrap_or_else(|| admin.config.updates.channel().to_string());
     let mut live = LiveSource::new(SourceParts {
         config: definition,
         store,

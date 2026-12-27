@@ -755,10 +755,7 @@ async fn serve_and_watch(
         }
     }
     if prebuild {
-        // Into the stores just prepared; their tiles render on demand meanwhile.
-        for live in registry.list() {
-            memory::spawn_prebuild(&live);
-        }
+        memory::start_prebuilds(&registry, config.updates.listen_enabled());
     }
 
     info!(

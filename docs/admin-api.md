@@ -180,7 +180,12 @@ the memory encoder, or another database host, port, `dbname` or `user`
 (another role may see other rows). A change of `password`, TLS settings, `channel` or
 `max_concurrent_renders` keeps them (the tiles are still right), and reads
 nothing from the database. So does a change of `database.statement_timeout_ms`,
-`database.application_name` or `database.jit`.
+`database.application_name` or `database.jit`. One exception: an on-demand
+source moved to another `channel` gets a fresh render cache (and its extent is
+read again). Writes announced on that channel before the listener LISTENs
+there reach nobody, so what it rendered until then is dropped at that point,
+as at a first connection (see
+[After a lost connection](configuration.md#after-a-lost-connection)).
 
 The listener starts LISTENing on a channel no other source used moments after
 the response; `GET /admin/health` lists the channels it LISTENs on.

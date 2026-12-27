@@ -1873,6 +1873,22 @@ pub(crate) fn spawn_prebuild(live: &Arc<crate::registry::LiveSource>) -> Option<
     spawn_prebuild_with(live, Start::default())
 }
 
+/// Start `serve`'s pre-builds, into the stores just prepared; their tiles
+/// render on demand meanwhile. With a listener (`listen`), each starts once
+/// it LISTENs on the source's channel
+/// ([`crate::registry::LiveSource::prebuild_when_heard`]): a build that read
+/// the tables before would miss the changes made until then, which nobody
+/// announces.
+pub(crate) fn start_prebuilds(registry: &crate::registry::Registry, listen: bool) {
+    for live in registry.list() {
+        if !listen {
+            spawn_prebuild(&live);
+        } else if live.config.prebuild_max_zoom().is_some() {
+            live.prebuild_when_heard();
+        }
+    }
+}
+
 /// [`spawn_prebuild`], started as `start` says.
 pub(crate) fn spawn_prebuild_with(
     live: &Arc<crate::registry::LiveSource>,
@@ -1880,6 +1896,9 @@ pub(crate) fn spawn_prebuild_with(
 ) -> Option<Arc<BuildStatus>> {
     let max = live.config.prebuild_max_zoom()?;
     let status = Arc::new(BuildStatus::new(live.config.min_zoom, max));
+    if start.reset {
+        status.note_reset();
+    }
     live.set_build(status.clone());
     if live.is_retired() {
         status.cancel();

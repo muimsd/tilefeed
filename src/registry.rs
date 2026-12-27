@@ -73,6 +73,11 @@ pub struct LiveSource {
     /// The source's latest pre-build (`[sources.memory] prebuild_max_zoom`).
     build: StdMutex<Option<Arc<crate::memory::status::BuildStatus>>>,
     retired: AtomicBool,
+    /// Its startup pre-build waits for the listener to LISTEN on its
+    /// channel ([`Self::prebuild_when_heard`]).
+    prebuild_when_heard: AtomicBool,
+    /// And starts as an admin reset ([`Self::prebuild_when_heard_with`]).
+    prebuild_reset_when_heard: AtomicBool,
     /// Declared last: fields drop in order, so the store's connection is
     /// closed before its files are removed.
     cleanup: FileCleanup,
@@ -165,6 +170,8 @@ impl LiveSource {
             status: Arc::new(SourceStatus::new()),
             build: StdMutex::new(None),
             retired: AtomicBool::new(false),
+            prebuild_when_heard: AtomicBool::new(false),
+            prebuild_reset_when_heard: AtomicBool::new(false),
             cleanup: FileCleanup::default(),
         }
     }
@@ -214,6 +221,36 @@ impl LiveSource {
     pub fn with_status(mut self, status: Arc<SourceStatus>) -> Self {
         self.status = status;
         self
+    }
+
+    /// Start its pre-build once the listener LISTENs on its channel, not
+    /// now: a build reading the tables before would miss the changes made
+    /// until then, which nobody announces. Set too when one ran before
+    /// (`updater::drop_unheard`).
+    pub fn prebuild_when_heard(&self) {
+        self.prebuild_when_heard_with(crate::memory::Start::default());
+    }
+
+    /// [`Self::prebuild_when_heard`], started as `start` says: an admin
+    /// reset's stopped, it starts again as one.
+    pub fn prebuild_when_heard_with(&self, start: crate::memory::Start) {
+        if start.reset {
+            self.prebuild_reset_when_heard
+                .store(true, Ordering::Release);
+        }
+        self.prebuild_when_heard.store(true, Ordering::Release);
+    }
+
+    /// How its pre-build that waited for the listener starts
+    /// ([`Self::prebuild_when_heard`]), if one did; only once.
+    pub fn take_prebuild_when_heard(&self) -> Option<crate::memory::Start> {
+        if !self.prebuild_when_heard.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(crate::memory::Start {
+            reset: self.prebuild_reset_when_heard.swap(false, Ordering::AcqRel),
+            ..Default::default()
+        })
     }
 
     /// Delete the source's MBTiles files once the last user of this
@@ -394,8 +431,23 @@ pub mod tests {
     /// A source over a fresh MBTiles in the temp dir, on a database that
     /// refuses connections.
     pub fn test_source(name: &str, channel: &str, layers: &[&str]) -> LiveSource {
+        test_source_with(name, channel, layers, "")
+    }
+
+    /// [`test_source`], rendering on demand.
+    pub fn on_demand_test_source(name: &str, channel: &str, layers: &[&str]) -> LiveSource {
+        test_source_with(
+            name,
+            channel,
+            layers,
+            "generation_backend = \"on_demand\"\n",
+        )
+    }
+
+    /// [`test_source`], with `extra` source keys.
+    fn test_source_with(name: &str, channel: &str, layers: &[&str], extra: &str) -> LiveSource {
         let toml = format!(
-            "name = {name:?}\nmbtiles_path = \"\"\nmin_zoom = 0\nmax_zoom = 4\n{}",
+            "name = {name:?}\nmbtiles_path = \"\"\nmin_zoom = 0\nmax_zoom = 4\n{extra}{}",
             layers
                 .iter()
                 .map(|l| format!("[[layers]]\nname = {l:?}\ntable = {l:?}\n"))
