@@ -10877,13 +10877,17 @@ generation_backend = "native"
 }
 
 /// A memory tile's first point is chosen from its own square, as the cut
-/// and native choose it: a point 5 cm west of the tile, which the tile's
-/// load reads (its box has a margin) and which comes first in the order,
-/// once was, and the tile drew none of its own points. Its label point
-/// the same.
+/// and native choose it: a point 5 cm west of zoom 1's north-east tile,
+/// which that tile's load reads (its box has a margin) and which comes
+/// first in the order, once was its first point, and the tile drew none
+/// of its own points (the one inside is thinned away). Its label points
+/// the same. Native, auto tile by tile and auto in memory draw the same.
 #[tokio::test]
 async fn memory_tiles_choose_first_points_inside_the_tile() {
-    let sources: String = ["it_lze_native", "it_lze_memory"]
+    use crate::memory::plan::{test::set, test::Override};
+    use crate::memory::status::{BuildStatus, Mode};
+    let names = ["it_lze_native", "it_lze_tiles", "it_lze_memory"];
+    let sources: String = names
         .iter()
         .map(|n| {
             let backend = if *n == "it_lze_native" {
@@ -10897,7 +10901,7 @@ async fn memory_tiles_choose_first_points_inside_the_tile() {
 name = "{n}"
 mbtiles_path = "{{dir}}/{n}.mbtiles"
 min_zoom = 0
-max_zoom = 4
+max_zoom = 2
 generation_backend = "{backend}"
 
 [[sources.layers]]
@@ -10922,25 +10926,49 @@ generate_label_points = true
     else {
         return;
     };
+    // Nothing fits: tile by tile.
+    set(
+        "it_lze_tiles",
+        Override {
+            limit_bytes: Some(1),
+            ..Override::default()
+        },
+    );
     let reader = db.reader().await;
-    // Zoom 1's north-east tile: the point outside is in the north-west one.
-    let tile = TileCoord { z: 1, x: 1, y: 0 };
-    let native = render_tile(&db.config.sources[0], &reader, &tile)
+    let mut modes = Vec::new();
+    for source in &db.config.sources {
+        if source.name == "it_lze_native" {
+            generate_source(source, &reader, None, None).await.unwrap();
+            continue;
+        }
+        let status = Arc::new(BuildStatus::new(source.min_zoom, source.max_zoom));
+        crate::memory::build::generate_auto_into(
+            source,
+            &reader,
+            status.clone(),
+            crate::memory::Start::default(),
+        )
         .await
-        .unwrap();
-    let memory = crate::memory::build::render_tile(&db.config.sources[1], &reader, &tile)
-        .await
-        .unwrap();
-    let names = |data: Option<Vec<u8>>, layer: &str| -> Vec<String> {
-        data.and_then(|d| decode(&d).remove(layer))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p["name"].clone())
-            .collect()
-    };
+        .unwrap_or_else(|e| panic!("{}: {e:#}", source.name));
+        modes.push(status.view().mode);
+    }
+    assert_eq!(modes, [Mode::PerTile, Mode::Memory]);
+    let set_of = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
     for layer in ["it_lze_pts", "it_lze_pts_labels"] {
-        assert_eq!(names(native.clone(), layer), ["inside"], "native {layer}");
-        assert_eq!(names(memory.clone(), layer), ["inside"], "memory {layer}");
+        let native = names_by_tile(&db.store(0), layer);
+        assert_eq!(
+            native.get(&(1, 1, 0)),
+            Some(&set_of(&["inside"])),
+            "{layer}: {native:?}"
+        );
+        for i in [1, 2] {
+            assert_eq!(
+                names_by_tile(&db.store(i), layer),
+                native,
+                "{} {layer}",
+                names[i]
+            );
+        }
     }
 }
 
