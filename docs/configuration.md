@@ -764,7 +764,10 @@ from those in the tiles around it. GDAL keeps every point at every zoom, so a
 `gdal` source is never thinned. Both draw features near a tile's edge into the
 neighbouring tiles' buffers too (`[sources.tippecanoe] buffer`, GDAL's 80 units of
 4096): an update redraws those tiles as well, so a moved or deleted feature leaves
-no copy behind. The native encoder draws no buffer of points.
+no copy behind, and its `update_complete` event's areas grow by the buffer. Tippecanoe's
+buffer goes on across the antimeridian (a point at 179.999° is drawn in the
+westernmost tiles too), and so do the tiles redrawn; GDAL's ends at the edge. The
+native encoder draws no buffer of points.
 
 ### Memory
 
