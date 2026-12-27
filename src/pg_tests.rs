@@ -10910,6 +10910,13 @@ schema = "it_lz_edge"
 table = "pts"
 properties = ["name"]
 drop_rate = 1000.0
+
+[[sources.layers]]
+name = "it_lze_multi"
+schema = "it_lz_edge"
+table = "multi"
+properties = ["name"]
+drop_rate = 1000.0
 generate_label_points = true
 "#
             )
@@ -10919,6 +10926,11 @@ generate_label_points = true
         "it_lz_edge",
         "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
          INSERT INTO pts VALUES (1, 'outside', ST_SetSRID(ST_MakePoint(-0.00000045, 10), 4326)),
+             (2, 'inside', ST_SetSRID(ST_MakePoint(100, 30), 4326));
+         -- A multipoint in the tile whose label point is 5 cm outside it.
+         CREATE TABLE multi (id int PRIMARY KEY, name text, geom geometry(Geometry, 4326));
+         INSERT INTO multi VALUES
+             (1, 'straddles', ST_GeomFromText('MULTIPOINT((-0.0000009 10), (0.0000001 10))', 4326)),
              (2, 'inside', ST_SetSRID(ST_MakePoint(100, 30), 4326));",
         &sources,
     )
@@ -10954,11 +10966,14 @@ generate_label_points = true
     }
     assert_eq!(modes, [Mode::PerTile, Mode::Memory]);
     let set_of = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
-    for layer in ["it_lze_pts", "it_lze_pts_labels"] {
+    for (layer, want) in [
+        ("it_lze_pts", &["inside"][..]),
+        ("it_lze_multi_labels", &["inside"][..]),
+    ] {
         let native = names_by_tile(&db.store(0), layer);
         assert_eq!(
             native.get(&(1, 1, 0)),
-            Some(&set_of(&["inside"])),
+            Some(&set_of(want)),
             "{layer}: {native:?}"
         );
         for i in [1, 2] {
