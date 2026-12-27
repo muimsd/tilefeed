@@ -16,7 +16,9 @@ use crate::postgis::{Bounds, PostgisReader};
 use crate::registry::{LiveSource, Origin, Registry};
 use crate::status::{Generated, Pending};
 use crate::storage::StoragePublisher;
-use crate::tiles::{tile_ranges_for_bounds, tiles_for_bounds, TileCoord, TileRange};
+use crate::tiles::{
+    tile_ranges_for_bounds, tiles_for_bounds, tiles_for_buffered_bounds, TileCoord, TileRange,
+};
 
 #[derive(Debug)]
 struct UpdateEvent {
@@ -2751,9 +2753,20 @@ async fn apply_areas(
             deleted, source.name
         );
     } else {
+        // A file Tippecanoe or GDAL drew copies features near a tile's edge
+        // into its neighbours: those copies are redrawn too.
+        let (buffer, wrap) = (source.generator_buffer(), source.generator_buffer_wraps());
         let mut all_affected: Vec<TileCoord> = areas
             .iter()
-            .flat_map(|a| tiles_for_bounds(&area_bounds(a), a.min_zoom, a.max_zoom))
+            .flat_map(|a| {
+                let b = area_bounds(a);
+                match buffer {
+                    Some(buffer) => {
+                        tiles_for_buffered_bounds(&b, a.min_zoom, a.max_zoom, buffer, wrap)
+                    }
+                    None => tiles_for_bounds(&b, a.min_zoom, a.max_zoom),
+                }
+            })
             .collect();
         all_affected.sort_by_key(|t| (t.z, t.x, t.y));
         all_affected.dedup();
@@ -2799,8 +2812,23 @@ async fn apply_areas(
         source.name, affected
     );
 
-    // Emit event for webhooks and SSE
+    // Emit event for webhooks and SSE: the areas the redrawn tiles draw,
+    // a file's buffers included, so viewport filters see the neighbours.
     if let Some(event_tx) = event_tx {
+        let drawn = match source.generator_buffer().filter(|_| !on_demand) {
+            Some(buffer) => {
+                let wrap = source.generator_buffer_wraps();
+                areas
+                    .iter()
+                    .flat_map(|a| {
+                        crate::tiles::buffered_bounds(&area_bounds(a), a.min_zoom, buffer, wrap)
+                            .into_iter()
+                            .map(|b| crate::events::ChangedArea::new(&b, a.min_zoom, a.max_zoom))
+                    })
+                    .collect()
+            }
+            None => areas.to_vec(),
+        };
         let _ = event_tx.send(
             crate::events::TileEvent::update_complete(
                 source.name.clone(),
@@ -2809,7 +2837,7 @@ async fn apply_areas(
                 source.max_zoom,
                 layers,
             )
-            .with_areas(areas.to_vec()),
+            .with_areas(drawn),
         );
     }
 

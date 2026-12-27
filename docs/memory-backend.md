@@ -255,7 +255,8 @@ is cut again, harder, up to ten times:
 - from the second round, points are thinned too: half of those left each
   round, by the same id hash as [low-zoom thinning](configuration.md#low-zoom-thinning),
   so what remains is evenly spread and the same points are kept in
-  neighbouring tiles.
+  neighbouring tiles. The tile's first point is always kept, as in low-zoom
+  thinning.
 
 A round that would leave the tile empty isn't taken. A tile still over the
 limits after the last round is written anyway and counted as `oversize`. At

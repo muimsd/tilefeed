@@ -220,6 +220,83 @@ pub struct PostgisReader {
     pool: Pool,
     srids: SridCache,
     ids: IdKindCache,
+    /// Whether each geometry column has a spatial index of its own, by
+    /// `(schema, table, column)` ([`PostgisReader::point_walk`]).
+    indexed: IndexCache,
+    /// [`WALK_ABOVE`], but for tests, which force either way.
+    pub(crate) walk_above: u32,
+    /// Tests lose the first point of every tile wider than this many
+    /// degrees ([`PostgisReader::first_point`]).
+    #[cfg(test)]
+    pub(crate) lose_first_wider_than: Option<f64>,
+}
+
+/// Whether each geometry column has a usable spatial index, and when it was
+/// looked up.
+type IndexCache = Arc<Mutex<HashMap<(String, String, String), (bool, Instant)>>>;
+
+/// A tile with at least this many rows (counted by the column's index
+/// alone: not the layer's filter, which may be costly, nor the exact test)
+/// finds its first point by [walking](first_point_sql) the quadtree instead
+/// of scanning. The scan costs about 1.1 µs a row (each row's quadkey, then
+/// a sort), the walk about 5 ms whatever the tile (31 steps of up to 4
+/// index probes), and counting about 0.5 µs a row up to this. So a tile
+/// just under it scans in about 4 ms and one just over walks in about 6:
+/// neither side of the line costs much, and twice the line would cost both
+/// twice as much to count. Measured on PostgreSQL 16 (JIT off), a million
+/// points, the whole tile query: z0 1.27 s scanning, 0.17 s walking (0.13 s
+/// without a first point); z3 (16,000 rows) 75 ms and 23 ms.
+pub(crate) const WALK_ABOVE: u32 = 2048;
+
+/// What a [walk](first_point_sql) needs of a point column with a spatial
+/// index ([`PostgisReader::point_walk`]): the table, the column and its
+/// SRID, so each probe is an `&&` the index answers.
+#[derive(Debug, Clone)]
+pub(crate) struct PointWalk {
+    table: String,
+    column: String,
+    srid: i32,
+    above: u32,
+}
+
+impl PointWalk {
+    /// Walk tiles of more than `above` rows (tests force either way).
+    #[cfg(test)]
+    pub(crate) fn set_above(&mut self, above: u32) {
+        self.above = above;
+    }
+
+    /// SQL: whether the column's box meets `env`, an EPSG:4326 envelope, as
+    /// an `&&` the index answers. In 3857, `env` is cut to the Mercator
+    /// square first, and the rows past its edges are let through too (the
+    /// exact cell test follows): those the edge cells hold.
+    fn index_sql(&self, env: &str) -> String {
+        let col = quote_ident(&self.column);
+        match self.srid {
+            3857 => {
+                let m = MERCATOR_MAX_X;
+                format!(
+                    "({col} && ST_Transform(ST_MakeEnvelope(greatest(ST_XMin({env}), -180), greatest(ST_YMin({env}), -85.06), \
+                     least(ST_XMax({env}), 180), least(ST_YMax({env}), 85.06), 4326), 3857) \
+                     OR {col} && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR {col} && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857) \
+                     OR {col} && ST_MakeEnvelope(-1e30, {m}, 1e30, 1e30, 3857) OR {col} && ST_MakeEnvelope(-1e30, -1e30, 1e30, -{m}, 3857))"
+                )
+            }
+            _ => format!("{col} && {env}"),
+        }
+    }
+
+    /// SQL: whether the tile `$1..$4` has [`PointWalk::above`] rows or more,
+    /// by the index alone.
+    fn big_tile_sql(&self) -> String {
+        format!(
+            "(SELECT count(*) FROM (SELECT 1 FROM {} WHERE {} LIMIT {}) s) >= {}",
+            self.table,
+            self.index_sql("ST_MakeEnvelope($1, $2, $3, $4, 4326)"),
+            self.above,
+            self.above,
+        )
+    }
 }
 
 /// An index-usable prefilter for a column whose exact test is
@@ -238,14 +315,20 @@ pub struct PostgisReader {
 /// through as well, since the exact test sees them wrapped to the other side
 /// of the world; each part is an `&&` the index answers.
 fn bbox_prefilter(col: &str, srid: Option<i32>) -> String {
+    bbox_prefilter_at(col, srid, 1)
+}
+
+/// [`bbox_prefilter`] of the envelope bound at `$p..$p+3` instead of `$1..$4`.
+fn bbox_prefilter_at(col: &str, srid: Option<i32>, p: usize) -> String {
+    let (a, b, c, d) = (p, p + 1, p + 2, p + 3);
     match srid {
-        Some(4326) => format!(r#""{col}" && ST_MakeEnvelope($1, $2, $3, $4, 4326) AND "#),
+        Some(4326) => format!(r#""{col}" && ST_MakeEnvelope(${a}, ${b}, ${c}, ${d}, 4326) AND "#),
         // Clamped short of the poles, where Mercator is infinite; tiles stop
         // at ±85.0511, and a row beyond reaches them only if its box does.
         Some(3857) => {
             let m = MERCATOR_MAX_X;
             format!(
-                r#"("{col}" && ST_Transform(ST_MakeEnvelope($1, GREATEST($2::float8, -85.06), $3, LEAST($4::float8, 85.06), 4326), 3857) OR "{col}" && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR "{col}" && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857)) AND "#
+                r#"("{col}" && ST_Transform(ST_MakeEnvelope(${a}, GREATEST(${b}::float8, -85.06), ${c}, LEAST(${d}::float8, 85.06), 4326), 3857) OR "{col}" && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR "{col}" && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857)) AND "#
             )
         }
         _ => String::new(),
@@ -279,12 +362,14 @@ pub(crate) async fn query_cached(
 }
 
 /// [`query_cached`] for a per-tile query: `$1..$4` are the tile's bounds,
-/// `$5` the point keep fraction when there is one.
+/// `$5` the point keep fraction when there is one, then four for each of
+/// `buffer`'s boxes ([`buffer_sql`]).
 async fn query_tile(
     client: &deadpool_postgres::Object,
     query: &str,
     bounds: &Bounds,
     point_keep: Option<f64>,
+    buffer: &[Bounds],
 ) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![
         &bounds.min_lon,
@@ -295,7 +380,38 @@ async fn query_tile(
     if let Some(keep) = &point_keep {
         params.push(keep);
     }
+    for b in buffer {
+        params.extend([
+            &b.min_lon as &(dyn ToSql + Sync),
+            &b.min_lat,
+            &b.max_lon,
+            &b.max_lat,
+        ]);
+    }
     query_cached(client, query, &params).await
+}
+
+/// The test of a tile query's rows drawn in its buffer, `boxes` of them
+/// bound after `$1..$4` and the keep fraction (when `keeps`): `point` (SQL,
+/// in 4326) in one of them, through the `col` prefilter of its `srid`.
+/// Bound, not written out, so the statement cache holds one statement per
+/// shape, not one per tile.
+fn buffer_sql(col: &str, srid: Option<i32>, point: &str, boxes: usize, keeps: bool) -> String {
+    let start = if keeps { 6 } else { 5 };
+    let tests: Vec<String> = (0..boxes)
+        .map(|i| {
+            let p = start + 4 * i;
+            format!(
+                "({}ST_Intersects({point}, ST_MakeEnvelope(${}, ${}, ${}, ${}, 4326)))",
+                bbox_prefilter_at(col, srid, p),
+                p,
+                p + 1,
+                p + 2,
+                p + 3
+            )
+        })
+        .collect();
+    format!("({})", tests.join(" OR "))
 }
 
 /// Where a feature's id falls in [0, 1) for point thinning, as SQL: a point
@@ -303,7 +419,8 @@ async fn query_tile(
 /// the id's text, so ids of any type work (integers, uuids, text), and a
 /// function of the id alone: full generation, on-demand renders and updates
 /// keep the same points, a point kept at one zoom is kept at every deeper
-/// one, and an edit never changes which other points are kept. NULL for a
+/// one, and an edit never changes which other points pass (beside them, a
+/// tile keeps its [`first_point_sql`]). NULL for a
 /// NULL id. `hashtextextended` is stable across PostgreSQL versions (hash
 /// partitioning depends on it); 53 bits of it fill a float8 exactly.
 ///
@@ -312,15 +429,193 @@ pub(crate) fn point_keep_position_sql(id_expr: &str) -> String {
     format!("{}::float8 / 9007199254740992", hashed_id_sql(id_expr))
 }
 
-/// `AND …` keeping the points whose [`point_keep_position_sql`] is below
-/// `$5`, and points without an id, for the id's key `id_key`
-/// ([`IdKind::key_sql`]). With `geom_col`, rows that aren't points pass
-/// untouched; without it (label points) every row is a point.
-fn point_keep_sql(id_key: &str, geom_col: Option<&str>) -> String {
-    let kept = format!(
-        "COALESCE({} < $5::float8, true)",
-        point_keep_position_sql(id_key)
+/// The envelope of a tile query's bounds, `$1..$4`.
+pub(crate) const TILE_ENVELOPE: &str = "ST_MakeEnvelope($1, $2, $3, $4, 4326)";
+
+/// A tile's first point, in the order Tippecanoe reads features: the
+/// quadkey of the point's position (the north-west corner of its box, for a
+/// multipoint), longitude bit before latitude bit, then its
+/// [`point_keep_position_sql`]. Thinning always keeps it, as Tippecanoe keeps
+/// the first feature of every tile, so a tile with points never loses them
+/// all, however few the layer has. The quadkey takes 31 bits of each axis of
+/// the Web Mercator square; [`crate::tiles::tile_order`] is the same in Rust.
+///
+/// SQL for the first point's position (NULL when it has no id, or there is
+/// no point), from the rows of `from_where` (`FROM … WHERE …`, the points a
+/// tile draws before thinning): `point` is each row's point geometry in
+/// EPSG:4326, `id_expr` its id's key
+/// ([`IdKind::key_sql`]). With `within` (an envelope's SQL, such as
+/// [`TILE_ENVELOPE`]), only points inside it count (label points, whose
+/// rows are chosen by their polygon).
+///
+/// With `walk` (a point column with a spatial index, and not `within`), a
+/// tile of [`WALK_ABOVE`] rows or more walks the quadtree instead of
+/// scanning: from the world down 31 levels, into the first child (in quadkey
+/// order) holding a row, each child asked by an `EXISTS` the index answers,
+/// then the lowest position in the cell reached. The same point as the scan,
+/// in milliseconds for any tile. Its worst case is a layer filter (or the
+/// point test, in a layer mixing points with other geometries) that rejects
+/// the rows early in quadkey order: a probe reads every rejected row of its
+/// cell before it finds one that passes, or finds none. A row is read at
+/// most once per level, and in practice about once: on a million points
+/// with a filter keeping only those east of 170°, the z0 tile took 440 ms
+/// walking and 330 ms scanning. A filter keeping one row in a thousand,
+/// spread out, walks in 94 ms (322 ms scanning).
+pub(crate) fn first_point_sql(
+    id_expr: &str,
+    point: &str,
+    from_where: &str,
+    within: Option<&str>,
+    walk: Option<&PointWalk>,
+) -> String {
+    let pos = point_keep_position_sql(id_expr);
+    let scan_within = within.map_or(String::new(), |envelope| {
+        format!("WHERE ST_Intersects(g, {envelope}) ")
+    });
+    let (x, y) = (cell_x_sql("g"), cell_y_sql("g"));
+    // Each value once per row: the point, then its cell, then the key.
+    let scan = format!(
+        "(SELECT p FROM (SELECT p, {x} AS x, {y} AS y \
+         FROM (SELECT {pos} AS p, {point} AS g {from_where} OFFSET 0) f {scan_within}OFFSET 0) f \
+         ORDER BY ({spread_x} << 1) | {spread_y}, p LIMIT 1)",
+        spread_x = spread_sql("f.x"),
+        spread_y = spread_sql("f.y"),
     );
+    let Some(walk) = walk.filter(|_| within.is_none()) else {
+        return scan;
+    };
+    // Whether the cell (`level`, `cx`, `cy`) holds a row's point.
+    let probe = |level: &str, cx: &str, cy: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM (SELECT {x} AS x, {y} AS y \
+             FROM (SELECT {point} AS g {from_where} AND {index} OFFSET 0) f OFFSET 0) s \
+             WHERE s.x >> (31 - {level}) = {cx} AND s.y >> (31 - {level}) = {cy})",
+            index = walk.index_sql(&cell_envelope_sql(level, cx, cy)),
+        )
+    };
+    // Children in quadkey order: x bit, then y bit.
+    let children: Vec<String> = (0..4)
+        .map(|o| {
+            let (dx, dy) = (o >> 1, o & 1);
+            format!(
+                "WHEN {} THEN {o}",
+                probe(
+                    "(tilefeed_walk.lvl + 1)",
+                    &format!("(tilefeed_walk.cx * 2 + {dx})"),
+                    &format!("(tilefeed_walk.cy * 2 + {dy})")
+                )
+            )
+        })
+        .collect();
+    let lowest = format!(
+        "(SELECT min(p) FROM (SELECT p, {x} AS x, {y} AS y \
+         FROM (SELECT {pos} AS p, {point} AS g {from_where} AND {index} OFFSET 0) f OFFSET 0) s \
+         WHERE s.x = tilefeed_walk.cx AND s.y = tilefeed_walk.cy)",
+        index = walk.index_sql(&cell_envelope_sql(
+            "31",
+            "tilefeed_walk.cx",
+            "tilefeed_walk.cy"
+        )),
+    );
+    let walked = format!(
+        "(WITH RECURSIVE tilefeed_walk(lvl, cx, cy) AS (\
+         SELECT 0, 0::int8, 0::int8 \
+         UNION ALL \
+         SELECT tilefeed_walk.lvl + 1, tilefeed_walk.cx * 2 + (tilefeed_child.o >> 1), tilefeed_walk.cy * 2 + (tilefeed_child.o & 1) \
+         FROM tilefeed_walk, LATERAL (SELECT CASE {} END AS o OFFSET 0) tilefeed_child \
+         WHERE tilefeed_walk.lvl < 31 AND tilefeed_child.o IS NOT NULL) \
+         SELECT {lowest} FROM tilefeed_walk WHERE tilefeed_walk.lvl = 31)",
+        children.join(" "),
+    );
+    // One scalar subquery: a parallel plan computes every subquery of the
+    // query's own before it starts, both branches of a bare CASE included;
+    // inside one, only the branch taken runs.
+    format!(
+        "(SELECT CASE WHEN {} THEN {walked} ELSE {scan} END)",
+        walk.big_tile_sql()
+    )
+}
+
+/// The quadkey cell of a point geometry `g` (EPSG:4326, the north-west
+/// corner of its box) along x, as SQL: 31 bits of the Web Mercator square.
+fn cell_x_sql(g: &str) -> String {
+    let world = 2147483648u64;
+    format!(
+        "least(greatest(floor((ST_XMin({g}) + 180) / 360 * {world}), 0), {})::int8",
+        world - 1
+    )
+}
+
+/// [`cell_x_sql`] along y, from the north. A latitude past Web Mercator's
+/// edge lands on the edge row, as in Rust.
+fn cell_y_sql(g: &str) -> String {
+    let world = 2147483648u64;
+    format!(
+        "least(greatest(floor((1 - asinh(tan(radians(ST_YMax({g})))) / pi()) / 2 * {world}), 0), {})::int8",
+        world - 1
+    )
+}
+
+/// The EPSG:4326 envelope of quadkey cell (`level`, `cx`, `cy`), as SQL,
+/// grown by 1e-9° so a point that rounding puts in the cell meets it (the
+/// exact cell test follows): a point at 3e-15° north lands in the row south
+/// of the equator, whose envelope ends at 0. A cell on the square's edge reaches past it,
+/// as far as the clamped cells of [`cell_x_sql`] and [`cell_y_sql`] do: the
+/// north row to the pole and beyond, and so on.
+fn cell_envelope_sql(level: &str, cx: &str, cy: &str) -> String {
+    let n = format!("(1::int8 << {level})");
+    let edge = |i: &str, at_start: &str, at_end: &str, inside: &str| {
+        format!(
+            "(CASE WHEN {i} <= 0 THEN {at_start} WHEN {i} >= {n} THEN {at_end} ELSE {inside} END)"
+        )
+    };
+    let lon = |col: &str| {
+        edge(
+            col,
+            "-1e30",
+            "1e30",
+            &format!("({col})::float8 * 360 / {n}::float8 - 180"),
+        )
+    };
+    let lat = |row: &str| {
+        edge(
+            row,
+            "1e30",
+            "-1e30",
+            &format!("degrees(atan(sinh(pi() * (1 - 2 * ({row})::float8 / {n}::float8))))"),
+        )
+    };
+    format!(
+        "ST_Expand(ST_MakeEnvelope({}, {}, {}, {}, 4326), 1e-9)",
+        lon(cx),
+        lat(&format!("({cy}) + 1")),
+        lon(&format!("({cx}) + 1")),
+        lat(cy),
+    )
+}
+
+/// `v` (31 bits) with a zero between each of its bits, as SQL: by byte,
+/// through a table of the 256 spread bytes. (PostgreSQL gives `|`, `&`, `<<`
+/// and `>>` one precedence, left to right: every term is parenthesized.)
+fn spread_sql(v: &str) -> String {
+    let table: Vec<String> = (0..256u64)
+        .map(|b| crate::tiles::spread_bits(b).to_string())
+        .collect();
+    let table = format!("('{{{}}}'::int8[])", table.join(","));
+    let terms: Vec<String> = (0..4)
+        .map(|i| format!("({table}[(({v} >> {}) & 255) + 1] << {})", 8 * i, 16 * i))
+        .collect();
+    format!("({})", terms.join(" | "))
+}
+
+/// `AND …` thinning points: keeping those whose [`point_keep_position_sql`]
+/// of the id's key `id_key` ([`IdKind::key_sql`]) is below `$5`, those
+/// without an id, and the tile's first point (`first`, a
+/// [`first_point_sql`]). With `geom_col`, rows that aren't points pass
+/// untouched; without it (label points) every row is a point.
+fn point_keep_sql(id_key: &str, geom_col: Option<&str>, first: &str) -> String {
+    let pos = point_keep_position_sql(id_key);
+    let kept = format!("(COALESCE({pos} < $5::float8, true) OR {pos} = {first})");
     match geom_col {
         Some(g) => {
             format!(r#" AND (GeometryType("{g}") NOT IN ('POINT', 'MULTIPOINT') OR {kept})"#)
@@ -509,6 +804,10 @@ impl PostgisReader {
             pool,
             srids: SridCache::default(),
             ids: IdKindCache::default(),
+            indexed: IndexCache::default(),
+            walk_above: WALK_ABOVE,
+            #[cfg(test)]
+            lose_first_wider_than: None,
         })
     }
 
@@ -545,6 +844,10 @@ impl PostgisReader {
             pool,
             srids: SridCache::default(),
             ids: IdKindCache::default(),
+            indexed: IndexCache::default(),
+            walk_above: WALK_ABOVE,
+            #[cfg(test)]
+            lose_first_wider_than: None,
         })
     }
 
@@ -568,6 +871,7 @@ impl PostgisReader {
     pub fn forget_columns(&self) {
         self.srids.lock().unwrap().clear();
         self.ids.lock().unwrap().clear();
+        self.indexed.lock().unwrap().clear();
     }
 
     /// The [`IdKind`] of the layer's id column, cached for [`SRID_TTL`]. A
@@ -712,6 +1016,98 @@ impl PostgisReader {
     /// A connection from the pool.
     pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object> {
         Ok(self.pool.get().await?)
+    }
+
+    /// The first point thinning keeps in a tile ([`first_point_sql`]):
+    /// `first`, but none in the tiles a test says to lose it in, as if the
+    /// rows it was chosen from were not the tile's.
+    pub(crate) fn first_point(&self, first: String) -> String {
+        #[cfg(test)]
+        if let Some(width) = self.lose_first_wider_than {
+            return format!(
+                "(SELECT CASE WHEN $3::float8 - $1::float8 > {width:?} THEN NULL ELSE {first} END)"
+            );
+        }
+        first
+    }
+
+    /// What a [walk](first_point_sql) needs of the layer's point column
+    /// `column`, when it can walk: a table (not a view) whose column, in 4326
+    /// or 3857, has a GiST or SP-GiST index on it alone, without a
+    /// predicate, whose operator class answers `&&` (the 2-D ones, not
+    /// PostGIS's `gist_geometry_ops_nd` or `spgist_geometry_ops_3d`/`_nd`). Else the first point is always found by a scan, as probes
+    /// without an index would each read the table.
+    pub(crate) async fn point_walk(
+        &self,
+        client: &deadpool_postgres::Object,
+        layer: &LayerConfig,
+        column: &str,
+    ) -> Option<PointWalk> {
+        let schema = layer.schema.as_deref().unwrap_or("public");
+        let srid = self
+            .declared_srid(client, schema, &layer.table, column)
+            .await
+            .filter(|s| *s == 4326 || *s == 3857)?;
+        let key = (schema.to_string(), layer.table.clone(), column.to_string());
+        let cached = self
+            .indexed
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|(_, at)| at.elapsed() < SRID_TTL)
+            .map(|(indexed, _)| *indexed);
+        let indexed = match cached {
+            Some(indexed) => indexed,
+            None => {
+                let row = client
+                    .query_one(
+                        // The index's operator class must answer the probes'
+                        // `&&`: PostGIS's n-D and 3-D classes don't (each
+                        // probe would read the table).
+                        "SELECT EXISTS (SELECT 1 FROM pg_index i
+                             JOIN pg_class c ON c.oid = i.indrelid
+                             JOIN pg_namespace n ON n.oid = c.relnamespace
+                             JOIN pg_class ic ON ic.oid = i.indexrelid
+                             JOIN pg_am am ON am.oid = ic.relam
+                             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $3
+                             JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+                             WHERE n.nspname = $1 AND c.relname = $2
+                               AND am.amname IN ('gist', 'spgist')
+                               AND i.indnatts = 1 AND i.indkey[0] = a.attnum
+                               AND i.indpred IS NULL AND i.indisvalid
+                               AND EXISTS (SELECT 1 FROM pg_amop ao
+                                   JOIN pg_operator o ON o.oid = ao.amopopr
+                                   WHERE ao.amopfamily = opc.opcfamily AND ao.amopmethod = am.oid
+                                     AND o.oprname = '&&'
+                                     AND o.oprleft = a.atttypid AND o.oprright = a.atttypid))",
+                        &[&key.0, &key.1, &key.2],
+                    )
+                    .await;
+                match row {
+                    Ok(row) => {
+                        let indexed: bool = row.get(0);
+                        self.indexed
+                            .lock()
+                            .unwrap()
+                            .insert(key, (indexed, Instant::now()));
+                        indexed
+                    }
+                    Err(e) => {
+                        debug!(
+                            "Index lookup for {schema}.{}.{column} failed: {e}",
+                            layer.table
+                        );
+                        false
+                    }
+                }
+            }
+        };
+        indexed.then(|| PointWalk {
+            table: format!("{}.{}", quote_ident(schema), quote_ident(&layer.table)),
+            column: column.to_string(),
+            srid,
+            above: self.walk_above,
+        })
     }
 
     /// [`bbox_prefilter`] for a layer's column.
@@ -1018,11 +1414,28 @@ impl PostgisReader {
     ///
     /// `point_keep` thins the layer's points to that fraction (see
     /// [`point_keep_position_sql`]); lines and polygons are all returned.
-    pub async fn get_features_in_bounds(
+    #[cfg(test)]
+    pub(crate) async fn get_features_in_bounds(
         &self,
         layer: &LayerConfig,
         bounds: &Bounds,
         point_keep: Option<f64>,
+    ) -> Result<Vec<FeatureData>> {
+        self.get_features_in_buffered_bounds(layer, bounds, point_keep, &[])
+            .await
+    }
+
+    /// [`get_features_in_bounds`](Self::get_features_in_bounds), with the
+    /// points in `buffer` (boxes around the tile, [`crate::tiles::buffered_bounds`])
+    /// too, as Tippecanoe and GDAL draw them in a tile's buffer. Thinned as
+    /// the tile's points are: kept below the fraction, or the tile's own
+    /// first point.
+    pub async fn get_features_in_buffered_bounds(
+        &self,
+        layer: &LayerConfig,
+        bounds: &Bounds,
+        point_keep: Option<f64>,
+        buffer: &[Bounds],
     ) -> Result<Vec<FeatureData>> {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
@@ -1033,29 +1446,56 @@ impl PostgisReader {
         let prefilter = self.layer_prefilter(&client, layer, geom_col).await;
         let id_sql = self.feature_id_sql(&client, layer).await?;
 
+        let in_tile =
+            format!("{prefilter}ST_Intersects({geom_4326}, ST_MakeEnvelope($1, $2, $3, $4, 4326))");
+        let filter = layer
+            .filter
+            .as_ref()
+            .map_or(String::new(), |f| format!(" AND ({f})"));
+        let table = format!(r#""{schema}"."{}""#, layer.table);
+        // The tile's own rows, which its first point is chosen from.
+        let tile_where =
+            format!(r#"FROM {table} WHERE "{geom_col}" IS NOT NULL AND {in_tile}{filter}"#);
+        let from_where = if buffer.is_empty() {
+            tile_where.clone()
+        } else {
+            let srid = self
+                .declared_srid(&client, schema, &layer.table, geom_col)
+                .await;
+            let in_buffer = buffer_sql(
+                geom_col,
+                srid,
+                &geom_4326,
+                buffer.len(),
+                point_keep.is_some(),
+            );
+            format!(
+                r#"FROM {table} WHERE "{geom_col}" IS NOT NULL AND (({in_tile}) OR (GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT') AND {in_buffer})){filter}"#
+            )
+        };
         let mut query = format!(
             r#"SELECT
                 {id_sql} as feature_id,
                 ST_AsGeoJSON({geom_4326})::json as geometry,
                 {props_sql} as properties
-            FROM "{schema}"."{table}"
-            WHERE "{geom_col}" IS NOT NULL
-              AND {prefilter}ST_Intersects(
-                  {geom_4326},
-                  ST_MakeEnvelope($1, $2, $3, $4, 4326)
-              )"#,
-            table = layer.table,
+            {from_where}"#
         );
-
-        if let Some(ref filter) = layer.filter {
-            query.push_str(&format!(" AND ({})", filter));
-        }
         if point_keep.is_some() {
             let key = self.id_key_sql(&client, layer).await?;
-            query.push_str(&point_keep_sql(&key, Some(geom_col)));
+            let walk = self.point_walk(&client, layer, geom_col).await;
+            let first = self.first_point(first_point_sql(
+                &key,
+                &geom_4326,
+                &format!(
+                    r#"{tile_where} AND GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT')"#
+                ),
+                None,
+                walk.as_ref(),
+            ));
+            query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
         }
 
-        let rows = query_tile(&client, &query, bounds, point_keep).await?;
+        let rows = query_tile(&client, &query, bounds, point_keep, buffer).await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -1167,12 +1607,29 @@ impl PostgisReader {
     }
 
     /// Get derived geometry features (labels/boundary) intersecting a tile bounding box
-    pub async fn get_derived_features_in_bounds(
+    #[cfg(test)]
+    pub(crate) async fn get_derived_features_in_bounds(
         &self,
         layer: &LayerConfig,
         derived_type: DerivedGeomType,
         bounds: &Bounds,
         point_keep: Option<f64>,
+    ) -> Result<Vec<FeatureData>> {
+        self.get_derived_features_in_buffered_bounds(layer, derived_type, bounds, point_keep, &[])
+            .await
+    }
+
+    /// [`get_derived_features_in_bounds`](Self::get_derived_features_in_bounds),
+    /// with the label points in `buffer` too
+    /// ([`get_features_in_buffered_bounds`](Self::get_features_in_buffered_bounds));
+    /// boundaries take no buffer.
+    pub async fn get_derived_features_in_buffered_bounds(
+        &self,
+        layer: &LayerConfig,
+        derived_type: DerivedGeomType,
+        bounds: &Bounds,
+        point_keep: Option<f64>,
+        buffer: &[Bounds],
     ) -> Result<Vec<FeatureData>> {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
@@ -1192,32 +1649,60 @@ impl PostgisReader {
         let prefilter = self.layer_prefilter(&client, layer, src_col).await;
         let id_sql = self.feature_id_sql(&client, layer).await?;
 
+        let in_tile =
+            format!("{prefilter}ST_Intersects({src_4326}, ST_MakeEnvelope($1, $2, $3, $4, 4326))");
+        let filter = layer
+            .filter
+            .as_ref()
+            .map_or(String::new(), |f| format!(" AND ({f})"));
+        let table = format!(r#""{schema}"."{}""#, layer.table);
+        let tile_where =
+            format!(r#"FROM {table} WHERE "{src_col}" IS NOT NULL AND {in_tile}{filter}"#);
+        // Label points thin like the layer's points; boundaries are lines.
+        let label = matches!(derived_type, DerivedGeomType::LabelPoint(_));
+        let point_keep = point_keep.filter(|_| label);
+        let buffer = if label { buffer } else { &[] };
+        let from_where = if buffer.is_empty() {
+            tile_where.clone()
+        } else {
+            // A label point lies in its source's box: the source's
+            // prefilter holds for it.
+            let srid = self
+                .declared_srid(&client, schema, &layer.table, src_col)
+                .await;
+            let in_buffer = buffer_sql(
+                src_col,
+                srid,
+                &geom_transform,
+                buffer.len(),
+                point_keep.is_some(),
+            );
+            format!(
+                r#"FROM {table} WHERE "{src_col}" IS NOT NULL AND (({in_tile}) OR {in_buffer}){filter}"#
+            )
+        };
         let mut query = format!(
             r#"SELECT
                 {id_sql} as feature_id,
                 ST_AsGeoJSON({geom_transform})::json as geometry,
                 {props_sql} as properties
-            FROM "{schema}"."{table}"
-            WHERE "{src_col}" IS NOT NULL
-              AND {prefilter}ST_Intersects(
-                  {src_4326},
-                  ST_MakeEnvelope($1, $2, $3, $4, 4326)
-              )"#,
-            table = layer.table,
+            {from_where}"#
         );
-
-        if let Some(ref filter) = layer.filter {
-            query.push_str(&format!(" AND ({})", filter));
-        }
-        // Label points thin like the layer's points; boundaries are lines.
-        let point_keep =
-            point_keep.filter(|_| matches!(derived_type, DerivedGeomType::LabelPoint(_)));
         if point_keep.is_some() {
+            // A label is drawn wherever its polygon reaches: the first is
+            // the first of those in the tile.
             let key = self.id_key_sql(&client, layer).await?;
-            query.push_str(&point_keep_sql(&key, None));
+            let first = self.first_point(first_point_sql(
+                &key,
+                &geom_transform,
+                &tile_where,
+                Some(TILE_ENVELOPE),
+                None,
+            ));
+            query.push_str(&point_keep_sql(&key, None, &first));
         }
 
-        let rows = query_tile(&client, &query, bounds, point_keep).await?;
+        let rows = query_tile(&client, &query, bounds, point_keep, buffer).await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -1407,7 +1892,7 @@ mod tests {
 
     #[test]
     fn point_keep_sql_only_thins_points() {
-        let sql = point_keep_sql(r#""gid""#, Some("geom"));
+        let sql = point_keep_sql(r#""gid""#, Some("geom"), "(SELECT 0.5)");
         assert!(
             sql.starts_with(" AND (GeometryType(\"geom\") NOT IN ('POINT', 'MULTIPOINT') OR "),
             "{sql}"
@@ -1416,9 +1901,12 @@ mod tests {
             sql.contains(r#"hashtextextended(("gid")::text, 0)"#),
             "{sql}"
         );
-        // A point without an id is kept.
-        assert!(sql.ends_with("< $5::float8, true))"), "{sql}");
-        assert!(point_keep_sql(r#""gid""#, None).ends_with("< $5::float8, true)"));
+        // A point without an id is kept, and the tile's first point.
+        assert!(
+            sql.ends_with("< $5::float8, true) OR (hashtextextended((\"gid\")::text, 0) & 9007199254740991)::float8 / 9007199254740992 = (SELECT 0.5)))"),
+            "{sql}"
+        );
+        assert!(point_keep_sql(r#""gid""#, None, "(SELECT 0.5)").starts_with(" AND (COALESCE("));
     }
 
     #[test]

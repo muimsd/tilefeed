@@ -186,7 +186,7 @@ The `GET /events` endpoint provides a live stream of tile update events using [S
 }
 ```
 
-`areas` lists where the change happened: the bounding box (`[west, south, east, north]`, EPSG:4326) of each changed feature's new and old geometry, with the zoom range its layer is encoded at. An event carries at most 64 areas; beyond that they are merged into larger boxes, which can only widen the region, never narrow it. An empty `areas` means the extent is unknown and should be treated as "anywhere".
+`areas` lists where the change happened: the bounding box (`[west, south, east, north]`, EPSG:4326) of each changed feature's new and old geometry, with the zoom range its layer is encoded at. In a `tippecanoe` or `gdal` source, whose files draw features near a tile's edge into the neighbouring tiles' buffers, each box is grown by that buffer at the area's lowest zoom, and for Tippecanoe, whose buffer goes on across the antimeridian, a box reaching past ±180° gets a second one on the other side. An event carries at most 64 areas; beyond that they are merged into larger boxes, which can only widen the region, never narrow it. An empty `areas` means the extent is unknown and should be treated as "anywhere".
 
 After the LISTEN connection to PostgreSQL is re-established, each on-demand source, and each admin source serving a file, sends an `update_complete` with empty `areas` once it has [caught up](configuration.md#after-a-lost-connection) on the changes no notification announced, so every map refetches its tiles.
 

@@ -115,6 +115,98 @@ pub fn tiles_for_bounds(bounds: &Bounds, min_zoom: u8, max_zoom: u8) -> Vec<Tile
     tiles
 }
 
+/// [`tiles_for_bounds`], with `bounds` grown at each zoom by `buffer` (a
+/// share of a tile at that zoom) on every side: the tiles that draw a
+/// feature in `bounds` within their buffer too. With `wrap`, a buffer
+/// reaching past ±180° goes on from the other side of the map, as
+/// Tippecanoe draws it: a point at 179.999° is in the buffer of the
+/// westernmost tiles too. North and south the square's edge rows end it.
+pub fn tiles_for_buffered_bounds(
+    bounds: &Bounds,
+    min_zoom: u8,
+    max_zoom: u8,
+    buffer: f64,
+    wrap: bool,
+) -> Vec<TileCoord> {
+    let (west, north) = lonlat_to_world(bounds.min_lon, bounds.max_lat);
+    let (east, south) = lonlat_to_world(bounds.max_lon, bounds.min_lat);
+    let mut tiles = Vec::new();
+    for z in min_zoom..=max_zoom {
+        let n = 1i64 << z;
+        // Saturating cast: far past the square is far past it.
+        let cell = |w: f64| (w * n as f64).floor() as i64;
+        let edge = |c: i64| c.clamp(0, n - 1) as u32;
+        let m = buffer / n as f64;
+        // 180° is the last column's east edge, not the first column: the
+        // column it is in, then as far as the buffer reaches past it.
+        let east_cell = cell(east).min(n - 1);
+        let x_max = if m > 0.0 {
+            cell(east + m).max(east_cell)
+        } else {
+            east_cell
+        };
+        let (x_min, x_max) = (cell(west - m).min(n - 1), x_max);
+        let xs: Vec<u32> = if !wrap {
+            (edge(x_min)..=edge(x_max)).collect()
+        } else if x_max - x_min + 1 >= n {
+            (0..n as u32).collect()
+        } else {
+            let mut xs: Vec<u32> = (x_min..=x_max).map(|x| x.rem_euclid(n) as u32).collect();
+            xs.sort_unstable();
+            xs
+        };
+        for &x in &xs {
+            for y in edge(cell(north - m))..=edge(cell(south + m)) {
+                tiles.push(TileCoord { z, x, y });
+            }
+        }
+    }
+    tiles
+}
+
+/// `bounds` grown by `buffer` (a share of a tile at zoom `z`) on every side:
+/// where the tiles at `z` and deeper ([`tiles_for_buffered_bounds`]) draw a
+/// feature in `bounds`. With `wrap`, a buffer past ±180° goes on from the
+/// other side: two or three boxes then, none crossing the antimeridian.
+/// North and south it ends at Web Mercator's edge, or at `bounds`' own past it.
+pub fn buffered_bounds(bounds: &Bounds, z: u8, buffer: f64, wrap: bool) -> Vec<Bounds> {
+    let m = buffer / (1u64 << z) as f64;
+    let (west, north) = lonlat_to_world(bounds.min_lon, bounds.max_lat);
+    let (east, south) = lonlat_to_world(bounds.max_lon, bounds.min_lat);
+    let lon = |x: f64| x * 360.0 - 180.0;
+    let lat = |y: f64| {
+        (std::f64::consts::PI * (1.0 - 2.0 * y.clamp(0.0, 1.0)))
+            .sinh()
+            .atan()
+            .to_degrees()
+    };
+    let (min_lat, max_lat) = (
+        bounds.min_lat.min(lat(south + m)),
+        bounds.max_lat.max(lat(north - m)),
+    );
+    let (min_lon, max_lon) = (lon(west - m), lon(east + m));
+    let lons = if wrap && max_lon - min_lon >= 360.0 {
+        vec![(-180.0, 180.0)]
+    } else {
+        let mut lons = vec![(min_lon.max(-180.0), max_lon.min(180.0))];
+        if wrap && min_lon < -180.0 {
+            lons.push((min_lon + 360.0, 180.0));
+        }
+        if wrap && max_lon > 180.0 {
+            lons.push((-180.0, max_lon - 360.0));
+        }
+        lons
+    };
+    lons.into_iter()
+        .map(|(min_lon, max_lon)| Bounds {
+            min_lon,
+            min_lat,
+            max_lon,
+            max_lat,
+        })
+        .collect()
+}
+
 /// Smallest bounds containing both `a` and `b`.
 pub fn union_bounds(a: &Bounds, b: &Bounds) -> Bounds {
     Bounds {
@@ -175,6 +267,29 @@ pub fn lonlat_to_world(lon: f64, lat: f64) -> (f64, f64) {
     (x, y)
 }
 
+/// Where a point at world coordinates `(x, y)` (see [`lonlat_to_world`])
+/// comes in the order Tippecanoe reads features: the quadkey of its cell,
+/// 31 bits of each axis, longitude bit before latitude bit. The first point
+/// of a tile in this order is never thinned away
+/// ([`crate::postgis::first_point_sql`] is the same in SQL).
+pub fn tile_order(x: f64, y: f64) -> u64 {
+    let cell = |v: f64| (v * WORLD_CELLS).floor().clamp(0.0, WORLD_CELLS - 1.0) as u64;
+    (spread_bits(cell(x)) << 1) | spread_bits(cell(y))
+}
+
+/// Cells along each axis of the world square in [`tile_order`].
+const WORLD_CELLS: f64 = 2_147_483_648.0;
+
+/// `v` (up to 32 bits) with a zero bit between each of its bits.
+pub fn spread_bits(v: u64) -> u64 {
+    let mut v = v & 0xffff_ffff;
+    v = (v | (v << 16)) & 0x0000_ffff_0000_ffff;
+    v = (v | (v << 8)) & 0x00ff_00ff_00ff_00ff;
+    v = (v | (v << 4)) & 0x0f0f_0f0f_0f0f_0f0f;
+    v = (v | (v << 2)) & 0x3333_3333_3333_3333;
+    (v | (v << 1)) & 0x5555_5555_5555_5555
+}
+
 /// World coordinates (see [`lonlat_to_world`]) in the units of `tile`:
 /// 0..extent across it, y down. Not rounded.
 pub fn world_to_tile_units(wx: f64, wy: f64, tile: &TileCoord, extent: u32) -> (f64, f64) {
@@ -198,6 +313,7 @@ pub fn world_to_tile_coords(lon: f64, lat: f64, tile: &TileCoord, extent: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn lisbon() -> Bounds {
         // Extent of the demo "parcels" table
@@ -396,6 +512,223 @@ mod tests {
         assert!(tiles.iter().any(|t| t.z == 0));
         assert!(tiles.iter().any(|t| t.z == 1));
         assert!(tiles.iter().any(|t| t.z == 2));
+    }
+
+    #[test]
+    fn test_tile_order_is_tippecanoes_quadkey() {
+        assert_eq!(spread_bits(0b1011), 0b100_0101);
+        assert_eq!(spread_bits(0xffff_ffff), 0x5555_5555_5555_5555);
+        // Longitude bit before latitude bit: west before east, then north
+        // before south, at every level.
+        let nw = tile_order(0.1, 0.1);
+        let sw = tile_order(0.1, 0.9);
+        let ne = tile_order(0.9, 0.1);
+        let se = tile_order(0.9, 0.9);
+        assert!(nw < sw && sw < ne && ne < se);
+        assert!(tile_order(0.4, 0.9) < tile_order(0.6, 0.0));
+        // Within a quadrant the same, one level down.
+        assert!(tile_order(0.1, 0.4) < tile_order(0.3, 0.1));
+        // Past the square: its edge cells.
+        assert_eq!(tile_order(-1.0, -1.0), 0);
+        assert_eq!(tile_order(2.0, 2.0), tile_order(1.0, 1.0));
+        assert_eq!(tile_order(1.0, 1.0), (1 << 62) - 1);
+    }
+
+    #[test]
+    fn test_tiles_for_buffered_bounds() {
+        let point = |lon: f64, lat: f64| Bounds {
+            min_lon: lon,
+            min_lat: lat,
+            max_lon: lon,
+            max_lat: lat,
+        };
+        // In the middle of its tile: the buffer reaches no neighbour.
+        let mid = tile_at_test(11.25, 0.0, 3);
+        let b = mid.bounds();
+        let centre = point((b.min_lon + b.max_lon) / 2.0, (b.min_lat + b.max_lat) / 2.0);
+        assert_eq!(
+            tiles_for_buffered_bounds(&centre, 3, 3, 0.02, true),
+            vec![mid]
+        );
+        assert_eq!(
+            tiles_for_buffered_bounds(&centre, 0, 6, 0.0, true),
+            tiles_for_bounds(&centre, 0, 6)
+        );
+        // 1% of a tile from its west edge: the tile west of it too, within
+        // a 2% buffer, not 0.5%.
+        let near = point(b.min_lon + (b.max_lon - b.min_lon) * 0.01, centre.min_lat);
+        let west = TileCoord {
+            x: mid.x - 1,
+            ..mid
+        };
+        assert_eq!(
+            tiles_for_buffered_bounds(&near, 3, 3, 0.02, true),
+            vec![west, mid]
+        );
+        assert_eq!(
+            tiles_for_buffered_bounds(&near, 3, 3, 0.005, true),
+            vec![mid]
+        );
+        // The square's edges hold, unless wrapping.
+        let corner = point(-180.0, 85.0511);
+        assert_eq!(
+            tiles_for_buffered_bounds(&corner, 2, 2, 0.5, false),
+            vec![TileCoord { z: 2, x: 0, y: 0 }]
+        );
+        // Wrapped, the buffer goes on past ±180° (not past the poles), as
+        // Tippecanoe draws a point at 179.999° in x = 0 and one at -179.999°
+        // in the last column.
+        let tile = |z: u8, x: u32, y: u32| TileCoord { z, x, y };
+        assert_eq!(
+            tiles_for_buffered_bounds(&corner, 2, 2, 0.5, true),
+            vec![tile(2, 0, 0), tile(2, 3, 0)]
+        );
+        let east = point(179.999, 10.0);
+        let west = point(-179.999, -10.0);
+        for z in [1u8, 3, 8, 12] {
+            let last = (1u32 << z) - 1;
+            let at = |b: &Bounds| tiles_for_bounds(b, z, z)[0];
+            assert_eq!(at(&east).x, last);
+            assert_eq!(
+                tiles_for_buffered_bounds(&east, z, z, 5.0 / 256.0, true),
+                vec![tile(z, 0, at(&east).y), at(&east)],
+                "z{z}"
+            );
+            assert_eq!(
+                tiles_for_buffered_bounds(&west, z, z, 5.0 / 256.0, true),
+                vec![at(&west), tile(z, last, at(&west).y)],
+                "z{z}"
+            );
+            assert_eq!(
+                tiles_for_buffered_bounds(&east, z, z, 5.0 / 256.0, false),
+                vec![at(&east)],
+                "z{z}"
+            );
+        }
+        // 180° itself is in the last column, without a buffer; with one it
+        // reaches the first.
+        let at_180 = point(180.0, 10.0);
+        for z in [0u8, 1, 5] {
+            let last = (1u32 << z) - 1;
+            let y = tiles_for_bounds(&at_180, z, z)[0].y;
+            assert_eq!(
+                tiles_for_buffered_bounds(&at_180, z, z, 0.0, true),
+                vec![tile(z, last, y)],
+                "z{z}"
+            );
+            assert_eq!(
+                tiles_for_buffered_bounds(&at_180, z, z, 0.0, false),
+                vec![tile(z, last, y)],
+                "z{z}"
+            );
+        }
+        assert_eq!(
+            tiles_for_buffered_bounds(&at_180, 3, 3, 0.02, true),
+            vec![tile(3, 0, 3), tile(3, 7, 3)]
+        );
+        // At zoom 14, 0.001° is more than a buffer from the edge.
+        assert_eq!(
+            tiles_for_buffered_bounds(&east, 14, 14, 5.0 / 256.0, true),
+            tiles_for_bounds(&east, 14, 14)
+        );
+        // At zoom 0 the one tile, once; a buffer wider than the map, every
+        // column once.
+        assert_eq!(
+            tiles_for_buffered_bounds(&east, 0, 0, 0.5, true),
+            vec![tile(0, 0, 0)]
+        );
+        assert_eq!(
+            tiles_for_buffered_bounds(&east, 1, 1, 3.0, true),
+            vec![tile(1, 0, 0), tile(1, 0, 1), tile(1, 1, 0), tile(1, 1, 1)]
+        );
+    }
+
+    /// The grown bounds cover every tile [`tiles_for_buffered_bounds`] gives,
+    /// at the zoom grown by and deeper, and past ±180° only when wrapping.
+    #[test]
+    fn buffered_bounds_cover_the_buffered_tiles() {
+        let point = |lon: f64, lat: f64| Bounds {
+            min_lon: lon,
+            min_lat: lat,
+            max_lon: lon,
+            max_lat: lat,
+        };
+        let meets = |a: &Bounds, b: &Bounds| {
+            a.min_lon < b.max_lon
+                && b.min_lon < a.max_lon
+                && a.min_lat < b.max_lat
+                && b.min_lat < a.max_lat
+        };
+        let buffer = 5.0 / 256.0;
+        let mid = tile_at_test(11.25, 0.0, 3).bounds();
+        let near_west = mid.min_lon + (mid.max_lon - mid.min_lon) * 0.01;
+        let spots = [
+            point(near_west, (mid.min_lat + mid.max_lat) / 2.0),
+            point(179.999, 10.0),
+            point(-179.999, -10.0),
+            point(0.0, 85.0),
+            point(0.0, 89.0),
+            Bounds {
+                min_lon: 170.0,
+                min_lat: -30.0,
+                max_lon: 179.9,
+                max_lat: 50.0,
+            },
+        ];
+        for b in &spots {
+            for z in 0..=8u8 {
+                for wrap in [false, true] {
+                    let grown = buffered_bounds(b, z, buffer, wrap);
+                    assert!(grown
+                        .iter()
+                        .all(|g| g.min_lon >= -180.0 && g.max_lon <= 180.0));
+                    assert!(grown
+                        .iter()
+                        .all(|g| g.min_lat <= b.min_lat && g.max_lat >= b.max_lat));
+                    for deeper in z..=z + 3 {
+                        let unbuffered: HashSet<TileCoord> =
+                            tiles_for_bounds(b, deeper, deeper).into_iter().collect();
+                        for t in tiles_for_buffered_bounds(b, deeper, deeper, buffer, wrap) {
+                            // A tile drawing the feature only in its buffer meets
+                            // the grown box, not just at an edge.
+                            if unbuffered.contains(&t) {
+                                continue;
+                            }
+                            assert!(
+                                grown.iter().any(|g| meets(g, &t.bounds())),
+                                "{b:?} z{z} wrap {wrap}: {t:?} {grown:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Not wrapping, a point at 179.999° grows to 180° only; wrapping, a
+        // second box at the west edge.
+        let east = point(179.999, 10.0);
+        let grown = buffered_bounds(&east, 3, buffer, false);
+        assert_eq!(grown.len(), 1);
+        assert_eq!(grown[0].max_lon, 180.0);
+        let grown = buffered_bounds(&east, 3, buffer, true);
+        assert_eq!(grown.len(), 2);
+        assert_eq!(grown[1].min_lon, -180.0);
+        assert!(grown[1].max_lon > -180.0 && grown[1].max_lon < -170.0);
+        // A box wider than the map once grown: all of it.
+        assert_eq!(buffered_bounds(&east, 0, 1.0, true).len(), 1);
+        assert_eq!(buffered_bounds(&east, 0, 1.0, true)[0].min_lon, -180.0);
+    }
+
+    fn tile_at_test(lon: f64, lat: f64, z: u8) -> TileCoord {
+        tiles_for_bounds(
+            &Bounds {
+                min_lon: lon,
+                min_lat: lat,
+                max_lon: lon,
+                max_lat: lat,
+            },
+            z,
+            z,
+        )[0]
     }
 
     #[test]
