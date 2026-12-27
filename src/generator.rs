@@ -129,7 +129,18 @@ async fn render_tile_with_encoder(
         return crate::memory::render_tile(source, reader, tile).await;
     }
     let tile_layers = source.tile_layers_at_zoom(tile.z);
-    let features = fetch_tile_features(reader, tile, &tile_layers).await?;
+    // A tile of a Tippecanoe or GDAL file (redrawn by an update) draws the
+    // points in its buffer, as the generator drew them, or icons and labels
+    // beside its edges are cut off.
+    let buffer = source.generator_buffer().map_or(Vec::new(), |share| {
+        crate::tiles::buffered_bounds(
+            &tile.bounds(),
+            tile.z,
+            share,
+            source.generator_buffer_wraps(),
+        )
+    });
+    let features = fetch_tile_features(reader, tile, &tile_layers, &buffer).await?;
     if features.is_empty() {
         return Ok(None);
     }
@@ -687,7 +698,7 @@ pub(crate) async fn generate_with_native(
         let reduced = reduced_layers(active);
         let reduced = &reduced;
         let mut results = stream::iter(level.into_iter().map(|tile| async move {
-            let features = fetch_tile_features(reader, &tile, active).await?;
+            let features = fetch_tile_features(reader, &tile, active, &[]).await?;
             let encoded = if features.is_empty() {
                 None
             } else {
@@ -746,6 +757,7 @@ async fn fetch_tile_features(
     reader: &PostgisReader,
     tile: &TileCoord,
     tile_layers: &[TileLayer<'_>],
+    buffer: &[crate::postgis::Bounds],
 ) -> Result<HashMap<String, Vec<crate::postgis::FeatureData>>> {
     let bounds = tile.bounds();
     let mut features_by_layer: HashMap<String, Vec<crate::postgis::FeatureData>> = HashMap::new();
@@ -754,12 +766,18 @@ async fn fetch_tile_features(
         let features = match tl.derived {
             None => {
                 reader
-                    .get_features_in_bounds(tl.layer, &bounds, tl.point_keep)
+                    .get_features_in_buffered_bounds(tl.layer, &bounds, tl.point_keep, buffer)
                     .await?
             }
             Some(derived) => {
                 reader
-                    .get_derived_features_in_bounds(tl.layer, derived, &bounds, tl.point_keep)
+                    .get_derived_features_in_buffered_bounds(
+                        tl.layer,
+                        derived,
+                        &bounds,
+                        tl.point_keep,
+                        buffer,
+                    )
                     .await?
             }
         };

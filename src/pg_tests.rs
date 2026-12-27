@@ -10943,3 +10943,95 @@ generate_label_points = true
         assert_eq!(names(memory.clone(), layer), ["inside"], "memory {layer}");
     }
 }
+
+/// An update redraws a Tippecanoe file's tiles with the points in their
+/// buffer, as Tippecanoe drew them: three points beside the seam at 0°,
+/// one edited, and both tiles beside the seam (the edited one and its
+/// neighbour, whose buffer the edit reaches) still draw all three, as a
+/// fresh Tippecanoe run does. Without the buffer, the redrawn tiles lost
+/// the copies of the points across the seam, cutting their icons off.
+#[tokio::test]
+async fn updates_draw_the_points_in_a_redrawn_tiles_buffer() {
+    if !tippecanoe_available() {
+        return;
+    }
+    let Some(db) = TestDb::new_with_updates(
+        "it_lz_seam",
+        "CREATE TABLE pts (id int PRIMARY KEY, name text, geom geometry(Point, 4326));
+         INSERT INTO pts VALUES (1, 'p', ST_SetSRID(ST_MakePoint(-0.0005, 10), 4326)),
+             (2, 'q', ST_SetSRID(ST_MakePoint(-0.0008, 10.0001), 4326)),
+             (3, 'r', ST_SetSRID(ST_MakePoint(0.0005, 10), 4326));
+         CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON pts
+            FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_lzs_pts');",
+        r#"
+[[sources]]
+name = "it_lz_seam"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 12
+generation_backend = "tippecanoe"
+
+[[sources.layers]]
+name = "it_lzs_pts"
+schema = "it_lz_seam"
+table = "pts"
+properties = ["name"]
+"#,
+        "low_zoom_debounce_ms = 50",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let y = tile_at(0.0, 10.0, 12).y;
+    let seam = [(12u8, 2047u32, y), (12, 2048, y)];
+    let beside = |store: &MbtilesStore| -> Vec<Option<BTreeSet<String>>> {
+        let drawn = names_by_tile(store, "it_lzs_pts");
+        seam.iter().map(|t| drawn.get(t).cloned()).collect()
+    };
+    let all: BTreeSet<String> = ["p", "q", "r"].iter().map(|n| n.to_string()).collect();
+    assert_eq!(beside(&db.store(0)), [Some(all.clone()), Some(all.clone())]);
+
+    let store = Arc::new(Mutex::new(db.store(0)));
+    let registry = crate::registry::tests::registry_for(
+        &db.config,
+        [(db.config.sources[0].name.clone(), store.clone())]
+            .into_iter()
+            .collect(),
+    );
+    let bus = create_event_bus();
+    let mut rx = bus.subscribe();
+    let listener = tokio::spawn(start_listener(
+        Arc::new(db.config.clone()),
+        registry,
+        UpdateOutputs {
+            event_tx: Some(bus),
+            ..Default::default()
+        },
+    ));
+    // Q moves a little, staying beside the seam.
+    first_update(
+        &db,
+        &mut rx,
+        "UPDATE pts SET geom = ST_SetSRID(ST_MakePoint(-0.0007, 10.0001), 4326) WHERE name = 'q'",
+    )
+    .await;
+    let mut fresh = db.config.sources[0].clone();
+    fresh.mbtiles_path = db.dir.join("fresh.mbtiles").display().to_string();
+    generate_source(&fresh, &db.reader().await, None, None)
+        .await
+        .unwrap();
+    let want = beside(&MbtilesStore::open(&fresh.mbtiles_path).unwrap());
+    assert_eq!(want, [Some(all.clone()), Some(all)]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let got = beside(&*store.lock().await);
+        if got == want {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{got:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    listener.abort();
+}

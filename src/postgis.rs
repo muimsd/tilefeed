@@ -315,14 +315,20 @@ impl PointWalk {
 /// through as well, since the exact test sees them wrapped to the other side
 /// of the world; each part is an `&&` the index answers.
 fn bbox_prefilter(col: &str, srid: Option<i32>) -> String {
+    bbox_prefilter_at(col, srid, 1)
+}
+
+/// [`bbox_prefilter`] of the envelope bound at `$p..$p+3` instead of `$1..$4`.
+fn bbox_prefilter_at(col: &str, srid: Option<i32>, p: usize) -> String {
+    let (a, b, c, d) = (p, p + 1, p + 2, p + 3);
     match srid {
-        Some(4326) => format!(r#""{col}" && ST_MakeEnvelope($1, $2, $3, $4, 4326) AND "#),
+        Some(4326) => format!(r#""{col}" && ST_MakeEnvelope(${a}, ${b}, ${c}, ${d}, 4326) AND "#),
         // Clamped short of the poles, where Mercator is infinite; tiles stop
         // at ±85.0511, and a row beyond reaches them only if its box does.
         Some(3857) => {
             let m = MERCATOR_MAX_X;
             format!(
-                r#"("{col}" && ST_Transform(ST_MakeEnvelope($1, GREATEST($2::float8, -85.06), $3, LEAST($4::float8, 85.06), 4326), 3857) OR "{col}" && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR "{col}" && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857)) AND "#
+                r#"("{col}" && ST_Transform(ST_MakeEnvelope(${a}, GREATEST(${b}::float8, -85.06), ${c}, LEAST(${d}::float8, 85.06), 4326), 3857) OR "{col}" && ST_MakeEnvelope({m}, -1e30, 1e30, 1e30, 3857) OR "{col}" && ST_MakeEnvelope(-1e30, -1e30, -{m}, 1e30, 3857)) AND "#
             )
         }
         _ => String::new(),
@@ -356,12 +362,14 @@ pub(crate) async fn query_cached(
 }
 
 /// [`query_cached`] for a per-tile query: `$1..$4` are the tile's bounds,
-/// `$5` the point keep fraction when there is one.
+/// `$5` the point keep fraction when there is one, then four for each of
+/// `buffer`'s boxes ([`buffer_sql`]).
 async fn query_tile(
     client: &deadpool_postgres::Object,
     query: &str,
     bounds: &Bounds,
     point_keep: Option<f64>,
+    buffer: &[Bounds],
 ) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![
         &bounds.min_lon,
@@ -372,7 +380,38 @@ async fn query_tile(
     if let Some(keep) = &point_keep {
         params.push(keep);
     }
+    for b in buffer {
+        params.extend([
+            &b.min_lon as &(dyn ToSql + Sync),
+            &b.min_lat,
+            &b.max_lon,
+            &b.max_lat,
+        ]);
+    }
     query_cached(client, query, &params).await
+}
+
+/// The test of a tile query's rows drawn in its buffer, `boxes` of them
+/// bound after `$1..$4` and the keep fraction (when `keeps`): `point` (SQL,
+/// in 4326) in one of them, through the `col` prefilter of its `srid`.
+/// Bound, not written out, so the statement cache holds one statement per
+/// shape, not one per tile.
+fn buffer_sql(col: &str, srid: Option<i32>, point: &str, boxes: usize, keeps: bool) -> String {
+    let start = if keeps { 6 } else { 5 };
+    let tests: Vec<String> = (0..boxes)
+        .map(|i| {
+            let p = start + 4 * i;
+            format!(
+                "({}ST_Intersects({point}, ST_MakeEnvelope(${}, ${}, ${}, ${}, 4326)))",
+                bbox_prefilter_at(col, srid, p),
+                p,
+                p + 1,
+                p + 2,
+                p + 3
+            )
+        })
+        .collect();
+    format!("({})", tests.join(" OR "))
 }
 
 /// Where a feature's id falls in [0, 1) for point thinning, as SQL: a point
@@ -1375,11 +1414,28 @@ impl PostgisReader {
     ///
     /// `point_keep` thins the layer's points to that fraction (see
     /// [`point_keep_position_sql`]); lines and polygons are all returned.
-    pub async fn get_features_in_bounds(
+    #[cfg(test)]
+    pub(crate) async fn get_features_in_bounds(
         &self,
         layer: &LayerConfig,
         bounds: &Bounds,
         point_keep: Option<f64>,
+    ) -> Result<Vec<FeatureData>> {
+        self.get_features_in_buffered_bounds(layer, bounds, point_keep, &[])
+            .await
+    }
+
+    /// [`get_features_in_bounds`](Self::get_features_in_bounds), with the
+    /// points in `buffer` (boxes around the tile, [`crate::tiles::buffered_bounds`])
+    /// too, as Tippecanoe and GDAL draw them in a tile's buffer. Thinned as
+    /// the tile's points are: kept below the fraction, or the tile's own
+    /// first point.
+    pub async fn get_features_in_buffered_bounds(
+        &self,
+        layer: &LayerConfig,
+        bounds: &Bounds,
+        point_keep: Option<f64>,
+        buffer: &[Bounds],
     ) -> Result<Vec<FeatureData>> {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
@@ -1390,18 +1446,33 @@ impl PostgisReader {
         let prefilter = self.layer_prefilter(&client, layer, geom_col).await;
         let id_sql = self.feature_id_sql(&client, layer).await?;
 
-        let mut from_where = format!(
-            r#"FROM "{schema}"."{table}"
-            WHERE "{geom_col}" IS NOT NULL
-              AND {prefilter}ST_Intersects(
-                  {geom_4326},
-                  ST_MakeEnvelope($1, $2, $3, $4, 4326)
-              )"#,
-            table = layer.table,
-        );
-        if let Some(ref filter) = layer.filter {
-            from_where.push_str(&format!(" AND ({})", filter));
-        }
+        let in_tile =
+            format!("{prefilter}ST_Intersects({geom_4326}, ST_MakeEnvelope($1, $2, $3, $4, 4326))");
+        let filter = layer
+            .filter
+            .as_ref()
+            .map_or(String::new(), |f| format!(" AND ({f})"));
+        let table = format!(r#""{schema}"."{}""#, layer.table);
+        // The tile's own rows, which its first point is chosen from.
+        let tile_where =
+            format!(r#"FROM {table} WHERE "{geom_col}" IS NOT NULL AND {in_tile}{filter}"#);
+        let from_where = if buffer.is_empty() {
+            tile_where.clone()
+        } else {
+            let srid = self
+                .declared_srid(&client, schema, &layer.table, geom_col)
+                .await;
+            let in_buffer = buffer_sql(
+                geom_col,
+                srid,
+                &geom_4326,
+                buffer.len(),
+                point_keep.is_some(),
+            );
+            format!(
+                r#"FROM {table} WHERE "{geom_col}" IS NOT NULL AND (({in_tile}) OR (GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT') AND {in_buffer})){filter}"#
+            )
+        };
         let mut query = format!(
             r#"SELECT
                 {id_sql} as feature_id,
@@ -1416,7 +1487,7 @@ impl PostgisReader {
                 &key,
                 &geom_4326,
                 &format!(
-                    r#"{from_where} AND GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT')"#
+                    r#"{tile_where} AND GeometryType("{geom_col}") IN ('POINT', 'MULTIPOINT')"#
                 ),
                 None,
                 walk.as_ref(),
@@ -1424,7 +1495,7 @@ impl PostgisReader {
             query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
         }
 
-        let rows = query_tile(&client, &query, bounds, point_keep).await?;
+        let rows = query_tile(&client, &query, bounds, point_keep, buffer).await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -1536,12 +1607,29 @@ impl PostgisReader {
     }
 
     /// Get derived geometry features (labels/boundary) intersecting a tile bounding box
-    pub async fn get_derived_features_in_bounds(
+    #[cfg(test)]
+    pub(crate) async fn get_derived_features_in_bounds(
         &self,
         layer: &LayerConfig,
         derived_type: DerivedGeomType,
         bounds: &Bounds,
         point_keep: Option<f64>,
+    ) -> Result<Vec<FeatureData>> {
+        self.get_derived_features_in_buffered_bounds(layer, derived_type, bounds, point_keep, &[])
+            .await
+    }
+
+    /// [`get_derived_features_in_bounds`](Self::get_derived_features_in_bounds),
+    /// with the label points in `buffer` too
+    /// ([`get_features_in_buffered_bounds`](Self::get_features_in_buffered_bounds));
+    /// boundaries take no buffer.
+    pub async fn get_derived_features_in_buffered_bounds(
+        &self,
+        layer: &LayerConfig,
+        derived_type: DerivedGeomType,
+        bounds: &Bounds,
+        point_keep: Option<f64>,
+        buffer: &[Bounds],
     ) -> Result<Vec<FeatureData>> {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
@@ -1561,18 +1649,38 @@ impl PostgisReader {
         let prefilter = self.layer_prefilter(&client, layer, src_col).await;
         let id_sql = self.feature_id_sql(&client, layer).await?;
 
-        let mut from_where = format!(
-            r#"FROM "{schema}"."{table}"
-            WHERE "{src_col}" IS NOT NULL
-              AND {prefilter}ST_Intersects(
-                  {src_4326},
-                  ST_MakeEnvelope($1, $2, $3, $4, 4326)
-              )"#,
-            table = layer.table,
-        );
-        if let Some(ref filter) = layer.filter {
-            from_where.push_str(&format!(" AND ({})", filter));
-        }
+        let in_tile =
+            format!("{prefilter}ST_Intersects({src_4326}, ST_MakeEnvelope($1, $2, $3, $4, 4326))");
+        let filter = layer
+            .filter
+            .as_ref()
+            .map_or(String::new(), |f| format!(" AND ({f})"));
+        let table = format!(r#""{schema}"."{}""#, layer.table);
+        let tile_where =
+            format!(r#"FROM {table} WHERE "{src_col}" IS NOT NULL AND {in_tile}{filter}"#);
+        // Label points thin like the layer's points; boundaries are lines.
+        let label = matches!(derived_type, DerivedGeomType::LabelPoint(_));
+        let point_keep = point_keep.filter(|_| label);
+        let buffer = if label { buffer } else { &[] };
+        let from_where = if buffer.is_empty() {
+            tile_where.clone()
+        } else {
+            // A label point lies in its source's box: the source's
+            // prefilter holds for it.
+            let srid = self
+                .declared_srid(&client, schema, &layer.table, src_col)
+                .await;
+            let in_buffer = buffer_sql(
+                src_col,
+                srid,
+                &geom_transform,
+                buffer.len(),
+                point_keep.is_some(),
+            );
+            format!(
+                r#"FROM {table} WHERE "{src_col}" IS NOT NULL AND (({in_tile}) OR {in_buffer}){filter}"#
+            )
+        };
         let mut query = format!(
             r#"SELECT
                 {id_sql} as feature_id,
@@ -1580,9 +1688,6 @@ impl PostgisReader {
                 {props_sql} as properties
             {from_where}"#
         );
-        // Label points thin like the layer's points; boundaries are lines.
-        let point_keep =
-            point_keep.filter(|_| matches!(derived_type, DerivedGeomType::LabelPoint(_)));
         if point_keep.is_some() {
             // A label is drawn wherever its polygon reaches: the first is
             // the first of those in the tile.
@@ -1590,14 +1695,14 @@ impl PostgisReader {
             let first = self.first_point(first_point_sql(
                 &key,
                 &geom_transform,
-                &from_where,
+                &tile_where,
                 Some(TILE_ENVELOPE),
                 None,
             ));
             query.push_str(&point_keep_sql(&key, None, &first));
         }
 
-        let rows = query_tile(&client, &query, bounds, point_keep).await?;
+        let rows = query_tile(&client, &query, bounds, point_keep, buffer).await?;
 
         let mut features = Vec::with_capacity(rows.len());
         for row in &rows {
