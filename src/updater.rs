@@ -1345,6 +1345,9 @@ async fn start_catch_up(
     }
 }
 
+/// A held update's layer, feature id and old place (as bits).
+type HeldKey = (String, Option<String>, Option<[u64; 4]>);
+
 /// Updates that arrived while a source regenerated, each row and old place
 /// once (each old place has to be redrawn): applying an update reads the
 /// row as it is then, so one application stands for every notification of
@@ -1354,7 +1357,7 @@ struct Held {
     limit: usize,
     events: Vec<UpdateEvent>,
     /// Where each held update is in `events`.
-    seen: HashMap<(String, Option<String>, Option<[u64; 4]>), usize>,
+    seen: HashMap<HeldKey, usize>,
     /// The notifications let go past the limit, for the catch-up that
     /// reads them from the database.
     let_go: Pending,

@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-/// What a source is doing, the most telling first: see [`SourceStatus::state`].
+/// What a source is doing, the most telling first: see [`SourceStatus::view`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -194,14 +194,19 @@ impl SourceStatus {
         self.shared.pending.load(Ordering::Acquire)
     }
 
-    /// `catching_up` over `generating` over `updating` (anything pending)
-    /// over `idle`.
+    #[cfg(test)]
     pub fn state(&self) -> State {
+        self.state_with(self.pending())
+    }
+
+    /// The state with `pending` notifications: `catching_up` over
+    /// `generating` over `updating` (anything pending) over `idle`.
+    fn state_with(&self, pending: u64) -> State {
         if self.shared.catching_up.load(Ordering::Acquire) {
             State::CatchingUp
         } else if self.shared.generating.load(Ordering::Acquire) > 0 {
             State::Generating
-        } else if self.pending() > 0 {
+        } else if pending > 0 {
             State::Updating
         } else {
             State::Idle
@@ -211,8 +216,9 @@ impl SourceStatus {
     pub fn view(&self) -> StatusView {
         // The count first: an update records its time before its
         // notifications stop counting, so a count of 0 comes with the time.
-        let state = self.state();
+        // The state from the same count, so `updating` never shows 0.
         let pending_updates = self.pending();
+        let state = self.state_with(pending_updates);
         let history = *self.history();
         let last_change = self.shared.last_change_ms.load(Ordering::Acquire);
         StatusView {
