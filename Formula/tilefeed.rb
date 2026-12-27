@@ -1,28 +1,28 @@
 class Tilefeed < Formula
   desc "Dynamic vector tiles from PostGIS and GDAL files"
   homepage "https://github.com/muimsd/tilefeed"
-  version "0.18.0"
+  version "0.19.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/muimsd/tilefeed/releases/download/v0.18.0/tilefeed-aarch64-apple-darwin.tar.gz"
-      sha256 "4d919ff1eaaee01e356a9d6f51b89141555755a6144cb0be8cbe366f44e83d86"
+      url "https://github.com/muimsd/tilefeed/releases/download/v0.19.0/tilefeed-aarch64-apple-darwin.tar.gz"
+      sha256 "579bff6bb496b6f3ef4fd73872f28554cdc45040d79b892f580773cd1c98b18f"
     end
     on_intel do
-      url "https://github.com/muimsd/tilefeed/releases/download/v0.18.0/tilefeed-x86_64-apple-darwin.tar.gz"
-      sha256 "e24aa64c8bdcf813df125dc209928c61881e9e1789e2bc4a15026347e08fe958"
+      url "https://github.com/muimsd/tilefeed/releases/download/v0.19.0/tilefeed-x86_64-apple-darwin.tar.gz"
+      sha256 "18853b1edd9e62212e18b1296581b8b1ab2c32539f7577a1a98c7738b4306cca"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/muimsd/tilefeed/releases/download/v0.18.0/tilefeed-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "6678d472ae753fdd048e87bae54668c55a6ad6856c53e657ec7277d27ae1160c"
+      url "https://github.com/muimsd/tilefeed/releases/download/v0.19.0/tilefeed-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "8bee39848da7d9afdd419686abf76ce7777df7813928b83dfbbef77c17428318"
     end
     on_intel do
-      url "https://github.com/muimsd/tilefeed/releases/download/v0.18.0/tilefeed-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "3590442fbb3d5de3c71a539910babbd861c8c862b49e875e47fa9b5dc41251df"
+      url "https://github.com/muimsd/tilefeed/releases/download/v0.19.0/tilefeed-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "320f0814b97408153e8ffb29832c62d225045e4115c4b8ff997017762832e18e"
     end
   end
 
