@@ -843,7 +843,7 @@ properties = ["name", "missing"]
 
     let reader = db.reader().await;
     let layer = &db.config.sources[0].layers[0];
-    let issues = reader.validate_layer(layer).await.unwrap();
+    let issues = reader.validate_layer(layer).await.unwrap().issues;
     assert!(
         issues.iter().any(|i| i.contains("\"missing\"")),
         "{issues:?}"
@@ -856,7 +856,7 @@ properties = ["name", "missing"]
             FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_v_parks');",
     )
     .await;
-    let issues = reader.validate_layer(layer).await.unwrap();
+    let issues = reader.validate_layer(layer).await.unwrap().issues;
     assert_eq!(issues.len(), 1, "{issues:?}");
 }
 
@@ -979,7 +979,8 @@ table = "parcels"
         .await
         .validate_layer(&db.config.sources[0].layers[0])
         .await
-        .unwrap();
+        .unwrap()
+        .issues;
     assert!(
         issues
             .iter()
@@ -7613,7 +7614,8 @@ async fn any_type_ids_round_trip(
     let issues = reader
         .validate_layer(&db.config.sources[0].layers[0])
         .await
-        .unwrap();
+        .unwrap()
+        .issues;
     assert!(issues.is_empty(), "validate: {issues:?}");
 
     let mut w = Watched::start(db).await;
@@ -7725,6 +7727,7 @@ async fn assert_lookup_uses_index(
         crate::postgis::IdKind::Hashed {
             type_name: kind_of.into(),
             base: base.into(),
+            stable: true,
         }
     );
     // Rows without a geometry, never drawn, and announced to nobody.
@@ -8357,7 +8360,7 @@ table = "stamps"
     let layers = &db.config.sources[0].layers;
     let issues = |i: usize| {
         let reader = &reader;
-        async move { reader.validate_layer(&layers[i]).await.unwrap() }
+        async move { reader.validate_layer(&layers[i]).await.unwrap().issues }
     };
     assert_eq!(issues(0).await, Vec::<String>::new(), "uuid ids");
     let stale = issues(1).await;
@@ -11087,4 +11090,238 @@ generate_label_points = true
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     listener.abort();
+}
+
+/// `validate` reports every id type without a key the same in every
+/// session ([`crate::postgis::STABLE_KEY_ID_TYPES`]), and why: as an issue
+/// when its text depends on the session (arrays, ranges, multiranges and
+/// composites of dates and floats, `reg*` types, types without `=`, which
+/// includes a type named like a stable one outside `pg_catalog`), as a
+/// warning, which doesn't fail `validate`, when tilefeed only doesn't know
+/// (geometry, jsonb). The listed types, enums and the `citext` extension's
+/// type pass, under domains too; a `citext` that isn't the extension's
+/// doesn't. Configs with only warnings pass `validate`: they worked before,
+/// and an exit code of 1 broke their deploys.
+#[tokio::test]
+async fn validate_reports_id_types_without_a_stable_key() {
+    let s = "it_validate_stable";
+    let other = "it_validate_stable_other";
+    let reported = [
+        ("dates", "date[]", "an array"),
+        ("floats", "float_list", "an array"),
+        ("spans", "tstzrange", "a range"),
+        ("ints", "int4range", "a range"),
+        ("multi", "tstzmultirange", "a multirange"),
+        ("pairs", "pair", "a composite type"),
+        ("classes", "regclass", "search_path"),
+        ("types", "regtype", "search_path"),
+        ("points", "point", "no = operator"),
+        ("polygons", "polygon", "no = operator"),
+        ("reals", "real", "extra_float_digits"),
+        // Named like stable types, but not pg_catalog's or the extension's.
+        ("fake_texts", "it_validate_stable.text", "no = operator"),
+        ("fake_dates", "it_validate_stable.date", "no = operator"),
+        // Not pg_catalog's float8: its text follows no setting of floats.
+        ("fake_floats", "it_validate_stable.float8", "no = operator"),
+        (
+            "fake_citexts",
+            "it_validate_stable_other.citext",
+            "no = operator",
+        ),
+    ];
+    let warned = [("shapes", "geometry"), ("docs", "jsonb")];
+    let stable = [
+        ("times", "time"),
+        ("zoned", "timetz"),
+        ("chars", "char(3)"),
+        ("words", "varchar(10)"),
+        ("amounts", "numeric"),
+        ("days", "date"),
+        ("moments", "timestamp"),
+        ("instants", "timestamptz"),
+        ("labels", "label"),
+        ("smalls", "smallint"),
+        ("flags", "bool"),
+        ("oids", "oid"),
+        ("names", "name"),
+        ("hosts", "inet"),
+        ("nets", "cidr"),
+        ("macs", "macaddr"),
+        ("macs8", "macaddr8"),
+        ("moods", "mood"),
+        ("tempers", "temper"),
+        ("emails", "it_validate_stable.citext"),
+    ];
+    // A base type named `name` in schema `schema`, with text's I/O and no `=`.
+    let fake = |schema: &str, name: &str| {
+        format!(
+            "CREATE TYPE {schema}.{name};
+             CREATE FUNCTION {schema}.{name}_in(cstring) RETURNS {schema}.{name}
+                 LANGUAGE internal IMMUTABLE STRICT AS 'textin';
+             CREATE FUNCTION {schema}.{name}_out({schema}.{name}) RETURNS cstring
+                 LANGUAGE internal IMMUTABLE STRICT AS 'textout';
+             CREATE TYPE {schema}.{name} (INPUT = {schema}.{name}_in,
+                 OUTPUT = {schema}.{name}_out, INTERNALLENGTH = VARIABLE);"
+        )
+    };
+    let mut sql = format!(
+        "CREATE TYPE pair AS (d date, f float8);
+         CREATE TYPE mood AS ENUM ('calm', 'busy');
+         CREATE DOMAIN temper AS mood;
+         CREATE DOMAIN float_list AS float8[];
+         CREATE DOMAIN label AS text;
+         CREATE EXTENSION citext SCHEMA {s};
+         DROP SCHEMA IF EXISTS {other} CASCADE;
+         CREATE SCHEMA {other};
+         {}{}{}{}",
+        fake(s, "text"),
+        fake(s, "date"),
+        fake(s, "float8"),
+        fake(other, "citext"),
+    );
+    let mut layers = String::new();
+    let tables: Vec<(&str, &str)> = reported
+        .iter()
+        .map(|(t, ty, _)| (*t, *ty))
+        .chain(warned.iter().copied())
+        .chain(stable.iter().copied())
+        .collect();
+    for (table, id_type) in &tables {
+        sql.push_str(&format!(
+            "\nCREATE TABLE {table} (id {id_type}, geom geometry(Point, 4326));
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON {table}
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_vs_{table}');"
+        ));
+        layers.push_str(&format!(
+            "\n[[sources.layers]]\nname = \"it_vs_{table}\"\nschema = \"{s}\"\ntable = \"{table}\"\n"
+        ));
+    }
+    let Some(db) = TestDb::new(
+        s,
+        &sql,
+        &format!(
+            r#"
+[[sources]]
+name = "it_validate_stable"
+mbtiles_path = "{{dir}}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+{layers}"#
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let reader = db.reader().await;
+    let layers = &db.config.sources[0].layers;
+    for (i, layer) in layers.iter().enumerate() {
+        let checks = reader.validate_layer(layer).await.unwrap();
+        let ids = |notes: &[String]| -> Vec<String> {
+            notes
+                .iter()
+                .filter(|n| n.starts_with("The id column"))
+                .cloned()
+                .collect()
+        };
+        let (issues, warnings) = (ids(&checks.issues), ids(&checks.warnings));
+        let table = &layer.table;
+        if let Some((_, _, why)) = reported.get(i) {
+            assert_eq!(issues.len(), 1, "{table}: {checks:?}");
+            assert!(issues[0].contains(why), "{table}: {issues:?}");
+            assert!(warnings.is_empty(), "{table}: {warnings:?}");
+        } else if i < reported.len() + warned.len() {
+            assert!(issues.is_empty(), "{table}: {issues:?}");
+            assert_eq!(warnings.len(), 1, "{table}: {checks:?}");
+            assert!(
+                warnings[0].contains("doesn't know"),
+                "{table}: {warnings:?}"
+            );
+        } else {
+            assert_eq!(checks, Default::default(), "{table}");
+        }
+    }
+
+    // `validate` passes with warnings, and fails with an issue.
+    let validates = |range: std::ops::Range<usize>| {
+        let mut config = db.config.clone();
+        config.sources[0].layers = layers[range].to_vec();
+        async move {
+            let pools = crate::pools::Pools::new(&config.source_pools);
+            crate::validate::validate_config(&config, &pools)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(validates(reported.len()..layers.len()).await);
+    assert!(!validates(0..layers.len()).await);
+}
+
+/// An id type whose reason `validate` can't look up (here, `=` is
+/// ambiguous: two implicit casts give two candidates) is warned of with
+/// the generic reason, and the layer's other checks still run: the old
+/// notify function's "writes will fail" too. The lookup's error once
+/// failed the whole layer's validation.
+#[tokio::test]
+async fn validate_goes_on_when_an_id_types_reason_cant_be_looked_up() {
+    let Some(db) = TestDb::new(
+        "it_validate_ambiguous",
+        r#"
+        CREATE TYPE pt;
+        CREATE FUNCTION pt_in(cstring) RETURNS pt LANGUAGE internal IMMUTABLE STRICT AS 'point_in';
+        CREATE FUNCTION pt_out(pt) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'point_out';
+        CREATE TYPE pt (INPUT = pt_in, OUTPUT = pt_out, INTERNALLENGTH = 16, ALIGNMENT = double);
+        CREATE CAST (pt AS int4) WITH INOUT AS IMPLICIT;
+        CREATE CAST (pt AS date) WITH INOUT AS IMPLICIT;
+        CREATE FUNCTION old_notify() RETURNS trigger AS $$
+        DECLARE
+            feature_id BIGINT;
+        BEGIN
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TABLE things (id pt, geom geometry(Point, 4326));
+        CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON things
+            FOR EACH ROW EXECUTE FUNCTION old_notify();"#,
+        r#"
+[[sources]]
+name = "it_validate_ambiguous"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+
+[[sources.layers]]
+name = "it_va_things"
+schema = "it_validate_ambiguous"
+table = "things"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    // The premise: comparing two of them is ambiguous.
+    let err = db
+        .client
+        .prepare("SELECT NULL::it_validate_ambiguous.pt = NULL::it_validate_ambiguous.pt")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::AMBIGUOUS_FUNCTION),
+        "{err}"
+    );
+    let reader = db.reader().await;
+    let checks = reader
+        .validate_layer(&db.config.sources[0].layers[0])
+        .await
+        .expect("validated");
+    assert_eq!(checks.warnings.len(), 1, "{checks:?}");
+    assert!(
+        checks.warnings[0].starts_with("The id column")
+            && checks.warnings[0].contains("doesn't know"),
+        "{checks:?}"
+    );
+    assert_eq!(checks.issues.len(), 1, "{checks:?}");
+    assert!(checks.issues[0].contains("writes will fail"), "{checks:?}");
 }

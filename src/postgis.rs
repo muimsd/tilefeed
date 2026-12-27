@@ -105,9 +105,16 @@ pub(crate) enum IdKind {
     /// compare in the column's own type, `type_name` (`format_type` with the
     /// column's modifier: `character` alone is `character(1)`, and a cast to
     /// it would cut ids to one letter), so its index is used. `base` is the
-    /// type under any domains (`pg_type.typname`: `timestamptz`, `uuid`, …),
-    /// which decides the key's form.
-    Hashed { type_name: String, base: String },
+    /// type under any domains (`pg_type.typname`: `timestamptz`, `uuid`, …,
+    /// for a type of `pg_catalog`, which decides the key's form as
+    /// `sql/setup_notify.sql` decides it by type; `schema.typname` for any
+    /// other, so a `myschema.date` is never taken for a date). `stable`:
+    /// whether its key is the same in every session ([`IdKind::has_stable_key`]).
+    Hashed {
+        type_name: String,
+        base: String,
+        stable: bool,
+    },
 }
 
 /// A time of day followed by a UTC offset, at the end of a text (a POSIX
@@ -128,7 +135,49 @@ pub(crate) const SESSION_DEPENDENT_ID_TYPES: &[(&str, &str)] = &[
     ("bytea", "bytea_output"),
 ];
 
+/// Base types of `pg_catalog` (`typname`) whose ids have a key
+/// ([`IdKind::key_sql`]) the same in every session: their text, or for
+/// dates and timestamps the form tilefeed writes. Enums (their labels) and
+/// the `citext` extension's type (in the extension's own schema) are too.
+/// Any other id type works, hashed from its text, but `tilefeed validate`
+/// reports it: as an issue when its text depends on the session (an array
+/// or range of dates or floats, a `reg*` type's on `search_path`), as a
+/// warning when tilefeed doesn't know that it doesn't.
+pub(crate) const STABLE_KEY_ID_TYPES: &[&str] = &[
+    "int2",
+    "int4",
+    "int8",
+    "uuid",
+    "text",
+    "varchar",
+    "bpchar",
+    "numeric",
+    "date",
+    "timestamp",
+    "timestamptz",
+    "time",
+    "timetz",
+    "bool",
+    "oid",
+    "name",
+    "inet",
+    "cidr",
+    "macaddr",
+    "macaddr8",
+];
+
 impl IdKind {
+    /// Whether the id's key is the same in every session (integers, and
+    /// [`STABLE_KEY_ID_TYPES`], enums and `citext` under any domains): a
+    /// notification written under other settings finds its row, and the
+    /// MVT ids never change with them.
+    pub(crate) fn has_stable_key(&self) -> bool {
+        match self {
+            IdKind::Integer | IdKind::IntegerDomain => true,
+            IdKind::Hashed { stable, .. } => *stable,
+        }
+    }
+
     /// What a work file of a build records, so a resumed build never mixes
     /// ids drawn under another scheme: every integer column draws the same
     /// ids, a hashed one depends on its type's text form.
@@ -181,6 +230,23 @@ impl IdKind {
             IdKind::Hashed { .. } => hashed_id_sql(&self.key_sql(id)),
         }
     }
+}
+
+/// What `validate` checked of a layer: `issues` fail it (the exit code is
+/// 1), `warnings` are printed and don't.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LayerChecks {
+    pub issues: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Why an id type has no stable key ([`PostgisReader::unstable_id_reason`]).
+enum UnstableId {
+    /// Its text depends on the session: a `validate` issue.
+    Known(String),
+    /// Tilefeed doesn't know that it doesn't: a warning, which doesn't
+    /// fail `validate` (an extension's type, a lookup that failed).
+    Unknown(String),
 }
 
 /// The MVT id of a feature whose id isn't an integer, as SQL: the low 53
@@ -902,19 +968,28 @@ impl PostgisReader {
                      JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
                        AND a.attnum > 0 AND NOT a.attisdropped
-                 ), base(oid, typtype, typbasetype, typname) AS (
-                     SELECT t.oid, t.typtype, t.typbasetype, t.typname::text
+                 ), base(oid, typtype, typbasetype, typname, typnamespace) AS (
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typname::text, t.typnamespace
                      FROM pg_type t JOIN col ON t.oid = col.atttypid
                      UNION ALL
-                     SELECT t.oid, t.typtype, t.typbasetype, t.typname::text
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typname::text, t.typnamespace
                      FROM pg_type t JOIN base b ON t.oid = b.typbasetype
                      WHERE b.typtype = 'd'
                  )
                  SELECT col.atttypid::oid IN (20, 21, 23),
                         b.oid::oid IN (20, 21, 23),
                         col.type_name,
-                        b.typname
-                 FROM col, base b
+                        b.typname,
+                        tn.nspname::text,
+                        b.typtype::text,
+                        -- citext, the extension's own type, in its schema.
+                        b.typname = 'citext' AND EXISTS (
+                            SELECT 1 FROM pg_depend d
+                            JOIN pg_extension e ON e.oid = d.refobjid
+                            WHERE d.classid = 'pg_type'::regclass AND d.objid = b.oid
+                              AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+                              AND e.extname = 'citext' AND e.extnamespace = b.typnamespace)
+                 FROM col, base b JOIN pg_namespace tn ON tn.oid = b.typnamespace
                  WHERE b.typtype <> 'd'",
                 &[&key.0, &key.1, &key.2],
             )
@@ -928,10 +1003,23 @@ impl PostgisReader {
         let kind = match row {
             Some(row) if row.get::<_, bool>(0) => IdKind::Integer,
             Some(row) if row.get::<_, bool>(1) => IdKind::IntegerDomain,
-            Some(row) => IdKind::Hashed {
-                type_name: row.get(2),
-                base: row.get(3),
-            },
+            Some(row) => {
+                let (typname, namespace, typtype): (String, String, String) =
+                    (row.get(3), row.get(4), row.get(5));
+                let catalog = namespace == "pg_catalog";
+                let stable = (catalog && STABLE_KEY_ID_TYPES.contains(&typname.as_str()))
+                    || typtype == "e"
+                    || row.get::<_, bool>(6);
+                IdKind::Hashed {
+                    type_name: row.get(2),
+                    base: if catalog {
+                        typname
+                    } else {
+                        format!("{namespace}.{typname}")
+                    },
+                    stable,
+                }
+            }
             None => IdKind::Integer,
         };
         self.ids
@@ -939,6 +1027,93 @@ impl PostgisReader {
             .unwrap()
             .insert(key, (kind.clone(), Instant::now()));
         Ok(kind)
+    }
+
+    /// Why an id type without a stable key ([`IdKind::has_stable_key`]) may
+    /// not keep its text from one session to another, for `validate`, from
+    /// the catalog: the type under the column's domains, `base`. Never an
+    /// error: a lookup that fails (no catalog row, no permission, an
+    /// ambiguous `=`) gives the generic reason, [`UnstableId::Unknown`], and
+    /// `validate` goes on to the layer's other checks.
+    async fn unstable_id_reason(
+        &self,
+        client: &deadpool_postgres::Object,
+        column: &(String, String, String),
+        type_name: &str,
+        base: &str,
+    ) -> UnstableId {
+        let unknown = || {
+            UnstableId::Unknown(format!(
+                "whose text tilefeed doesn't know to be the same in every session (only {}, under any domains, are)",
+                "integer, uuid, text, varchar, char, numeric, date, time, timestamp, boolean, oid, name, inet, cidr, macaddr, enum and citext ids"
+            ))
+        };
+        let known = |why: &str| UnstableId::Known(why.to_string());
+        if let Some((_, setting)) = SESSION_DEPENDENT_ID_TYPES.iter().find(|(t, _)| *t == base) {
+            return known(&format!("whose text depends on the session's {setting}"));
+        }
+        // The base type's kind and category, through the column's domains.
+        let row = client
+            .query_opt(
+                "WITH RECURSIVE base(oid, typtype, typbasetype, typcategory, nspname) AS (
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typcategory, tn.nspname
+                     FROM pg_attribute a
+                     JOIN pg_class c ON c.oid = a.attrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_type t ON t.oid = a.atttypid
+                     JOIN pg_namespace tn ON tn.oid = t.typnamespace
+                     WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
+                       AND a.attnum > 0 AND NOT a.attisdropped
+                     UNION ALL
+                     SELECT t.oid, t.typtype, t.typbasetype, t.typcategory, tn.nspname
+                     FROM pg_type t JOIN base b ON t.oid = b.typbasetype
+                     JOIN pg_namespace tn ON tn.oid = t.typnamespace
+                     WHERE b.typtype = 'd'
+                 )
+                 SELECT typtype::text, typcategory::text, nspname::text FROM base WHERE typtype <> 'd'",
+                &[&column.0, &column.1, &column.2],
+            )
+            .await;
+        let row = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                debug!("No catalog row for the id column {column:?}");
+                return unknown();
+            }
+            Err(e) => {
+                debug!("Looking up the id column {column:?}'s type failed: {e}");
+                return unknown();
+            }
+        };
+        let (typtype, category, namespace): (String, String, String) =
+            (row.get(0), row.get(1), row.get(2));
+        let compound = match (typtype.as_str(), category.as_str()) {
+            (_, "A") => Some("an array"),
+            ("r", _) => Some("a range"),
+            ("m", _) => Some("a multirange"),
+            ("c", _) => Some("a composite type"),
+            _ => None,
+        };
+        if let Some(what) = compound {
+            return known(&format!(
+                "{what}, whose text depends on the session's settings when its elements' does (DateStyle for dates, TimeZone for timestamptz, extra_float_digits for floats)"
+            ));
+        }
+        if namespace == "pg_catalog" && base.starts_with("reg") {
+            return known("whose text depends on the session's search_path");
+        }
+        // A type without `=`: the lookup compares every row's text.
+        if let Err(e) = client
+            .prepare(&format!("SELECT NULL::{type_name} = NULL::{type_name}"))
+            .await
+        {
+            if e.code() == Some(&SqlState::UNDEFINED_FUNCTION) {
+                return known("which has no = operator, so an update finds its rows by comparing every row's text (no index helps), and that text may depend on the session");
+            }
+            // An ambiguous `=` (42725), no permission: tilefeed can't tell.
+            debug!("Comparing two {type_name} ids failed: {e}");
+        }
+        unknown()
     }
 
     /// The SELECT expression of the layer's MVT ids ([`IdKind::select_sql`]).
@@ -1725,10 +1900,11 @@ impl PostgisReader {
     }
 
     /// Check if a layer's table and columns exist in the database
-    pub async fn validate_layer(&self, layer: &LayerConfig) -> Result<Vec<String>> {
+    pub async fn validate_layer(&self, layer: &LayerConfig) -> Result<LayerChecks> {
         let client = self.pool.get().await?;
         let schema = layer.schema.as_deref().unwrap_or("public");
         let mut issues = Vec::new();
+        let mut warnings = Vec::new();
 
         // Check table exists
         let table_exists: bool = client
@@ -1744,7 +1920,7 @@ impl PostgisReader {
                 "Table \"{}\".\"{}\" does not exist",
                 schema, layer.table
             ));
-            return Ok(issues);
+            return Ok(LayerChecks { issues, warnings });
         }
 
         // Check geometry column(s) exist
@@ -1834,16 +2010,34 @@ impl PostgisReader {
         // it kept the id in a BIGINT, which fails every write of a row
         // whose id isn't an integer.
         if id_exists {
-            if let IdKind::Hashed { type_name, base } = self.id_kind(&client, layer).await? {
-                // Ids whose text depends on the session: the trigger's
-                // differs from the lookup's under other settings.
-                if let Some((_, setting)) =
-                    SESSION_DEPENDENT_ID_TYPES.iter().find(|(t, _)| *t == base)
-                {
-                    issues.push(format!(
-                        "The id column \"{}\" of \"{}\".\"{}\" is {}, whose text depends on the session's {}: an update written by a session with another setting is missed, and the MVT ids change with it; use an integer, uuid or text id",
-                        id_col, schema, layer.table, type_name, setting
-                    ));
+            let kind = self.id_kind(&client, layer).await?;
+            if let IdKind::Hashed {
+                type_name, base, ..
+            } = &kind
+            {
+                // Ids without a key the same in every session: the
+                // trigger's may differ from the lookup's under other
+                // settings.
+                if !kind.has_stable_key() {
+                    let column = (schema.to_string(), layer.table.clone(), id_col.to_string());
+                    let (unstable, why) = match self
+                        .unstable_id_reason(&client, &column, type_name, base)
+                        .await
+                    {
+                        UnstableId::Known(why) => (true, why),
+                        UnstableId::Unknown(why) => (false, why),
+                    };
+                    let note = format!(
+                        "The id column \"{}\" of \"{}\".\"{}\" is {}, {why}: an update written by a session with other settings may be missed, and the MVT ids may change with them; use an integer, uuid or text id",
+                        id_col, schema, layer.table, type_name
+                    );
+                    // A type tilefeed only doesn't know is likely fine, and
+                    // configs that worked must keep passing.
+                    if unstable {
+                        issues.push(note);
+                    } else {
+                        warnings.push(note);
+                    }
                 }
                 let old_function: bool = client
                     .query_one(
@@ -1867,7 +2061,7 @@ impl PostgisReader {
             }
         }
 
-        Ok(issues)
+        Ok(LayerChecks { issues, warnings })
     }
 }
 
