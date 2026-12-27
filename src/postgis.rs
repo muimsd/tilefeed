@@ -976,20 +976,29 @@ impl PostgisReader {
 
     /// Why an id type without a stable key ([`IdKind::has_stable_key`]) may
     /// not keep its text from one session to another, for `validate`, from
-    /// the catalog: the type under the column's domains, `base`.
+    /// the catalog: the type under the column's domains, `base`. Never an
+    /// error: a lookup that fails (no catalog row, no permission, an
+    /// ambiguous `=`) gives the generic reason, and `validate` goes on to
+    /// the layer's other checks.
     async fn unstable_id_reason(
         &self,
         client: &deadpool_postgres::Object,
         column: &(String, String, String),
         type_name: &str,
         base: &str,
-    ) -> Result<String> {
+    ) -> String {
+        let unknown = || {
+            format!(
+                "whose text tilefeed doesn't know to be the same in every session (only {}, under any domains, are)",
+                "integer, uuid, text, varchar, char, numeric, date, time and timestamp ids"
+            )
+        };
         if let Some((_, setting)) = SESSION_DEPENDENT_ID_TYPES.iter().find(|(t, _)| *t == base) {
-            return Ok(format!("whose text depends on the session's {setting}"));
+            return format!("whose text depends on the session's {setting}");
         }
         // The base type's kind and category, through the column's domains.
         let row = client
-            .query_one(
+            .query_opt(
                 "WITH RECURSIVE base(oid, typtype, typbasetype, typcategory, nspname) AS (
                      SELECT t.oid, t.typtype, t.typbasetype, t.typcategory, tn.nspname
                      FROM pg_attribute a
@@ -1008,7 +1017,18 @@ impl PostgisReader {
                  SELECT typtype::text, typcategory::text, nspname::text FROM base WHERE typtype <> 'd'",
                 &[&column.0, &column.1, &column.2],
             )
-            .await?;
+            .await;
+        let row = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                debug!("No catalog row for the id column {column:?}");
+                return unknown();
+            }
+            Err(e) => {
+                debug!("Looking up the id column {column:?}'s type failed: {e}");
+                return unknown();
+            }
+        };
         let (typtype, category, namespace): (String, String, String) =
             (row.get(0), row.get(1), row.get(2));
         let compound = match (typtype.as_str(), category.as_str()) {
@@ -1019,12 +1039,12 @@ impl PostgisReader {
             _ => None,
         };
         if let Some(what) = compound {
-            return Ok(format!(
+            return format!(
                 "{what}, whose text depends on the session's settings when its elements' does (DateStyle for dates, TimeZone for timestamptz, extra_float_digits for floats)"
-            ));
+            );
         }
         if namespace == "pg_catalog" && base.starts_with("reg") {
-            return Ok("whose text depends on the session's search_path".to_string());
+            return "whose text depends on the session's search_path".to_string();
         }
         // A type without `=`: the lookup compares every row's text.
         if let Err(e) = client
@@ -1032,14 +1052,12 @@ impl PostgisReader {
             .await
         {
             if e.code() == Some(&SqlState::UNDEFINED_FUNCTION) {
-                return Ok("which has no = operator, so an update finds its rows by comparing every row's text (no index helps), and that text may depend on the session".to_string());
+                return "which has no = operator, so an update finds its rows by comparing every row's text (no index helps), and that text may depend on the session".to_string();
             }
-            return Err(e.into());
+            // An ambiguous `=` (42725), no permission: tilefeed can't tell.
+            debug!("Comparing two {type_name} ids failed: {e}");
         }
-        Ok(format!(
-            "whose text tilefeed doesn't know to be the same in every session (only {}, under any domains, are)",
-            "integer, uuid, text, varchar, char, numeric, date, time and timestamp ids"
-        ))
+        unknown()
     }
 
     /// The SELECT expression of the layer's MVT ids ([`IdKind::select_sql`]).
@@ -1947,7 +1965,7 @@ impl PostgisReader {
                     let column = (schema.to_string(), layer.table.clone(), id_col.to_string());
                     let why = self
                         .unstable_id_reason(&client, &column, &type_name, &base)
-                        .await?;
+                        .await;
                     issues.push(format!(
                         "The id column \"{}\" of \"{}\".\"{}\" is {}, {why}: an update written by a session with other settings may be missed, and the MVT ids may change with them; use an integer, uuid or text id",
                         id_col, schema, layer.table, type_name

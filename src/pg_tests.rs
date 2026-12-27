@@ -11178,3 +11178,70 @@ max_zoom = 4
         }
     }
 }
+
+/// An id type whose reason `validate` can't look up (here, `=` is
+/// ambiguous: two implicit casts give two candidates) is reported with
+/// the generic reason, and the layer's other checks still run: the old
+/// notify function's "writes will fail" too. The lookup's error once
+/// failed the whole layer's validation.
+#[tokio::test]
+async fn validate_goes_on_when_an_id_types_reason_cant_be_looked_up() {
+    let Some(db) = TestDb::new(
+        "it_validate_ambiguous",
+        r#"
+        CREATE TYPE pt;
+        CREATE FUNCTION pt_in(cstring) RETURNS pt LANGUAGE internal IMMUTABLE STRICT AS 'point_in';
+        CREATE FUNCTION pt_out(pt) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'point_out';
+        CREATE TYPE pt (INPUT = pt_in, OUTPUT = pt_out, INTERNALLENGTH = 16, ALIGNMENT = double);
+        CREATE CAST (pt AS int4) WITH INOUT AS IMPLICIT;
+        CREATE CAST (pt AS date) WITH INOUT AS IMPLICIT;
+        CREATE FUNCTION old_notify() RETURNS trigger AS $$
+        DECLARE
+            feature_id BIGINT;
+        BEGIN
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TABLE things (id pt, geom geometry(Point, 4326));
+        CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON things
+            FOR EACH ROW EXECUTE FUNCTION old_notify();"#,
+        r#"
+[[sources]]
+name = "it_validate_ambiguous"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 4
+
+[[sources.layers]]
+name = "it_va_things"
+schema = "it_validate_ambiguous"
+table = "things"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    // The premise: comparing two of them is ambiguous.
+    let err = db
+        .client
+        .prepare("SELECT NULL::it_validate_ambiguous.pt = NULL::it_validate_ambiguous.pt")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::AMBIGUOUS_FUNCTION),
+        "{err}"
+    );
+    let reader = db.reader().await;
+    let issues = reader
+        .validate_layer(&db.config.sources[0].layers[0])
+        .await
+        .expect("validated");
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert!(
+        issues[0].starts_with("The id column") && issues[0].contains("doesn't know"),
+        "{issues:?}"
+    );
+    assert!(issues[1].contains("writes will fail"), "{issues:?}");
+}
