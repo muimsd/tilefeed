@@ -35,6 +35,42 @@ password_env = "GEODATA_PASSWORD"
 
 You can also use a `.env` file in the project directory.
 
+### The environment in /proc (Linux)
+
+On Linux, any process running as the same user can read another one's
+environment from `/proc/<pid>/environ`, whatever Yama's `ptrace_scope` says, as
+long as that process is *dumpable*, which processes are by default. So first
+thing at startup, for every command and before `.env` or the config is read,
+tilefeed makes itself not dumpable (`prctl(PR_SET_DUMPABLE, 0)`). Its
+`/proc/<pid>/` files then belong to root, and processes of its user can no
+longer read its environment (`TILES_DATABASE__PASSWORD`, a `password_env`
+variable, the admin token), its open files, `io` or `exe`, attach a debugger or
+profiler to it or read its memory. A crash leaves no core dump either, unless
+`fs.suid_dumpable` is 2 (as systemd-coredump sets it), and then only root can
+read it.
+`ps` and `top` still list it, with its command line and memory, and signals
+(`kill`, `systemctl stop`, `docker stop`) work as before. If the call fails,
+tilefeed logs a warning and runs as before. On macOS and Windows nothing
+changes.
+
+What it doesn't protect against:
+
+- **Root with `CAP_SYS_PTRACE`** (root on a host, as a rule; root in a
+  container doesn't have it unless it is added) reads it all as before.
+- **The config file and `.env`.** Anything that can read them reads the
+  secrets written there.
+- **The programs tilefeed starts.** Tippecanoe, ogr2ogr, `aws` and a
+  `[publish]` command are ordinary processes again once they run, and they
+  inherit tilefeed's environment, secrets included: while one runs, processes
+  of the same user can read its environment from its own `/proc/<pid>/environ`.
+  The `aws` of a Mapbox publish also gets its upload credentials there.
+
+To keep tilefeed dumpable, for a core dump or to attach a debugger or profiler,
+set `TILEFEED_DUMPABLE=1` in its environment. It is read before `.env`, so a
+`.env` file can't set it; tilefeed logs a warning when it is set. Any other
+value (`0`, empty, unset) keeps the protection; one other than those is
+ignored with a warning.
+
 ## Full Config Example
 
 ```toml

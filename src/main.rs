@@ -2,6 +2,7 @@ mod admin;
 mod cache;
 mod config;
 mod diff;
+mod dumpable;
 mod events;
 mod filewatch;
 mod generator;
@@ -154,14 +155,28 @@ impl Commands {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // First of all, before `.env`, the config or any secret is read and
+    // before the runtime starts a thread: other processes of this user can't
+    // read this one's environment in /proc (Linux; `TILEFEED_DUMPABLE=1`
+    // opts out).
+    let dumps = dumpable::forbid_dumps();
+    // What `#[tokio::main]` builds.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?
+        .block_on(run(dumps))
+}
+
+async fn run(dumps: dumpable::Outcome) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    dumpable::log(&dumps);
 
     let _ = dotenvy::dotenv();
 
