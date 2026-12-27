@@ -1663,6 +1663,8 @@ async fn hear(
                 "Source '{}': dropped {} tile(s) rendered before the listener LISTENed on {}",
                 name, tiles, source.channel
             );
+            // Its rendered tiles were dropped: an on-demand source's update.
+            source.status.updated(tiles);
             if let Some(event_tx) = &shared.outputs.event_tx {
                 let _ = event_tx.send(whole_source_changed(&source, tiles));
             }

@@ -5795,6 +5795,14 @@ async fn only_tiles_rendered_before_the_first_connection_are_dropped() {
     d.listen();
     d.listening(&["it_fc_a"]).await;
     next_update(&mut d.rx, "fc-parks").await;
+    // The drop counts as its update in its status (#60); the quiet one's has none
+    let status = |id: &str| d.h.registry.get(id).unwrap().status.view();
+    let parks = status("fc-parks");
+    assert!(
+        parks.last_update_at.is_some() && parks.last_update_tiles.is_some_and(|n| n >= 1),
+        "{parks:?}"
+    );
+    assert_eq!(status("fc-quiet").last_update_at, None);
     assert_eq!(d.name_at("fc-parks", "parks", PARIS).await, "Jardin");
     tokio::time::sleep(Duration::from_millis(500)).await;
     for id in ["fc-parks", "fc-quiet"] {
