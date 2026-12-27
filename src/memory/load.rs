@@ -112,6 +112,7 @@ async fn layer_query(
     layer: &LayerConfig,
     area: &Area,
     point_keep: Option<f64>,
+    limit: Option<&Bounds>,
 ) -> Result<LayerQuery> {
     let schema = layer.schema.as_deref().unwrap_or("public");
     let geom_col = layer.geometry_column.as_deref().unwrap_or("geom");
@@ -177,6 +178,10 @@ async fn layer_query(
             format!("ST_Intersects({col}, {envelope})")
         }
     };
+    // Within the configured `bounds`, as a full load within them reads them.
+    let within_limit = limit.map_or(String::new(), |b| {
+        format!(" AND {}", within_bounds(layer, b))
+    });
     match spatial {
         None => {
             predicate = format!("{g} IS NOT NULL");
@@ -198,8 +203,8 @@ async fn layer_query(
             // label points below the keep fraction (and those without an id),
             // and the tile's first of each; a boundary needs every row the
             // geometry selects. Label points computed from a geometry come
-            // with their rows, which are all loaded: polygons aren't thinned,
-            // and the first label point of a point is its first point.
+            // with their rows: polygons and lines aren't thinned, and the
+            // first label point of the points is kept with its row.
             let id = id_key.clone();
             let pos = point_keep_position_sql(&id);
             let filter = layer
@@ -207,27 +212,53 @@ async fn layer_query(
                 .as_ref()
                 .map_or(String::new(), |f| format!(" AND ({f})"));
             let table = format!("{}.{}", quote(schema), quote(&layer.table));
-            // The layer's own points may walk (a label column's are scanned).
-            let walk = reader.point_walk(client, layer, geom_col).await;
-            let kept = |side: &str, point: &str, walk: Option<&crate::postgis::PointWalk>| {
-                let first = crate::postgis::first_point_sql(
-                    &id,
-                    point,
-                    &format!("FROM {table} WHERE {side}{filter}"),
-                    false,
-                    walk,
-                );
-                format!("(COALESCE({pos} < $5::float8, true) OR {pos} = {first})")
+            // The rows a tile's first point is chosen from are those the cut
+            // chooses it from: the rows loaded before thinning, whose
+            // geometry is in the tile. A multipoint's box can meet the tile
+            // with none of its points inside.
+            let candidates = |side: &str, col: &str, col_4326: &str| {
+                let exact = if by_box {
+                    format!(
+                        " AND (GeometryType({col}) = 'POINT' OR ST_Intersects({col_4326}, {envelope}))"
+                    )
+                } else {
+                    String::new()
+                };
+                format!("FROM {table} WHERE {side}{exact}{filter}{within_limit}")
+            };
+            let first = |rows: &str,
+                         point: &str,
+                         within: bool,
+                         walk: Option<&crate::postgis::PointWalk>| {
+                reader.first_point(crate::postgis::first_point_sql(
+                    &id, point, rows, within, walk,
+                ))
+            };
+            let keeps = |firsts: Vec<String>| {
+                let firsts: Vec<String> =
+                    firsts.iter().map(|f| format!(" OR {pos} = {f}")).collect();
+                format!("(COALESCE({pos} < $5::float8, true){})", firsts.concat())
             };
             if point_keep.is_some() && !boundary {
                 reads_keep = true;
-                let kept = kept(
+                let points = candidates(
                     &format!("{geom_side} AND GeometryType({g}) IN ('POINT', 'MULTIPOINT')"),
+                    &g,
                     &geom_4326,
-                    walk.as_ref(),
                 );
+                // The layer's own points may walk (a label column's are scanned).
+                let walk = reader.point_walk(client, layer, geom_col).await;
+                let mut firsts = vec![first(&points, &geom_4326, false, walk.as_ref())];
+                // A multipoint's label point isn't where its first point is
+                // ordered: the first label of the points may be another row.
+                if label_col.is_none() {
+                    for expr in &exprs {
+                        firsts.push(first(&points, expr, true, None));
+                    }
+                }
                 geom_side = format!(
-                    "({geom_side} AND (GeometryType({g}) NOT IN ('POINT', 'MULTIPOINT') OR {kept}))"
+                    "({geom_side} AND (GeometryType({g}) NOT IN ('POINT', 'MULTIPOINT') OR {}))",
+                    keeps(firsts)
                 );
             }
             predicate = geom_side;
@@ -241,9 +272,10 @@ async fn layer_query(
                 );
                 if point_keep.is_some() {
                     reads_keep = true;
+                    let rows = candidates(&label_side, &c, &label_4326);
                     label_side = format!(
                         "({label_side} AND {})",
-                        kept(&label_side, &label_4326, None)
+                        keeps(vec![first(&rows, &label_4326, false, None)])
                     );
                 }
                 predicate = format!("({predicate} OR {label_side})");
@@ -258,7 +290,7 @@ async fn layer_query(
         estimate = estimate.map(|e| format!("{e} AND ({filter})"));
     }
     let table = format!("{}.{}", quote(schema), quote(&layer.table));
-    let from_where = format!("FROM {table} WHERE {predicate}");
+    let from_where = format!("FROM {table} WHERE {predicate}{within_limit}");
     let estimate_where = estimate.map(|e| format!("FROM {table} WHERE {e}"));
     let sql = format!("SELECT {} {from_where}", select.join(", "));
     Ok(LayerQuery {
@@ -450,13 +482,7 @@ pub(crate) async fn load(
                     continue;
                 }
                 let keep = source.point_keep_fraction(layer, tile.z);
-                let mut q = layer_query(reader, &client, layer, &area, keep).await?;
-                if let Some(b) = &limit {
-                    // As a full load within `bounds` reads them.
-                    let within = format!(" AND {}", within_bounds(layer, b));
-                    q.sql.push_str(&within);
-                    q.from_where.push_str(&within);
-                }
+                let q = layer_query(reader, &client, layer, &area, keep, limit.as_ref()).await?;
                 let rows = crate::postgis::query_cached(&client, &q.sql, &params(&q))
                     .await
                     .with_context(|| format!("Failed to query layer '{}'", layer.name))?;
@@ -475,13 +501,7 @@ pub(crate) async fn load(
             };
             let mut queries = Vec::new();
             for layer in &source.layers {
-                let mut q = layer_query(reader, &client, layer, &area, None).await?;
-                if let Some(b) = &limit {
-                    // As a full load within `bounds` reads them.
-                    let within = format!(" AND {}", within_bounds(layer, b));
-                    q.sql.push_str(&within);
-                    q.from_where.push_str(&within);
-                }
+                let q = layer_query(reader, &client, layer, &area, None, limit.as_ref()).await?;
                 queries.push(q);
             }
             let txn = client
@@ -604,7 +624,7 @@ pub(crate) async fn estimate_layers(
     let area = Area::All(bounds);
     let mut sizes = Vec::new();
     for (i, layer) in source.layers.iter().enumerate() {
-        let q = layer_query(reader, &client, layer, &area, None).await?;
+        let q = layer_query(reader, &client, layer, &area, None, None).await?;
         let what = || format!("Failed to estimate the size of layer '{}'", layer.name);
         let counted: i64 = client
             .query_one(
@@ -621,7 +641,7 @@ pub(crate) async fn estimate_layers(
             Some(rows) => rows,
             // Bounds the planner can't estimate: the whole layer's rows.
             None => {
-                let all = layer_query(reader, &client, layer, &Area::All(None), None).await?;
+                let all = layer_query(reader, &client, layer, &Area::All(None), None, None).await?;
                 planner_estimate(&client, &all)
                     .await
                     .with_context(what)?
@@ -668,7 +688,7 @@ pub(crate) async fn planner_rows_within(
     let area = Area::All(Some(bounds));
     let mut rows = Vec::new();
     for layer in &source.layers {
-        let q = layer_query(reader, &client, layer, &area, None).await?;
+        let q = layer_query(reader, &client, layer, &area, None, None).await?;
         rows.push(
             planner_estimate(&client, &q).await.with_context(|| {
                 format!("Failed to estimate the rows of layer '{}'", layer.name)

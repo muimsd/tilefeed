@@ -225,6 +225,10 @@ pub struct PostgisReader {
     indexed: IndexCache,
     /// [`WALK_ABOVE`], but for tests, which force either way.
     pub(crate) walk_above: u32,
+    /// Tests lose the first point of every tile wider than this many
+    /// degrees ([`PostgisReader::first_point`]).
+    #[cfg(test)]
+    pub(crate) lose_first_wider_than: Option<f64>,
 }
 
 /// Whether each geometry column has a usable spatial index, and when it was
@@ -762,6 +766,8 @@ impl PostgisReader {
             ids: IdKindCache::default(),
             indexed: IndexCache::default(),
             walk_above: WALK_ABOVE,
+            #[cfg(test)]
+            lose_first_wider_than: None,
         })
     }
 
@@ -800,6 +806,8 @@ impl PostgisReader {
             ids: IdKindCache::default(),
             indexed: IndexCache::default(),
             walk_above: WALK_ABOVE,
+            #[cfg(test)]
+            lose_first_wider_than: None,
         })
     }
 
@@ -968,6 +976,19 @@ impl PostgisReader {
     /// A connection from the pool.
     pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object> {
         Ok(self.pool.get().await?)
+    }
+
+    /// The first point thinning keeps in a tile ([`first_point_sql`]):
+    /// `first`, but none in the tiles a test says to lose it in, as if the
+    /// rows it was chosen from were not the tile's.
+    pub(crate) fn first_point(&self, first: String) -> String {
+        #[cfg(test)]
+        if let Some(width) = self.lose_first_wider_than {
+            return format!(
+                "(SELECT CASE WHEN $3::float8 - $1::float8 > {width:?} THEN NULL ELSE {first} END)"
+            );
+        }
+        first
     }
 
     /// What a [walk](first_point_sql) needs of the layer's point column
@@ -1380,7 +1401,7 @@ impl PostgisReader {
         if point_keep.is_some() {
             let key = self.id_key_sql(&client, layer).await?;
             let walk = self.point_walk(&client, layer, geom_col).await;
-            let first = first_point_sql(
+            let first = self.first_point(first_point_sql(
                 &key,
                 &geom_4326,
                 &format!(
@@ -1388,7 +1409,7 @@ impl PostgisReader {
                 ),
                 false,
                 walk.as_ref(),
-            );
+            ));
             query.push_str(&point_keep_sql(&key, Some(geom_col), &first));
         }
 
@@ -1555,7 +1576,13 @@ impl PostgisReader {
             // A label is drawn wherever its polygon reaches: the first is
             // the first of those in the tile.
             let key = self.id_key_sql(&client, layer).await?;
-            let first = first_point_sql(&key, &geom_transform, &from_where, true, None);
+            let first = self.first_point(first_point_sql(
+                &key,
+                &geom_transform,
+                &from_where,
+                true,
+                None,
+            ));
             query.push_str(&point_keep_sql(&key, None, &first));
         }
 

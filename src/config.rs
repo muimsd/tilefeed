@@ -1288,6 +1288,14 @@ impl SourceConfig {
         }
     }
 
+    /// Whether the [`generator_buffer`](Self::generator_buffer) goes on past
+    /// ±180° from the other side of the map: Tippecanoe's does (a point at
+    /// 179.999° is drawn in the buffer of the tiles at x = 0), GDAL's ends
+    /// at the edge.
+    pub fn generator_buffer_wraps(&self) -> bool {
+        matches!(self.generation_backend, GenerationBackend::Tippecanoe)
+    }
+
     /// The clip buffer in tile units (of 4096): `buffer` pixels of 256.
     pub fn memory_buffer_units(&self) -> f64 {
         let px = self
@@ -3276,8 +3284,10 @@ table = "roads"
         assert_eq!(source.generator_buffer(), Some(5.0 / 256.0));
         source.tippecanoe.buffer = Some(64);
         assert_eq!(source.generator_buffer(), Some(0.25));
+        assert!(source.generator_buffer_wraps());
         source.generation_backend = GenerationBackend::Gdal;
         assert_eq!(source.generator_buffer(), Some(80.0 / 4096.0));
+        assert!(!source.generator_buffer_wraps());
         for backend in [
             GenerationBackend::Native,
             GenerationBackend::Memory,
