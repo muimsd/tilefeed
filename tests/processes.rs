@@ -2,8 +2,12 @@
 //! promptly on SIGINT and SIGTERM at every step of startup (and `generate`
 //! stopped that way doesn't exit as if it had finished), and it leaves alone
 //! the files another process has open. Needs PostGIS, as the PostGIS unit
-//! tests do: `TILEFEED_TEST_PG="host=… port=… user=… dbname=…"`.
+//! tests do: `TILEFEED_TEST_PG="host=… port=… user=… dbname=…"`. On Linux,
+//! other processes of its user can't read its environment in /proc (no
+//! database needed).
 #![cfg(unix)]
+// Starting processes is what these tests do (clippy.toml is for tilefeed).
+#![allow(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -80,6 +84,11 @@ table = "pois"
 }
 
 fn start(dir: &Path, config: &str, args: &[&str]) -> Child {
+    start_with_env(dir, config, args, &[])
+}
+
+/// [`start`], with these variables added to its environment.
+fn start_with_env(dir: &Path, config: &str, args: &[&str], env: &[(&str, &str)]) -> Child {
     let path = dir.join("config.toml");
     std::fs::write(&path, config).unwrap();
     let log = std::fs::File::create(dir.join("log")).unwrap();
@@ -88,6 +97,8 @@ fn start(dir: &Path, config: &str, args: &[&str]) -> Child {
         .arg(&path)
         .args(args)
         .env("RUST_LOG", "info")
+        .env_remove("TILEFEED_DUMPABLE")
+        .envs(env.iter().copied())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .stdin(Stdio::null())
@@ -312,4 +323,166 @@ async fn a_damaged_output_another_process_has_open_is_not_replaced() {
         log(&dir)
     );
     drop(theirs);
+}
+
+/// `serve --skip-generate` of an empty MBTiles, with a database that isn't
+/// there (port 1) and `listen = false`: it comes up without one. Its
+/// environment holds a marker where the admin token would be; whether `cat`,
+/// a process of the same user, reads it from /proc. Returns whether it did,
+/// what `cat` printed and the log.
+#[cfg(target_os = "linux")]
+fn environ_of_a_running_serve(name: &str, opt_out: Option<&str>) -> (bool, String, String) {
+    let dir = std::env::temp_dir().join(format!("tilefeed-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mbtiles = dir.join("out.mbtiles");
+    rusqlite::Connection::open(&mbtiles)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE metadata (name text, value text);
+             CREATE TABLE tiles (zoom_level integer, tile_column integer,
+                                 tile_row integer, tile_data blob);
+             CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
+        )
+        .unwrap();
+    let config = format!(
+        r#"[database]
+host = "127.0.0.1"
+port = 1
+user = "nobody"
+dbname = "none"
+password = ""
+
+[serve]
+port = 0
+
+[updates]
+listen = false
+
+[[sources]]
+name = "{name}"
+mbtiles_path = "{}"
+min_zoom = 0
+max_zoom = 2
+generation_backend = "native"
+
+[[sources.layers]]
+name = "pois"
+table = "pois"
+"#,
+        mbtiles.display()
+    );
+    let mut env = vec![("TILEFEED_ADMIN_TOKEN", "marker-in-the-environment")];
+    if let Some(v) = opt_out {
+        env.push(("TILEFEED_DUMPABLE", v));
+    }
+    let mut child = start_with_env(&dir, &config, &["serve", "--skip-generate"], &env);
+    wait_for(&mut child, &dir, "Tile server listening");
+    let out = Command::new("cat")
+        .arg(format!("/proc/{}/environ", child.id()))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(stop(child, &dir, "TERM"), Some(0), "{}", log(&dir));
+    let text = if out.status.success() {
+        &out.stdout
+    } else {
+        &out.stderr
+    };
+    let result = (
+        out.status.success(),
+        String::from_utf8_lossy(text).into_owned(),
+        log(&dir),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_serve_is_not_dumpable() {
+    let (read, text, log) = environ_of_a_running_serve("it_pr_nodump", None);
+    assert!(!read, "read it:\n{log}");
+    assert!(!text.contains("marker-in-the-environment"), "{log}");
+    assert!(text.contains("Permission denied"), "{text}\n{log}");
+    assert!(!log.contains("TILEFEED_DUMPABLE"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tilefeed_dumpable_1_keeps_a_running_serve_dumpable() {
+    let (read, text, log) = environ_of_a_running_serve("it_pr_dump", Some("1"));
+    assert!(read, "{text}\n{log}");
+    assert!(text.contains("marker-in-the-environment"), "{log}");
+    assert!(log.contains("TILEFEED_DUMPABLE=1"), "{log}");
+}
+
+/// The programs tilefeed starts don't get its secrets: a publish command
+/// printing its environment after `generate` sees neither the admin token,
+/// the `[database] password_env` variable nor a variable with the admin
+/// `password_env_prefix`, and sees the rest.
+#[tokio::test]
+async fn a_publish_command_gets_none_of_the_secrets() {
+    let Some((dir, database)) = setup("it_pr_childenv").await else {
+        return;
+    };
+    // `[database]` with its password from `password_env`.
+    let password = database
+        .lines()
+        .find_map(|l| l.strip_prefix("password = "))
+        .map(|v| v.trim_matches('"').to_string())
+        .unwrap_or_default();
+    let mut lines: Vec<&str> = database
+        .lines()
+        .filter(|l| !l.starts_with("password = "))
+        .collect();
+    lines.push("password_env = \"IT_CHILDENV_DB_PASSWORD\"\n");
+    let database = lines.join("\n");
+    let env_file = dir.join("child-env");
+    let config = format!(
+        "{database}
+[admin]
+bind = \"127.0.0.1:0\"
+cache_dir = \"{}\"
+
+[publish]
+backend = \"command\"
+command = \"env > '{}'\"
+{}",
+        dir.join("admin").display(),
+        env_file.display(),
+        source("it_pr_childenv", &dir, false)
+    );
+    let mut child = start_with_env(
+        &dir,
+        &config,
+        &["generate"],
+        &[
+            ("IT_CHILDENV_DB_PASSWORD", &password),
+            ("TILEFEED_ADMIN_TOKEN", "childenv-token-marker"),
+            ("TILEFEED_PG_TENANT", "childenv-prefixed-marker"),
+            ("IT_CHILDENV_UNRELATED", "childenv-unrelated-marker"),
+        ],
+    );
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{}", log(&dir));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{}", log(&dir));
+    let env = std::fs::read_to_string(&env_file).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!env.contains("IT_CHILDENV_DB_PASSWORD="), "{env}");
+    assert!(!env.contains("childenv-token-marker"), "{env}");
+    assert!(!env.contains("childenv-prefixed-marker"), "{env}");
+    assert!(
+        env.contains("IT_CHILDENV_UNRELATED=childenv-unrelated-marker"),
+        "{env}"
+    );
+    assert!(env.contains("TILEFEED_MBTILES_PATH="), "{env}");
 }

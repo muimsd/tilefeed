@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 use tracing::info;
 
 use crate::config::{PublishBackend, PublishConfig};
@@ -139,7 +138,7 @@ async fn publish_to_local(source_path: &str, destination: &Path) -> Result<()> {
 }
 
 async fn publish_to_s3(source_path: &str, destination: &str, args: &[String]) -> Result<()> {
-    let mut cmd = Command::new("aws");
+    let mut cmd = crate::child_env::command("aws");
     cmd.arg("s3")
         .arg("cp")
         .arg(source_path)
@@ -163,7 +162,7 @@ async fn publish_to_s3(source_path: &str, destination: &str, args: &[String]) ->
 
 async fn run_publish_command(command: &str, source_path: &str, reason: &str) -> Result<()> {
     #[cfg(unix)]
-    let output = Command::new("sh")
+    let output = crate::child_env::command("sh")
         .arg("-c")
         .arg(command)
         .env("TILEFEED_MBTILES_PATH", source_path)
@@ -174,7 +173,7 @@ async fn run_publish_command(command: &str, source_path: &str, reason: &str) -> 
         .with_context(|| format!("Failed to run publish command '{}'", command))?;
 
     #[cfg(windows)]
-    let output = Command::new("cmd")
+    let output = crate::child_env::command("cmd")
         .arg("/C")
         .arg(command)
         .env("TILEFEED_MBTILES_PATH", source_path)
@@ -241,7 +240,7 @@ async fn publish_to_mapbox(source_path: &str, tileset_id: &str, token: &str) -> 
 
     // Step 2: Upload MBTiles to Mapbox's staging S3 bucket using AWS CLI
     let staging_url = format!("s3://{}/{}", creds.bucket, creds.key);
-    let mut cmd = Command::new("aws");
+    let mut cmd = crate::child_env::command("aws");
     cmd.arg("s3")
         .arg("cp")
         .arg(source_path)

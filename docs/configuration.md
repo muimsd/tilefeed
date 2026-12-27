@@ -35,6 +35,65 @@ password_env = "GEODATA_PASSWORD"
 
 You can also use a `.env` file in the project directory.
 
+### The environment in /proc (Linux)
+
+On Linux, any process running as the same user can read another one's
+environment from `/proc/<pid>/environ`, whatever Yama's `ptrace_scope` says, as
+long as that process is *dumpable*, which processes are by default. tilefeed
+keeps its secrets out of reach in two ways.
+
+**tilefeed itself is not dumpable.** First thing at startup, for every command
+and before `.env` or the config is read, it calls `prctl(PR_SET_DUMPABLE, 0)`.
+Its `/proc/<pid>/` files then belong to root, and processes of its user can no
+longer read its environment, its open files, `io` or `exe`, attach a debugger or
+profiler to it or read its memory. A crash leaves no core dump either, unless
+`fs.suid_dumpable` is 2 (as systemd-coredump sets it), and then only root can
+read it. `ps` and `top` still list it, with its command line and memory, and
+signals (`kill`, `systemctl stop`, `docker stop`) work as before. If the call
+fails, tilefeed logs a warning and runs as before. On macOS and Windows this
+part does nothing.
+
+**The programs it starts don't get its secrets.** Tippecanoe, ogr2ogr, `aws`, a
+`[publish]` command and the `--version` checks are ordinary, dumpable
+processes once they run, so tilefeed leaves these variables out of their
+environment (on every OS):
+
+- the admin token: `TILEFEED_ADMIN_TOKEN`, and `[admin] token_env` when it
+  names another variable;
+- every `password_env` variable: `[database]`'s, a source's,
+  `[updates] listen_database`'s and an admin API definition's;
+- with `[admin]` configured, every variable starting with its
+  `password_env_prefix` (default `TILEFEED_PG_`), so a definition's password is
+  left out before a PUT names it (an empty prefix leaves out nothing by
+  itself);
+- `TILES_DATABASE__PASSWORD`, `TILES_UPDATES__LISTEN_DATABASE__PASSWORD`,
+  `TILES_WEBHOOK__SECRET` and `TILES_PUBLISH__MAPBOX_TOKEN`.
+
+Everything else is passed on as before: `PATH`, `HOME`, `AWS_*` and other
+credentials `aws` reads, and whatever a publish command uses. None of these
+programs connects to PostgreSQL (Tippecanoe and ogr2ogr read the GeoJSON
+tilefeed exported), so none needs a password.
+
+What this doesn't protect against:
+
+- **Root with `CAP_SYS_PTRACE`** (root on a host, as a rule; root in a
+  container doesn't have it unless it is added) reads it all as before.
+- **The config file and `.env`.** Anything that can read them reads the
+  secrets written there.
+- **What the programs tilefeed starts are given or read themselves.** Their
+  `/proc` files are readable by processes of the same user while they run: the
+  variables passed on, such as `AWS_*` (and the upload credentials the `aws` of
+  a Mapbox publish is given), and anything a publish command reads or puts in
+  its own environment.
+- **Secrets in other variables.** A secret in a variable tilefeed doesn't
+  read as one (one a publish command uses, say) is passed on.
+
+To keep tilefeed dumpable, for a core dump or to attach a debugger or profiler,
+set `TILEFEED_DUMPABLE=1` in its environment. It is read before `.env`, so a
+`.env` file can't set it; tilefeed logs a warning when it is set. Any other
+value (`0`, empty, unset) keeps the protection; one other than those is
+ignored with a warning. It doesn't change what children get.
+
 ## Full Config Example
 
 ```toml

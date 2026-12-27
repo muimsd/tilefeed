@@ -1,0 +1,7 @@
+# Children are built by src/child_env.rs, which leaves tilefeed's own secrets
+# out of their environment (see docs/configuration.md, "The environment in
+# /proc"). Tests may start processes directly.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use child_env::std_command, which leaves tilefeed's secrets out of the child's environment" },
+    { path = "tokio::process::Command::new", reason = "use child_env::command, which leaves tilefeed's secrets out of the child's environment" },
+]

@@ -54,8 +54,9 @@ pub(crate) fn room() -> Option<SystemRoom> {
     room
 }
 
-/// [`room`] under `root` (`/` in production, a directory in tests).
-fn read(root: &Path) -> Option<SystemRoom> {
+/// [`room`] under `root` (`/` in production, a directory in tests),
+/// uncached.
+pub(crate) fn read(root: &Path) -> Option<SystemRoom> {
     let cgroup = cgroup_room(root).map(|bytes| SystemRoom {
         bytes,
         source: RoomSource::Cgroup,

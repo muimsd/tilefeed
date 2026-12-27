@@ -296,9 +296,12 @@ impl SourceDatabaseConfig {
         let password = match (&self.password, &self.password_env) {
             (Some(_), Some(_)) => anyhow::bail!("set password or password_env, not both"),
             (Some(password), None) => password.clone(),
-            (None, Some(var)) => std::env::var(var).map_err(|_| {
-                anyhow::anyhow!("password_env: environment variable {var} is not set")
-            })?,
+            (None, Some(var)) => {
+                crate::child_env::hide(var);
+                std::env::var(var).map_err(|_| {
+                    anyhow::anyhow!("password_env: environment variable {var} is not set")
+                })?
+            }
             (None, None) if same_as_default => default.password.clone(),
             (None, None) => String::new(),
         };
@@ -1206,6 +1209,7 @@ impl DatabaseConfig {
     /// after `validate`). The error names the variable, never its value.
     pub fn read_password_env(&mut self) -> anyhow::Result<()> {
         if let Some(var) = self.password_env.take() {
+            crate::child_env::hide(&var);
             self.password = std::env::var(&var).map_err(|_| {
                 anyhow::anyhow!("[database] password_env: environment variable {var} is not set")
             })?;
