@@ -8171,10 +8171,10 @@ table = "t"
 }
 
 /// Every tilefeed connection runs with JIT off (tile queries are short,
-/// and compiling them took most of a zoom-0 tile's time): the main pool,
-/// a source pool (with its statement timeout too), and the LISTEN
-/// connection, which connects with the same `pg_config`. `jit = true`
-/// keeps the server's setting.
+/// and compiling them took most of a zoom-0 tile's time), set once it is
+/// made, not by a startup option: the main pool, a source pool (with its
+/// statement timeout too), and the LISTEN connection. `jit = true` keeps
+/// the server's setting.
 #[tokio::test]
 async fn sessions_run_with_jit_off_unless_jit_is_kept() {
     let Some(db) = TestDb::new(
@@ -8208,8 +8208,8 @@ table = "t"
         (row.get(0), row.get(1))
     }
     // What the server gives a session without options.
-    let mut bare = db.config.database.pg_config();
-    bare.options("");
+    let bare = db.config.database.pg_config();
+    assert_eq!(bare.get_options(), None, "no startup options");
     let tls = crate::pgtls::make_tls_connector(&db.config.database).unwrap();
     let (client, connection) = bare.connect(tls.clone()).await.unwrap();
     tokio::spawn(connection);
@@ -8229,19 +8229,10 @@ table = "t"
     let (jit, timeout) = setting(&pool.reader.client().await.unwrap()).await;
     assert_eq!(jit, "off", "source pool");
     assert_ne!(timeout, "0", "and its statement timeout");
-    let (client, connection) = db
-        .config
-        .database
-        .pg_config()
-        .connect(tls.clone())
+    let (client, _pump, _) = crate::updater::connect_listener(&db.config.database)
         .await
         .unwrap();
-    tokio::spawn(connection);
-    assert_eq!(
-        setting(&client).await.0,
-        "off",
-        "the LISTEN connection's config"
-    );
+    assert_eq!(setting(&client).await.0, "off", "the LISTEN connection");
 
     // Kept: the server's, everywhere.
     let mut kept = db.config.database.clone();
@@ -8256,4 +8247,50 @@ table = "t"
         setting(&pool.reader.client().await.unwrap()).await.0,
         server_jit
     );
+    let (client, _pump, _) = crate::updater::connect_listener(&kept).await.unwrap();
+    assert_eq!(setting(&client).await.0, server_jit);
+}
+
+/// A setting the server doesn't have (as `jit` before PostgreSQL 11) is
+/// skipped when a connection is set up, and the connection serves queries;
+/// another error (a bad value) fails it.
+#[tokio::test]
+async fn a_session_setting_the_server_lacks_is_skipped() {
+    let Some(db) = TestDb::new(
+        "it_jit_unknown",
+        "CREATE TABLE t (id int);",
+        r#"
+[[sources]]
+name = "it_jit_unknown"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 0
+max_zoom = 0
+
+[[sources.layers]]
+name = "t"
+schema = "it_jit_unknown"
+table = "t"
+"#,
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = |setup: &'static str| {
+        let manager = deadpool_postgres::Manager::from_config(
+            db.config.database.pg_config(),
+            crate::pgtls::make_tls_connector(&db.config.database).unwrap(),
+            deadpool_postgres::ManagerConfig::default(),
+        );
+        crate::postgis::with_session_setup(deadpool_postgres::Pool::builder(manager), Some(setup))
+            .max_size(1)
+            .build()
+            .unwrap()
+    };
+    let unknown = pool("SET tilefeed_no_such_setting = off");
+    let client = unknown.get().await.expect("connected without the setting");
+    let one: i32 = client.query_one("SELECT 1", &[]).await.unwrap().get(0);
+    assert_eq!(one, 1);
+    let bad = pool("SET jit = sideways");
+    assert!(bad.get().await.is_err(), "a bad value fails the connection");
 }

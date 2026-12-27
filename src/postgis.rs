@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{
+    Hook, HookError, Manager, ManagerConfig, Pool, PoolBuilder, RecyclingMethod, Runtime,
+};
 use serde_json::Value as JsonValue;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
@@ -434,6 +436,37 @@ fn is_data_exception(e: &tokio_postgres::Error) -> bool {
         .is_some_and(|c| c.code().starts_with("22") || *c == SqlState::CHECK_VIOLATION)
 }
 
+/// Run `setup` ([`DatabaseConfig::session_setup`]) on a new connection,
+/// before its first query. A setting the server doesn't have (`jit` before
+/// PostgreSQL 11: undefined_object, 42704) is skipped: tilefeed works
+/// without it. Any other error fails the connection.
+pub(crate) async fn set_up_session(
+    client: &tokio_postgres::Client,
+    setup: &str,
+) -> std::result::Result<(), tokio_postgres::Error> {
+    match client.batch_execute(setup).await {
+        Err(e) if e.code() == Some(&SqlState::UNDEFINED_OBJECT) => {
+            debug!("Skipped `{setup}` on a new connection: {e}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// `builder`, running `setup` on every connection it makes.
+pub(crate) fn with_session_setup(builder: PoolBuilder, setup: Option<&'static str>) -> PoolBuilder {
+    match setup {
+        Some(setup) => builder.post_create(Hook::async_fn(move |client, _| {
+            Box::pin(async move {
+                set_up_session(client, setup)
+                    .await
+                    .map_err(HookError::Backend)
+            })
+        })),
+        None => builder,
+    }
+}
+
 impl PostgisReader {
     pub async fn connect(config: &DatabaseConfig) -> Result<Self> {
         let reader = Self::lazy(config)?;
@@ -467,7 +500,7 @@ impl PostgisReader {
             },
         );
 
-        let pool = Pool::builder(manager)
+        let pool = with_session_setup(Pool::builder(manager), config.session_setup())
             .max_size(config.pool_size.unwrap_or(4))
             .runtime(Runtime::Tokio1)
             .build()
@@ -491,9 +524,7 @@ impl PostgisReader {
         pg.connect_timeout(limits.connect_timeout);
         if config.statement_timeout_ms.is_none() {
             let ms = limits.query_timeout.as_millis() as u64;
-            if let Some(options) = config.startup_options(Some(ms)) {
-                pg.options(options);
-            }
+            pg.options(crate::config::statement_timeout_option(ms));
         }
         let manager = Manager::from_config(
             pg,
@@ -502,7 +533,7 @@ impl PostgisReader {
                 recycling_method: RecyclingMethod::Fast,
             },
         );
-        let pool = Pool::builder(manager)
+        let pool = with_session_setup(Pool::builder(manager), config.session_setup())
             .max_size(limits.max_size.max(1))
             .runtime(Runtime::Tokio1)
             .create_timeout(Some(limits.connect_timeout))

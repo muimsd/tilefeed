@@ -170,22 +170,27 @@ application_name = "tile-build-42"     # find its backends in pg_stat_activity
 #### JIT
 
 By default every connection tilefeed makes runs with PostgreSQL's JIT
-compilation off: the startup option `-c jit=off` goes with every connection
-(the pools for generation, renders and updates, source and admin pools, memory
-backend loads, and the LISTEN connection), after `statement_timeout`'s when there
-is one. PostgreSQL decides to JIT-compile a query by its estimated cost, and a
+compilation off: once connected, before its first query, each connection runs
+`SET jit = off` (the pools for generation, renders and updates, source and admin
+pools, memory backend loads, and the LISTEN connection), one round trip per new
+connection. PostgreSQL decides to JIT-compile a query by its estimated cost, and a
 low-zoom tile's query over a large table is estimated far past its thresholds
 although it runs in a fraction of a second: on a million points, the zoom-0 tile
 query took 1.5 s with JIT (PostgreSQL's default), 1.4 s of it compiling, and
 0.13 s without. Tile queries are short and gain nothing from JIT.
 
-`jit = true` sends no such option and keeps the server's (or role's or
+`jit = true` runs no such statement and keeps the server's (or role's or
 database's) setting. A [source's `database`](#sourcesdatabase) inherits
-`[database]`'s `jit` unless it sets its own. Like `statement_timeout_ms`, the
-option is a startup option, which some poolers such as PgBouncer reject unless
-configured to ignore it: behind such a pooler, set `jit = true` (or turn JIT off
-for tilefeed's role with `ALTER ROLE … SET jit = off`). `jit` isn't part of what
-a build's work file and crash journal are matched by.
+`[database]`'s `jit` unless it sets its own. It is not a startup option, so a
+pooler that rejects unknown startup parameters (PgBouncer, RDS Proxy) connects as
+before. Behind a pooler in transaction pooling mode, the `SET` applies to the
+server connection it ran on, which other clients of the pooler may then use with
+JIT off too (harmless: JIT only changes how fast a query runs), while tilefeed's
+later queries may run on another one, with the server's setting; there, turn JIT
+off for tilefeed's role instead (`ALTER ROLE … SET jit = off`).
+PostgreSQL 10 and older have no `jit` setting; there the statement is skipped
+(logged at debug level). `jit` isn't part of what a build's work file and crash
+journal are matched by.
 
 `sslmode` applies to both the connection pool and the LISTEN/NOTIFY connection:
 

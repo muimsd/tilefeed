@@ -123,8 +123,12 @@ pub struct DatabaseConfig {
     #[serde(default)]
     pub application_name: Option<String>,
     /// Keep the server's JIT setting. Unset or false: every connection runs
-    /// with `jit = off` (a startup option), as tile queries are short and
-    /// JIT compiling them took most of a zoom-0 tile's time.
+    /// `SET jit = off` once it is made ([`session_setup`](Self::session_setup)),
+    /// as tile queries are short and JIT compiling them took most of a
+    /// zoom-0 tile's time. Not a startup option: poolers that reject unknown
+    /// startup parameters, and PostgreSQL 10 and older (no `jit`, and an
+    /// unknown `-c` setting fails the connection), would refuse every
+    /// connection.
     #[serde(default)]
     pub jit: bool,
 }
@@ -1159,8 +1163,9 @@ pub fn statement_timeout_option(ms: u64) -> String {
     format!("-c statement_timeout={ms}")
 }
 
-/// The startup option turning JIT off (see [`DatabaseConfig::jit`]).
-pub const JIT_OFF_OPTION: &str = "-c jit=off";
+/// The statement turning JIT off on a new connection (see
+/// [`DatabaseConfig::jit`]).
+pub const JIT_OFF_SQL: &str = "SET jit = off";
 
 impl DatabaseConfig {
     /// Read `password_env` into `password`, leaving `password_env` unset so
@@ -1188,25 +1193,18 @@ impl DatabaseConfig {
         if let Some(name) = &self.application_name {
             cfg.application_name(name);
         }
-        if let Some(options) = self.startup_options(self.statement_timeout_ms) {
-            cfg.options(options);
+        if let Some(ms) = self.statement_timeout_ms {
+            cfg.options(statement_timeout_option(ms));
         }
         cfg
     }
 
-    /// The startup `options` of a connection: `statement_timeout` when
-    /// given, and `jit = off` unless [`jit`](Self::jit) keeps the server's.
-    /// Every connection gets them: [`pg_config`](Self::pg_config) for pools
-    /// and the LISTEN connection, and source pools with their own timeout.
-    pub fn startup_options(&self, statement_timeout_ms: Option<u64>) -> Option<String> {
-        let mut options = Vec::new();
-        if let Some(ms) = statement_timeout_ms {
-            options.push(statement_timeout_option(ms));
-        }
-        if !self.jit {
-            options.push(JIT_OFF_OPTION.to_string());
-        }
-        (!options.is_empty()).then(|| options.join(" "))
+    /// What every new connection runs before its first query: `SET jit =
+    /// off` unless [`jit`](Self::jit) keeps the server's
+    /// ([`crate::postgis::set_up_session`]: the pools' `post_create` hook
+    /// and the LISTEN connection).
+    pub fn session_setup(&self) -> Option<&'static str> {
+        (!self.jit).then_some(JIT_OFF_SQL)
     }
 
     /// A host starting with `/` is a Unix-socket directory. PostgreSQL does
@@ -2392,7 +2390,12 @@ mod tests {
         let db = parse_database("").unwrap();
         let cfg = db.pg_config();
         assert_eq!(cfg.get_application_name(), None, "unset: as before");
-        assert_eq!(cfg.get_options(), Some("-c jit=off"), "JIT off by default");
+        assert_eq!(cfg.get_options(), None, "no startup options: as before");
+        assert_eq!(
+            db.session_setup(),
+            Some("SET jit = off"),
+            "JIT off by default"
+        );
 
         let db =
             parse_database("statement_timeout_ms = 600000\napplication_name = \"tile-build-7\"")
@@ -2400,10 +2403,7 @@ mod tests {
         assert_eq!(db.statement_timeout_ms, Some(600_000));
         let cfg = db.pg_config();
         assert_eq!(cfg.get_application_name(), Some("tile-build-7"));
-        assert_eq!(
-            cfg.get_options(),
-            Some("-c statement_timeout=600000 -c jit=off")
-        );
+        assert_eq!(cfg.get_options(), Some("-c statement_timeout=600000"));
         let shown = format!("{db:?}");
         assert!(
             shown.contains("tile-build-7") && !shown.contains("\"p\""),
@@ -2415,18 +2415,13 @@ mod tests {
     fn jit_true_keeps_the_servers_jit() {
         let db = parse_database("jit = true").unwrap();
         assert!(db.jit);
+        assert_eq!(db.session_setup(), None);
         assert_eq!(db.pg_config().get_options(), None);
         let db = parse_database("jit = true\nstatement_timeout_ms = 5").unwrap();
         assert_eq!(db.pg_config().get_options(), Some("-c statement_timeout=5"));
-        assert_eq!(
-            db.startup_options(Some(7)).as_deref(),
-            Some("-c statement_timeout=7")
-        );
-        let db = parse_database("jit = false").unwrap();
-        assert_eq!(
-            db.startup_options(Some(7)).as_deref(),
-            Some("-c statement_timeout=7 -c jit=off")
-        );
+        let db = parse_database("jit = false\nstatement_timeout_ms = 7").unwrap();
+        assert_eq!(db.session_setup(), Some("SET jit = off"));
+        assert_eq!(db.pg_config().get_options(), Some("-c statement_timeout=7"));
         // From the environment too, where every value is a string.
         let toml = format!(
             "[database]\nhost = \"db\"\nport = 5432\nuser = \"u\"\ndbname = \"d\"\n\n{ONE_SOURCE}"
