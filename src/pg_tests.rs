@@ -10947,8 +10947,8 @@ generate_label_points = true
 /// An update redraws a Tippecanoe file's tiles with the points in their
 /// buffer, as Tippecanoe drew them: three points beside the seam at 0°,
 /// one edited, and both tiles beside the seam (the edited one and its
-/// neighbour, whose buffer the edit reaches) still draw all three, as a
-/// fresh Tippecanoe run does. Without the buffer, the redrawn tiles lost
+/// neighbour, whose buffer the edit reaches) still draw all three, and
+/// their label points, as a fresh Tippecanoe run does. Without the buffer, the redrawn tiles lost
 /// the copies of the points across the seam, cutting their icons off.
 #[tokio::test]
 async fn updates_draw_the_points_in_a_redrawn_tiles_buffer() {
@@ -10976,6 +10976,7 @@ name = "it_lzs_pts"
 schema = "it_lz_seam"
 table = "pts"
 properties = ["name"]
+generate_label_points = true
 "#,
         "low_zoom_debounce_ms = 50",
     )
@@ -10986,12 +10987,21 @@ properties = ["name"]
     db.generate().await;
     let y = tile_at(0.0, 10.0, 12).y;
     let seam = [(12u8, 2047u32, y), (12, 2048, y)];
+    // The points and their label points, in both tiles.
     let beside = |store: &MbtilesStore| -> Vec<Option<BTreeSet<String>>> {
-        let drawn = names_by_tile(store, "it_lzs_pts");
-        seam.iter().map(|t| drawn.get(t).cloned()).collect()
+        ["it_lzs_pts", "it_lzs_pts_labels"]
+            .iter()
+            .flat_map(|layer| {
+                let drawn = names_by_tile(store, layer);
+                seam.iter()
+                    .map(|t| drawn.get(t).cloned())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     };
     let all: BTreeSet<String> = ["p", "q", "r"].iter().map(|n| n.to_string()).collect();
-    assert_eq!(beside(&db.store(0)), [Some(all.clone()), Some(all.clone())]);
+    let everywhere = vec![Some(all.clone()); 4];
+    assert_eq!(beside(&db.store(0)), everywhere);
 
     let store = Arc::new(Mutex::new(db.store(0)));
     let registry = crate::registry::tests::registry_for(
@@ -11023,7 +11033,7 @@ properties = ["name"]
         .await
         .unwrap();
     let want = beside(&MbtilesStore::open(&fresh.mbtiles_path).unwrap());
-    assert_eq!(want, [Some(all.clone()), Some(all)]);
+    assert_eq!(want, everywhere);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let got = beside(&*store.lock().await);
