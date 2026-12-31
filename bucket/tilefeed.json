@@ -1,12 +1,12 @@
 {
-    "version": "0.19.0",
+    "version": "0.20.0",
     "description": "Dynamic vector tiles from PostGIS and GDAL files",
     "homepage": "https://github.com/muimsd/tilefeed",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/muimsd/tilefeed/releases/download/v0.19.0/tilefeed-x86_64-pc-windows-msvc.zip",
-            "hash": "ad7a0deded8923911d9cd389dd995b001fd56eeaadcbe42e44226eefd26d03e1"
+            "url": "https://github.com/muimsd/tilefeed/releases/download/v0.20.0/tilefeed-x86_64-pc-windows-msvc.zip",
+            "hash": "d976c282f347adf7af16d2a906914115cc6027e8894cb3b663d350db85462eb6"
         }
     },
     "bin": "tilefeed.exe",
