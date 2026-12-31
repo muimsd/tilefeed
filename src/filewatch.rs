@@ -335,6 +335,8 @@ pub(crate) async fn regenerate(
                  swapping in the last one, which may miss the most recent",
                 source.name
             );
+            // A sync can't say these tiles are complete from here.
+            store.note_missed();
         }
         // Copying a large file takes a while; keep it off the async workers
         // (tile reads wait on this store's lock either way).

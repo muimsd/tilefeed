@@ -133,6 +133,10 @@ pub struct MbtilesStore {
     /// source's channel ([`Self::note_unheard`]); `None` once it has
     /// ([`Self::heard`]).
     unheard: std::cell::RefCell<Option<Unheard>>,
+    /// Changes these tiles may lack since the store was opened: updates
+    /// given up on, tiles that failed to render, catch-ups after a lost
+    /// listener connection ([`Self::note_missed`]). Kept in memory only.
+    missed: std::cell::Cell<u64>,
 }
 
 /// What on-demand renders did before the listener LISTENed on their
@@ -247,6 +251,7 @@ impl MbtilesStore {
             replacement_read_since: Default::default(),
             catch_up_writes: Default::default(),
             unheard: std::cell::RefCell::new(Some(Unheard::default())),
+            missed: Default::default(),
         })
     }
 
@@ -307,6 +312,7 @@ impl MbtilesStore {
             replacement_read_since: Default::default(),
             catch_up_writes: Default::default(),
             unheard: std::cell::RefCell::new(Some(Unheard::default())),
+            missed: Default::default(),
         })
     }
 
@@ -382,6 +388,7 @@ impl MbtilesStore {
             replacement_read_since: Default::default(),
             catch_up_writes: Default::default(),
             unheard: std::cell::RefCell::new(Some(Unheard::default())),
+            missed: Default::default(),
         })
     }
 
@@ -749,6 +756,20 @@ impl MbtilesStore {
     /// newer than a regeneration that read the database before it.
     pub fn note_catch_up_write(&self) {
         self.catch_up_writes.set(self.catch_up_writes.get() + 1);
+    }
+
+    /// These tiles may lack a change: an update given up on, a tile that
+    /// failed to render, or a catch-up after a lost listener connection (a
+    /// redraw doesn't draw rows added where there is no tile yet). A sync
+    /// reached from now on is not `complete` ([`crate::status::SyncView`]).
+    pub fn note_missed(&self) {
+        self.missed.set(self.missed.get() + 1);
+    }
+
+    /// Whether these tiles may lack a change since the store was opened
+    /// ([`Self::note_missed`]).
+    pub fn missed(&self) -> bool {
+        self.missed.get() > 0
     }
 
     /// An on-demand render is about to read the database: noted until the

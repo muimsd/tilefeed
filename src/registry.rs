@@ -393,6 +393,18 @@ impl Registry {
         self.read().values().map(|s| s.channel.clone()).collect()
     }
 
+    /// The sources on `channel`: those a sync notification on it is for.
+    pub fn on_channel(&self, channel: &str) -> Vec<Arc<LiveSource>> {
+        let mut found: Vec<Arc<LiveSource>> = self
+            .read()
+            .values()
+            .filter(|s| s.channel == channel)
+            .cloned()
+            .collect();
+        found.sort_by(|a, b| a.name().cmp(b.name()));
+        found
+    }
+
     /// The sources a notification on `channel` naming `layer` is for.
     pub fn route(&self, channel: &str, layer: &str) -> Vec<Arc<LiveSource>> {
         let mut found: Vec<Arc<LiveSource>> = self

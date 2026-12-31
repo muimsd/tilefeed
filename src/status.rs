@@ -20,7 +20,14 @@
 //!   counts until the catch-up that reads it from the database is done.
 //!
 //! A notification whose layer no source has, or whose payload doesn't
-//! parse, is never counted.
+//! parse, is never counted, and nor is a sync (below).
+//!
+//! `last_sync` is the last sync notification (`{"sync": "<token>"}`) the
+//! source reached: one is reached once every notification heard before it
+//! is applied to the source's tiles, or given up on. `complete` says
+//! whether, since the source's tiles were opened, none was given up on, no
+//! tile failed to render and no catch-up after a lost listener connection
+//! was needed ([`crate::mbtiles::MbtilesStore::note_missed`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,6 +79,21 @@ struct History {
 pub struct SourceStatus {
     shared: Arc<Shared>,
     history: Mutex<History>,
+    /// The last sync reached ([`Self::synced`]).
+    last_sync: Mutex<Option<SyncView>>,
+}
+
+/// The last sync notification a source reached, as the status shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SyncView {
+    /// The sync's `sync` value, as it was sent.
+    pub token: String,
+    /// When it was reached.
+    pub at: String,
+    /// Nothing missed since the source's tiles were opened (see the module
+    /// docs): with it, the tiles hold every change committed before the
+    /// sync's NOTIFY.
+    pub complete: bool,
 }
 
 /// Notifications counted in `pending_updates` until this is dropped.
@@ -139,6 +161,7 @@ pub struct StatusView {
     pub last_update_tiles: Option<u64>,
     pub last_generate_at: Option<String>,
     pub last_generate_ms: Option<u64>,
+    pub last_sync: Option<SyncView>,
 }
 
 impl SourceStatus {
@@ -153,6 +176,7 @@ impl SourceStatus {
         Self {
             shared: self.shared.clone(),
             history: Mutex::new(History::default()),
+            last_sync: Mutex::new(None),
         }
     }
 
@@ -171,6 +195,16 @@ impl SourceStatus {
     /// Recorded before the notifications it drew stop counting.
     pub fn updated(&self, tiles: usize) {
         self.history().last_update = Some((SystemTime::now(), tiles as u64));
+    }
+
+    /// Sync `token` was reached: every notification heard before it is
+    /// applied or given up on. `complete` as in [`SyncView`].
+    pub fn synced(&self, token: &str, complete: bool) {
+        *self.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(SyncView {
+            token: token.to_string(),
+            at: rfc3339(SystemTime::now()),
+            complete,
+        });
     }
 
     /// A full generation finished.
@@ -232,6 +266,11 @@ impl SourceStatus {
             last_generate_ms: history
                 .last_generate
                 .map(|(_, d)| d.as_millis().min(u128::from(u64::MAX)) as u64),
+            last_sync: self
+                .last_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -378,11 +417,19 @@ mod tests {
                 "last_update_tiles": null,
                 "last_generate_at": null,
                 "last_generate_ms": null,
+                "last_sync": null,
             })
         );
         status.updated(3);
         let json = serde_json::to_value(status.view()).unwrap();
         assert_eq!(json["last_update_tiles"], 3);
         assert!(json["last_update_at"].as_str().unwrap().ends_with('Z'));
+        status.synced("deploy-1", false);
+        let json = serde_json::to_value(status.view()).unwrap();
+        assert_eq!(json["last_sync"]["token"], "deploy-1");
+        assert_eq!(json["last_sync"]["complete"], false);
+        assert!(json["last_sync"]["at"].as_str().unwrap().ends_with('Z'));
+        // A definition with new tiles starts without one.
+        assert_eq!(status.successor().view().last_sync, None);
     }
 }

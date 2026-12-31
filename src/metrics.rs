@@ -405,7 +405,7 @@ pub struct Metrics {
     pub low_zoom_flushes: Family<Counter>,
 
     // --- Incremental updates ---
-    /// `result` is one of: routed, unknown_layer, invalid_payload.
+    /// `result` is one of: routed, unknown_layer, invalid_payload, sync.
     pub notifications: Family<Counter>,
     pub update_batches: Family<Counter>,
     pub tiles_written: Family<Counter>,
@@ -836,7 +836,7 @@ impl Metrics {
         self.memory_builds_running.get().set(0);
         self.memory_reserved_bytes.get().set(0);
 
-        for result in ["routed", "unknown_layer", "invalid_payload"] {
+        for result in ["routed", "unknown_layer", "invalid_payload", "sync"] {
             self.notifications.with(&[result]).add(0);
         }
         for result in ["success", "http_error", "transport_error"] {

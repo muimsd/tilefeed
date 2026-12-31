@@ -1431,7 +1431,7 @@ mod tests {
         assert!(status["last_change_at"].is_string());
         assert_eq!(
             status.as_object().unwrap().len(),
-            7,
+            8,
             "only the status fields: {status}"
         );
         drop(waiting);

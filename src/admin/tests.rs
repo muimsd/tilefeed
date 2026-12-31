@@ -428,6 +428,7 @@ async fn sources_show_their_status_and_a_replace_keeps_what_waits() {
             "last_update_tiles": null,
             "last_generate_at": null,
             "last_generate_ms": null,
+            "last_sync": null,
         })
     );
 

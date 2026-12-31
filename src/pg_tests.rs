@@ -11325,3 +11325,238 @@ table = "things"
     assert_eq!(checks.issues.len(), 1, "{checks:?}");
     assert!(checks.issues[0].contains("writes will fail"), "{checks:?}");
 }
+
+// --- syncs ---
+
+/// A native config source `name` over `schema.parks` (one park in Paris,
+/// layer `{name}_parks`), announcing on a channel of its own (`{name}_ch`:
+/// every listener hears every channel it LISTENs on, and a sync reaches
+/// every source on its channel), generated.
+async fn sync_db(name: &str, debounce_ms: u64) -> Option<TestDb> {
+    let mut db = TestDb::new_with_updates(
+        name,
+        &format!(
+            "CREATE TABLE parks (id serial PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks (name, geom) VALUES ('Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('{name}_parks', '', '{name}_ch');",
+            square(PARIS.0, PARIS.1, 0.002)
+        ),
+        &format!(
+            r#"
+[[sources]]
+name = "{name}"
+mbtiles_path = "{{dir}}/out.mbtiles"
+min_zoom = 10
+max_zoom = 12
+generation_backend = "native"
+
+[[sources.layers]]
+name = "{name}_parks"
+schema = "{name}"
+table = "parks"
+"#
+        ),
+        &format!("channel = \"{name}_ch\""),
+    )
+    .await?;
+    db.config.updates.debounce_ms = Some(debounce_ms);
+    db.generate().await;
+    Some(db)
+}
+
+/// `db`'s first source, listened to until the returned sender says stop:
+/// the registry, the sender and the listener.
+async fn listen_until_stopped(
+    db: &TestDb,
+) -> (
+    Arc<crate::registry::Registry>,
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let mut stores = HashMap::new();
+    stores.insert(
+        db.config.sources[0].name.clone(),
+        Arc::new(Mutex::new(db.store(0))),
+    );
+    let registry = crate::registry::tests::registry_for(&db.config, stores);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let listener = tokio::spawn(crate::updater::start_listener_until(
+        Arc::new(db.config.clone()),
+        registry.clone(),
+        UpdateOutputs::default(),
+        Some(stopped),
+    ));
+    listening_on(&registry, db.config.updates.channel()).await;
+    (registry, stop, listener)
+}
+
+/// Send sync `token` on `db`'s channel.
+async fn send_sync(db: &TestDb, token: &str) {
+    db.exec(&format!(
+        "SELECT pg_notify('{}', '{{\"sync\": \"{token}\"}}')",
+        db.config.updates.channel()
+    ))
+    .await;
+}
+
+/// Wait (up to `secs`) until source `name` has reached sync `token`.
+async fn synced(
+    registry: &crate::registry::Registry,
+    name: &str,
+    token: &str,
+    secs: u64,
+) -> crate::status::SyncView {
+    status_until(registry, name, secs, |s| {
+        s.last_sync.as_ref().is_some_and(|x| x.token == token)
+    })
+    .await
+    .last_sync
+    .unwrap()
+}
+
+/// A sync sent after a write is reached once the write is drawn: the
+/// file has it, and the sync is complete.
+#[tokio::test]
+async fn a_sync_is_reached_once_the_writes_before_it_are_drawn() {
+    let Some(db) = sync_db("it_sync_drawn", 500).await else {
+        return;
+    };
+    let (registry, _stop, listener) = listen_until_stopped(&db).await;
+    assert_eq!(status_of(&registry, "it_sync_drawn").last_sync, None);
+    db.exec("UPDATE parks SET name = 'Tuileries' WHERE id = 1")
+        .await;
+    send_sync(&db, "after-tuileries").await;
+    let sync = synced(&registry, "it_sync_drawn", "after-tuileries", 10).await;
+    assert!(sync.complete, "{sync:?}");
+    let status = status_of(&registry, "it_sync_drawn");
+    assert_eq!(status.pending_updates, 0);
+    assert!(status.last_update_at.is_some(), "{status:?}");
+    assert_eq!(
+        layers_at(&db.store(0), PARIS.0, PARIS.1, 12)["it_sync_drawn_parks"][0]["name"],
+        "Tuileries"
+    );
+    // A sync with nothing before it is reached too.
+    send_sync(&db, "idle").await;
+    assert!(synced(&registry, "it_sync_drawn", "idle", 5).await.complete);
+    listener.abort();
+}
+
+/// A write given up on (its table is gone) leaves the tiles without it:
+/// the sync after it is reached once it is given up on, not complete.
+#[tokio::test]
+async fn a_sync_after_a_write_given_up_on_is_not_complete() {
+    let Some(db) = sync_db("it_sync_lost", 100).await else {
+        return;
+    };
+    let (registry, _stop, listener) = listen_until_stopped(&db).await;
+    db.exec(&format!(
+        "INSERT INTO parks (name, geom) VALUES ('Tuileries', {});
+         ALTER TABLE parks RENAME TO parks_gone",
+        square(PARIS.0, PARIS.1, 0.001)
+    ))
+    .await;
+    send_sync(&db, "after-loss").await;
+    // Retried after 1, 2 and 4 seconds first.
+    let sync = synced(&registry, "it_sync_lost", "after-loss", 30).await;
+    assert!(!sync.complete, "{sync:?}");
+    assert_eq!(status_of(&registry, "it_sync_lost").pending_updates, 0);
+    // And stays so for the file's life in this process.
+    db.exec("ALTER TABLE parks_gone RENAME TO parks").await;
+    send_sync(&db, "later").await;
+    assert!(
+        !synced(&registry, "it_sync_lost", "later", 10)
+            .await
+            .complete
+    );
+    listener.abort();
+}
+
+/// A memory source's held-back low zooms are applied for a sync at once,
+/// not at their due time.
+#[tokio::test]
+async fn a_sync_applies_the_held_back_low_zooms_at_once() {
+    let Some(db) = TestDb::new_with_updates(
+        "it_sync_low",
+        &format!(
+            "CREATE TABLE parks (id int PRIMARY KEY, name text, geom geometry(Polygon, 4326));
+             INSERT INTO parks VALUES (1, 'Luxembourg', {});
+             CREATE TRIGGER tile_update_trigger AFTER INSERT OR UPDATE OR DELETE ON parks
+                FOR EACH ROW EXECUTE FUNCTION public.notify_tile_update('it_syl_parks', '', 'it_sync_low_ch');",
+            square(PARIS.0, PARIS.1, 0.02)
+        ),
+        r#"
+[[sources]]
+name = "it_sync_low"
+mbtiles_path = "{dir}/out.mbtiles"
+min_zoom = 3
+max_zoom = 6
+generation_backend = "memory"
+
+[[sources.layers]]
+name = "it_syl_parks"
+schema = "it_sync_low"
+table = "parks"
+reduce_low_zooms = false
+"#,
+        // Held back far longer than the test runs.
+        "channel = \"it_sync_low_ch\"\nlow_zoom_max = 4\nlow_zoom_debounce_ms = 600000",
+    )
+    .await
+    else {
+        return;
+    };
+    db.generate().await;
+    let (registry, _stop, listener) = listen_until_stopped(&db).await;
+    db.exec("UPDATE parks SET name = 'Jardin' WHERE id = 1")
+        .await;
+    send_sync(&db, "low").await;
+    let sync = synced(&registry, "it_sync_low", "low", 20).await;
+    assert!(sync.complete, "{sync:?}");
+    let store = db.store(0);
+    for z in [3, 4, 5] {
+        assert_eq!(
+            layers_at(&store, PARIS.0, PARIS.1, z)["it_syl_parks"][0]["name"],
+            "Jardin",
+            "zoom {z}"
+        );
+    }
+    listener.abort();
+}
+
+/// Shutting down applies the updates already sent to a source but still in
+/// its queue (behind a batch being drawn), rather than dropping them.
+#[tokio::test]
+async fn shutdown_applies_the_updates_still_queued() {
+    let Some(db) = sync_db("it_sync_stop", 0).await else {
+        return;
+    };
+    let (registry, stop, listener) = listen_until_stopped(&db).await;
+    let batches = || {
+        crate::metrics::metrics()
+            .update_batches
+            .with(&["it_sync_stop"])
+            .get()
+    };
+    // The first batch waits for the store, holding up the worker.
+    let store = registry.get("it_sync_stop").unwrap().store.clone();
+    let held = store.lock().await;
+    db.exec("UPDATE parks SET name = 'A' WHERE id = 1").await;
+    status_until(&registry, "it_sync_stop", 5, |s| s.pending_updates == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    db.exec("UPDATE parks SET name = 'B' WHERE id = 1").await;
+    status_until(&registry, "it_sync_stop", 5, |s| s.pending_updates == 2).await;
+    stop.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(20), listener)
+        .await
+        .expect("the listener stops")
+        .unwrap()
+        .unwrap();
+    assert_eq!(batches(), 2, "the queued update was dropped");
+    assert_eq!(
+        layers_at(&db.store(0), PARIS.0, PARIS.1, 12)["it_sync_stop_parks"][0]["name"],
+        "B"
+    );
+}

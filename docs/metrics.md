@@ -130,7 +130,7 @@ pre-builds of on-demand sources.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `tilefeed_notifications_total` | counter | `result` | LISTEN/NOTIFY payloads. `result`: `routed`, `unknown_layer`, `invalid_payload` |
+| `tilefeed_notifications_total` | counter | `result` | LISTEN/NOTIFY payloads. `result`: `routed`, `unknown_layer`, `invalid_payload`, `sync` ([syncs](configuration.md#syncs)) |
 | `tilefeed_update_batches_total` | counter | `source` | Debounced batches applied |
 | `tilefeed_tiles_written_total` | counter | `source` | Tiles written into MBTiles |
 | `tilefeed_tiles_deleted_total` | counter | `source` | Tiles deleted (regenerated to empty, or for an on-demand source dropped to be rendered again) |
