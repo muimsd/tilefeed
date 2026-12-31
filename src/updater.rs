@@ -70,10 +70,11 @@ pub async fn start_listener(
     start_listener_until(config, registry, outputs, None).await
 }
 
-/// [`start_listener`], until `stop` turns true: then each source applies
-/// the low-zoom changes it holds back (`[updates] low_zoom_debounce_ms`)
-/// at once, and this returns when they are written. (Notifications not
-/// yet applied are not waited for.)
+/// [`start_listener`], until `stop` turns true: then the listener stops
+/// listening, sends each source what its connection had already received,
+/// and each source applies everything it was sent (its queue, a failed
+/// batch's retry, the low-zoom changes it holds back) at once; this returns
+/// when they are written. The caller bounds how long that may take.
 pub async fn start_listener_until(
     config: Arc<AppConfig>,
     registry: Arc<Registry>,
@@ -107,22 +108,22 @@ async fn start_listener_with(
             .context("[updates] listen_database")?,
         None => config.database.clone(),
     };
+    // The workers stop after the listener: once it has sent them every
+    // notification its connection received, so none is left in between.
+    let (workers_stop, workers_stopped) = tokio::sync::watch::channel(false);
     // Config sources on `[database]` update through this pool; the others
     // through their own.
     let workers = Workers::new(
         config.clone(),
         PostgisReader::lazy(&config.database)?,
         outputs,
-        stop.clone(),
+        stop.as_ref().map(|_| workers_stopped),
     );
     let mut stop = stop;
-    tokio::select! {
-        result = listen(&listen_db, &registry, &workers, timing) => result,
-        _ = stopped(&mut stop) => {
-            workers.finish().await;
-            Ok(())
-        }
-    }
+    let result = listen(&listen_db, &registry, &workers, timing, &mut stop).await;
+    let _ = workers_stop.send(true);
+    workers.finish().await;
+    result
 }
 
 /// Resolves once `stop` is true; never without one.
@@ -164,11 +165,13 @@ impl Default for ListenTiming {
     }
 }
 
+/// Listen until `stop` turns true (never without one), reconnecting.
 async fn listen(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
     workers: &Workers,
     timing: ListenTiming,
+    stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     let mut retry_count: u32 = 0;
     let max_retry_delay_secs: u64 = 60;
@@ -189,6 +192,7 @@ async fn listen(
             catch_up,
             timing.connect_timeout,
             &mut connected_at,
+            stop,
         )
         .await
         {
@@ -196,6 +200,9 @@ async fn listen(
             Err(e) => format!("{:#}", e),
         };
         registry.listener.set_connected(false);
+        if is_stopped(stop) {
+            return Ok(());
+        }
 
         // Up for a while: this loss starts the backoff over (and still
         // catches up, as `retry_count` is 1 again).
@@ -209,7 +216,10 @@ async fn listen(
             "Listener connection lost: {}. Reconnecting in {}s (attempt {})...",
             reason, delay_secs, retry_count
         );
-        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+            _ = stopped(stop) => return Ok(()),
+        }
     }
 }
 
@@ -310,9 +320,11 @@ pub(crate) async fn connect_listener(
 }
 
 /// LISTEN on every source's channel and dispatch notifications until the
-/// connection is lost. With `catch_up`, once LISTEN is in place every source
-/// is brought up to date, for the notifications missed while no connection
-/// listened. `connected_at` is set once LISTEN is in place.
+/// connection is lost, or `stop` turns true: then what the connection had
+/// received is dispatched too, and this returns. With `catch_up`, once LISTEN
+/// is in place every source is brought up to date, for the notifications
+/// missed while no connection listened. `connected_at` is set once LISTEN is
+/// in place.
 async fn run_listener(
     listen_db: &crate::config::DatabaseConfig,
     registry: &Arc<Registry>,
@@ -320,8 +332,12 @@ async fn run_listener(
     catch_up: bool,
     connect_timeout: Duration,
     connected_at: &mut Option<Instant>,
+    stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
-    let (client, _pump, mut rx) = connect_listener(listen_db, connect_timeout).await?;
+    let (client, _pump, mut rx) = tokio::select! {
+        connected = connect_listener(listen_db, connect_timeout) => connected?,
+        _ = stopped(stop) => return Ok(()),
+    };
 
     let mut changes = registry.subscribe();
     let mut listening = BTreeSet::new();
@@ -346,6 +362,14 @@ async fn run_listener(
             notification = rx.recv() => {
                 let notification = notification.context("PostgreSQL notification channel closed")?;
                 workers.dispatch(registry, &notification);
+            }
+            // Shutting down: nothing more is read from the connection, but
+            // what it already received is applied with the rest.
+            _ = stopped(stop) => {
+                while let Ok(notification) = rx.try_recv() {
+                    workers.dispatch(registry, &notification);
+                }
+                return Ok(());
             }
             changed = changes.changed() => {
                 if changed.is_err() {
@@ -450,6 +474,17 @@ enum Job {
     /// The listener LISTENs on the on-demand source's channel now, and
     /// dropped the tiles rendered before ([`drop_unheard`], [`hear`]).
     Heard(Told),
+    /// A sync notification on the source's channel: reached once everything
+    /// before it is applied ([`reach_syncs`]).
+    Sync(SyncJob),
+}
+
+/// A sync heard for a source: its token, and the tiles the source had then.
+struct SyncJob {
+    token: String,
+    /// A source whose tiles were replaced meanwhile (a PUT of another file)
+    /// can't say the new ones hold what came before the sync.
+    store: Arc<Mutex<MbtilesStore>>,
 }
 
 impl Workers {
@@ -486,6 +521,25 @@ impl Workers {
     /// Route a notification to the sources on its channel that have its layer.
     fn dispatch(&self, registry: &Arc<Registry>, notification: &tokio_postgres::Notification) {
         let payload = notification.payload();
+        match parse_sync(payload) {
+            Some(Ok(token)) => {
+                metrics().notifications.with(&["sync"]).inc();
+                for source in registry.on_channel(notification.channel()) {
+                    let sync = SyncJob {
+                        token: token.clone(),
+                        store: source.store.clone(),
+                    };
+                    self.send(registry, source.name(), Job::Sync(sync));
+                }
+                return;
+            }
+            Some(Err(e)) => {
+                metrics().notifications.with(&["invalid_payload"]).inc();
+                warn!("Invalid sync notification '{}': {}", payload, e);
+                return;
+            }
+            None => {}
+        }
         let event = match parse_notification(payload) {
             Ok(event) => event,
             Err(e) => {
@@ -758,6 +812,7 @@ async fn flush_low_zooms(
                     low.areas.len(),
                     e
                 );
+                source.store.lock().await.note_missed();
                 *low = LowZooms::default();
             }
         }
@@ -884,10 +939,19 @@ async fn source_worker_with(
     let mut failures = 0;
     let mut low = LowZooms::default();
     let mut stop = shared.stop.clone();
+    // Syncs heard, waiting for what came before them.
+    let mut syncs: Vec<SyncJob> = Vec::new();
     loop {
-        // Shutting down: what is held back is applied now, not lost. A
-        // catch-up still owed keeps its marker for the next start.
+        // Shutting down: what is held back is applied now, not lost, and so
+        // is what was sent before the stop (the listener sent everything its
+        // connection received first). A catch-up still owed keeps its marker
+        // for the next start.
         if is_stopped(&stop) {
+            while let Ok(job) = rx.try_recv() {
+                if let Job::Update(event) = job {
+                    retry.push(event);
+                }
+            }
             apply_before_shutdown(
                 &shared,
                 &registry,
@@ -907,6 +971,12 @@ async fn source_worker_with(
         if let Some(source) = registry.get(&name) {
             source.status.set_catching_up(catchup.owes());
         }
+        if !syncs.is_empty() {
+            reach_syncs(
+                &shared, &registry, &name, &mut syncs, &retry, &catchup, &mut low,
+            )
+            .await;
+        }
         let mut held = false;
         let jobs = if retry.is_empty() && catchup.backlog.is_empty() {
             // Wait for a notification, for the low zooms to come due, or for
@@ -922,8 +992,11 @@ async fn source_worker_with(
                         // Its turn: regenerate here, holding the updates
                         // that arrive meanwhile (they land in the backlog).
                         Step::Regenerate(turn) => {
-                            regenerate(&shared, &registry, &name, &mut catchup, &mut rx, &mut stop, turn)
-                                .await
+                            regenerate(
+                                &shared, &registry, &name, &mut catchup, &mut rx, &mut stop, turn,
+                                &mut syncs,
+                            )
+                            .await
                         }
                         step => catch_up_step(&shared, &registry, &name, &mut catchup, step).await,
                     }
@@ -956,6 +1029,7 @@ async fn source_worker_with(
                 // Two in one batch (a definition replaced in between):
                 // neither's catch-up or event may be lost.
                 Job::Heard(told) => heard = Some(Told::then(heard, told)),
+                Job::Sync(sync) => syncs.push(sync),
             }
         }
         if let Some(told) = heard {
@@ -1055,9 +1129,50 @@ async fn source_worker_with(
                         events.len(),
                         e
                     );
+                    source.store.lock().await.note_missed();
                 }
             }
         }
+    }
+}
+
+/// Reach the waiting `syncs` once nothing heard before them still waits:
+/// no failed batch to retry, no catch-up owed, no low-zoom changes held
+/// back. Low-zoom changes held for their flush are applied now rather than
+/// at their due time (unless their flush failed: then the sync waits for
+/// its retry). Each is recorded in the source's status, `complete` unless
+/// its tiles may lack a change ([`MbtilesStore::note_missed`]) or aren't
+/// those it had when the sync was heard.
+async fn reach_syncs(
+    shared: &WorkerShared,
+    registry: &Registry,
+    name: &str,
+    syncs: &mut Vec<SyncJob>,
+    retry: &[UpdateEvent],
+    catchup: &Catchup,
+    low: &mut LowZooms,
+) {
+    if !retry.is_empty() || catchup.owes() {
+        return;
+    }
+    if low.due.is_some() && low.failures == 0 {
+        flush_low_zooms(shared, registry, name, low).await;
+    }
+    if low.due.is_some() {
+        return;
+    }
+    let Some(source) = registry.get(name) else {
+        syncs.clear();
+        return;
+    };
+    let missed = source.store.lock().await.missed();
+    for sync in syncs.drain(..) {
+        let complete = !missed && Arc::ptr_eq(&sync.store, &source.store);
+        info!(
+            "Source '{name}': reached sync '{}' (complete: {complete})",
+            sync.token
+        );
+        source.status.synced(&sync.token, complete);
     }
 }
 
@@ -1459,6 +1574,9 @@ async fn start_catch_up(
     let Some(source) = registry.get(name) else {
         return;
     };
+    // Whatever it catches up on was missed until then (and a redraw doesn't
+    // draw rows where the file has no tile yet).
+    source.store.lock().await.note_missed();
     if reconnected {
         catchup.reconnected(&source);
     } else {
@@ -1775,7 +1893,9 @@ impl Held {
 /// build may still be finishing a step on a blocking thread. The held
 /// updates are applied to the served file before the worker stops, and the
 /// [`pending_marker`] stays for the next start. A source removed or
-/// replaced meanwhile lets it finish, then removes the scratch.
+/// replaced meanwhile lets it finish, then removes the scratch. A sync
+/// heard meanwhile goes to `syncs`, reached once the catch-up is done.
+#[allow(clippy::too_many_arguments)]
 async fn regenerate(
     shared: &Arc<WorkerShared>,
     registry: &Registry,
@@ -1784,6 +1904,7 @@ async fn regenerate(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Job>,
     stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
     turn: tokio::sync::OwnedSemaphorePermit,
+    syncs: &mut Vec<SyncJob>,
 ) {
     let m = metrics();
     let Some(source) = registry.get(name) else {
@@ -1845,6 +1966,8 @@ async fn regenerate(
                     // For an on-demand definition that replaced this one:
                     // kept for it (its catch-up or event must not be lost).
                     Some(Job::Heard(told)) => heard = Some(Told::then(heard.take(), told)),
+                    // Reached once the catch-up is done.
+                    Some(Job::Sync(sync)) => syncs.push(sync),
                     // Removed: finish, and swap nothing in.
                     None => open = false,
                 },
@@ -2520,6 +2643,34 @@ async fn apply_batch(
     result
 }
 
+/// The longest sync token.
+const SYNC_TOKEN_MAX: usize = 128;
+
+/// A sync notification's token: `Some` for a JSON object with a `sync` key
+/// (`{"sync": "<token>"}`), an error when its token isn't 1 to
+/// [`SYNC_TOKEN_MAX`] ASCII letters, digits, `-`, `_`, `.` or `:`. `None`
+/// for any other payload.
+fn parse_sync(payload: &str) -> Option<std::result::Result<String, &'static str>> {
+    if !payload.contains("\"sync\"") {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let token = json.as_object()?.get("sync")?;
+    let Some(token) = token.as_str() else {
+        return Some(Err("its sync token is not a string"));
+    };
+    let valid = !token.is_empty()
+        && token.len() <= SYNC_TOKEN_MAX
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b));
+    Some(if valid {
+        Ok(token.to_string())
+    } else {
+        Err("its sync token must be 1 to 128 ASCII letters, digits, '-', '_', '.' or ':'")
+    })
+}
+
 fn parse_notification(payload: &str) -> Result<UpdateEvent> {
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
         let layer_name = json["layer"]
@@ -2785,6 +2936,10 @@ async fn apply_areas(
             let encoded = regenerate_tiles(config, reader, source, &all_affected).await;
             let expect = (attempt < 3).then_some(replacements);
             if write_tiles(source, mbtiles, cache, &encoded, widen, expect).await? {
+                // A tile that failed kept its old contents.
+                if encoded.len() < all_affected.len() {
+                    mbtiles.lock().await.note_missed();
+                }
                 break;
             }
             attempt += 1;
@@ -3050,6 +3205,7 @@ mod tests {
         let reader = PostgisReader::lazy(&config.database).unwrap();
         let workers = Workers::new(config.clone(), reader, UpdateOutputs::default(), None);
         let mut connected_at = None;
+        let mut stop = None;
         let attempt = run_listener(
             &config.database,
             &registry,
@@ -3057,6 +3213,7 @@ mod tests {
             false,
             Duration::from_millis(200),
             &mut connected_at,
+            &mut stop,
         );
         let result = tokio::time::timeout(Duration::from_secs(10), attempt)
             .await
@@ -3923,6 +4080,7 @@ mod tests {
             gate.go.notify_one();
         };
         let mut widening = None;
+        let mut syncs = Vec::new();
         let regeneration = regenerate(
             &shared,
             &registry,
@@ -3931,6 +4089,7 @@ mod tests {
             &mut rx,
             &mut widening,
             turn,
+            &mut syncs,
         );
         tokio::join!(regeneration, reconnect);
         assert!(
@@ -3982,6 +4141,7 @@ mod tests {
             gate.go.notify_one();
         };
         let mut widening = None;
+        let mut syncs = Vec::new();
         let regeneration = regenerate(
             &shared,
             &registry,
@@ -3990,6 +4150,7 @@ mod tests {
             &mut rx,
             &mut widening,
             turn,
+            &mut syncs,
         );
         tokio::join!(regeneration, all_held);
         assert_eq!(catchup.overflows, 1, "didn't overflow");
@@ -4039,6 +4200,7 @@ mod tests {
             gate.go.notify_one();
         };
         let mut widening = None;
+        let mut syncs = Vec::new();
         let regeneration = regenerate(
             &shared,
             &registry,
@@ -4047,6 +4209,7 @@ mod tests {
             &mut rx,
             &mut widening,
             turn,
+            &mut syncs,
         );
         tokio::join!(regeneration, replaced);
         assert_eq!(
@@ -4113,6 +4276,7 @@ mod tests {
         let mut catchup = Catchup::default();
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let turn = shared.regenerations.clone().acquire_owned().await.unwrap();
+        let mut syncs = Vec::new();
         regenerate(
             &shared,
             &registry,
@@ -4121,6 +4285,7 @@ mod tests {
             &mut rx,
             &mut None,
             turn,
+            &mut syncs,
         )
         .await;
         assert!(
@@ -4414,6 +4579,131 @@ mod tests {
         // A decimal number is kept as written (a numeric id column).
         let event = parse_notification(r#"{"layer": "t", "id": 1.5}"#).unwrap();
         assert_eq!(event.feature_id.as_deref(), Some("1.5"));
+    }
+
+    #[test]
+    fn sync_notifications_carry_a_plain_token() {
+        assert_eq!(
+            parse_sync(r#"{"sync": "deploy-42:a.b_c"}"#),
+            Some(Ok("deploy-42:a.b_c".to_string()))
+        );
+        for payload in [
+            r#"{"sync": ""}"#,
+            r#"{"sync": "two words"}"#,
+            r#"{"sync": "naïve"}"#,
+            r#"{"sync": 7}"#,
+            r#"{"sync": null}"#,
+        ] {
+            assert!(matches!(parse_sync(payload), Some(Err(_))), "{payload}");
+        }
+        let long = format!(r#"{{"sync": "{}"}}"#, "a".repeat(SYNC_TOKEN_MAX + 1));
+        assert!(matches!(parse_sync(&long), Some(Err(_))));
+        let longest = format!(r#"{{"sync": "{}"}}"#, "a".repeat(SYNC_TOKEN_MAX));
+        assert!(matches!(parse_sync(&longest), Some(Ok(_))));
+        // Anything else is an update (or not a notification at all).
+        for payload in [
+            r#"{"layer": "sync", "id": 1}"#,
+            r#"{"layer": "t", "id": 1, "note": "\"sync\" in a value"}"#,
+            "sync:1",
+            r#"["sync"]"#,
+        ] {
+            assert_eq!(parse_sync(payload), None, "{payload}");
+        }
+    }
+
+    /// A sync waits for a failed batch's retry and a catch-up; once nothing
+    /// is left it is reached, complete unless the tiles missed a change.
+    #[tokio::test]
+    async fn syncs_wait_for_what_came_before_them() {
+        let base = crate::registry::tests::test_source("sync_wait", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&base));
+        let shared = offline_shared(UpdateOutputs::default());
+        let synced = || status_of_source(&registry, "sync_wait").last_sync;
+        let mut low = LowZooms::default();
+        let sync = |token: &str| SyncJob {
+            token: token.to_string(),
+            store: base.store.clone(),
+        };
+        let mut syncs = vec![sync("a")];
+
+        let retry = vec![event("parks", 1, None)];
+        reach_syncs(
+            &shared,
+            &registry,
+            "sync_wait",
+            &mut syncs,
+            &retry,
+            &Catchup::default(),
+            &mut low,
+        )
+        .await;
+        assert_eq!(synced(), None, "reached with a retry owed");
+        let catchup = marked_with(&base, 1);
+        reach_syncs(
+            &shared,
+            &registry,
+            "sync_wait",
+            &mut syncs,
+            &[],
+            &catchup,
+            &mut low,
+        )
+        .await;
+        assert_eq!(synced(), None, "reached with a catch-up owed");
+
+        reach_syncs(
+            &shared,
+            &registry,
+            "sync_wait",
+            &mut syncs,
+            &[],
+            &Catchup::default(),
+            &mut low,
+        )
+        .await;
+        let reached = synced().expect("reached");
+        assert_eq!((reached.token.as_str(), reached.complete), ("a", true));
+        assert!(syncs.is_empty());
+
+        base.store.lock().await.note_missed();
+        syncs.push(sync("b"));
+        reach_syncs(
+            &shared,
+            &registry,
+            "sync_wait",
+            &mut syncs,
+            &[],
+            &Catchup::default(),
+            &mut low,
+        )
+        .await;
+        let reached = synced().expect("reached");
+        assert_eq!((reached.token.as_str(), reached.complete), ("b", false));
+
+        // Heard for other tiles than the source has when it is reached.
+        let other = crate::registry::tests::test_source("sync_other", "c", &["parks"]);
+        let registry = Registry::new();
+        registry.insert(config_source(&other));
+        let mut syncs = vec![sync("c")];
+        reach_syncs(
+            &shared,
+            &registry,
+            "sync_other",
+            &mut syncs,
+            &[],
+            &Catchup::default(),
+            &mut low,
+        )
+        .await;
+        let reached = status_of_source(&registry, "sync_other")
+            .last_sync
+            .expect("reached");
+        assert_eq!((reached.token.as_str(), reached.complete), ("c", false));
+    }
+
+    fn status_of_source(registry: &Registry, name: &str) -> crate::status::StatusView {
+        registry.get(name).unwrap().status.view()
     }
 
     #[test]

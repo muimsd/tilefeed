@@ -92,7 +92,8 @@ Sources added through the [admin API](admin-api.md) are served on the same route
         "last_update_at": "2026-12-26T09:29:41.912Z",
         "last_update_tiles": 12,
         "last_generate_at": "2026-12-26T08:00:03.004Z",
-        "last_generate_ms": 41250
+        "last_generate_ms": 41250,
+        "last_sync": null
       }
     }
   ]
@@ -106,6 +107,7 @@ Sources added through the [admin API](admin-api.md) are served on the same route
 | `last_change_at` | When the last notification for one of the source's layers was heard. It is when tilefeed heard it, not the commit time (a notification doesn't carry one). |
 | `last_update_at`, `last_update_tiles` | When the last incremental update finished, and how many tiles it covered (as an `update_complete` event's `tiles`). For an on-demand source, when rendered tiles were last dropped for an update, and the tile places it dropped (after a lost connection, when every rendered tile was dropped, and how many were stored). The low zooms a `memory` source holds back finish as an update of their own. A catch-up's redraw counts too. |
 | `last_generate_at`, `last_generate_ms` | When the last full generation finished, and how long it took: at startup (`serve` without `--skip-generate`), for a changed watched file, after a lost connection, or a finished pre-build. |
+| `last_sync` | The last [sync](configuration.md#syncs) the source reached: its `token`, when it was reached (`at`), and whether nothing is known to be missing from its tiles (`complete`). `null` until one is reached. |
 
 Times are RFC 3339 in UTC, to the millisecond, and `null` until it happens in this process (the status starts empty at every start: `serve --skip-generate` has no `last_generate_at` until something regenerates).
 
@@ -115,7 +117,7 @@ Times are RFC 3339 in UTC, to the millisecond, and `null` until it happens in th
 - waits with the low zooms a `memory` source holds back for `low_zoom_debounce_ms` (only a change that has some: a layer whose `min_zoom` is above `low_zoom_max` doesn't);
 - is held while its source regenerates after a lost connection, or was let go by that catch-up (past its limit, or a held batch given up on): then until the catch-up that reads it from the database is done.
 
-It stops counting when its tiles are written (for an on-demand source: dropped), when its batch is given up on after its retries, when its source is removed, or when the process stops. A notification naming a layer no source has, or one that doesn't parse, never counts.
+It stops counting when its tiles are written (for an on-demand source: dropped), when its batch is given up on after its retries, when its source is removed, or when the process stops (which first applies what was already heard, for up to 8 seconds: [Shutting down](configuration.md#shutting-down)). A notification naming a layer no source has, or one that doesn't parse, never counts.
 
 ### Features
 

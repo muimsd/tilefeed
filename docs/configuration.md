@@ -305,6 +305,63 @@ updates and deletes, is where the row was, which is redrawn (or cleared) too.
 A plain `layer:id` payload works as well, the id being everything after the
 first `:`.
 
+#### Syncs
+
+A sync tells you when tilefeed has applied everything announced before it.
+Send `{"sync": "<token>"}` on a channel, on the database tilefeed LISTENs on
+(`[updates] listen_database`, else `[database]`), where your writes notify.
+The token is 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:`:
+
+```sql
+SELECT pg_notify('tile_update', '{"sync": "deploy-2026-12-31"}');
+```
+
+Every source on that channel reaches it once each notification it heard
+before the sync is drawn into its tiles, or given up on. Until then the sync
+waits behind a failed batch's retries and a catch-up after a lost
+connection. A `memory` source applies the low zooms it holds back at once
+for it (`low_zoom_debounce_ms`), rather than at their due time. The source's
+[status](serving.md#update-status) then shows it as `last_sync`:
+
+```json
+"last_sync": {"token": "deploy-2026-12-31", "at": "2026-12-31T10:00:00.412Z", "complete": true}
+```
+
+`complete` is `true` when nothing is known to be missing from the source's
+tiles since this process opened them: no update given up on, no tile that
+failed to render (it keeps its old contents), and no catch-up after a lost
+connection (a redraw doesn't draw rows added where the file has no tile
+yet). It is `false` too when the source's tiles were replaced (a PUT of
+another file) between the sync and reaching it. Once `false`, it stays
+`false` until the tiles are opened again (a new file, or a restart).
+
+PostgreSQL delivers notifications in commit order. So a sync sent after a
+transaction commits comes after that transaction's notifications, and once
+it is reached with `complete: true`, the tiles hold every change committed
+before it. That is what a process needs to trust a file another tilefeed
+kept up to date, or to hand a file over at a restart:
+
+1. Stop writing, or note what you will compare later (a change counter).
+2. Send a sync with a token of your own, and wait until every source you
+   care about shows it in `last_sync`.
+3. With `complete: true`, the file holds everything committed before step 2.
+
+A sync is not a notification for any layer: it doesn't count in
+`pending_updates`, doesn't move `last_change_at` and doesn't draw anything.
+A source added after the sync was sent never reaches it. A payload with a
+`sync` key whose token isn't valid is logged and counted as
+`invalid_payload`.
+
+#### Shutting down
+
+On SIGTERM or Ctrl+C, `serve` and `watch` stop reading notifications, and each
+source applies what was already heard: the notifications in its queue, a
+failed batch's retry, and the low zooms a `memory` source holds back. Those
+are applied at once. `serve` and `watch` wait up to 8 seconds for them, and
+past that they log what they didn't apply and exit. Anything not yet read
+from the connection is lost, as for any listener that stops. A second signal
+exits at once.
+
 #### After a lost connection
 
 PostgreSQL doesn't keep notifications for a listener that isn't connected, so

@@ -885,8 +885,8 @@ async fn serve_and_watch(
     Ok(())
 }
 
-/// How long shutdown waits for the updater to apply the low-zoom changes it
-/// holds back: less than the 10 seconds `docker stop` (and most process
+/// How long shutdown waits for the updater to apply what it had heard (the
+/// sources' queues, retries and held-back low zooms): less than the 10 seconds `docker stop` (and most process
 /// managers) give before SIGKILL.
 const UPDATES_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -903,7 +903,7 @@ async fn listener_ended(
 }
 
 /// At shutdown: let the listener (which sees the flag too) apply what it
-/// holds back, for at most [`UPDATES_GRACE`], then stop it. Without one
+/// had heard, for at most [`UPDATES_GRACE`], then stop it. Without one
 /// (`[updates] listen = false`) there is nothing to wait for.
 async fn finish_updates(listener: &mut Listener) {
     let Some(listener) = listener else {
@@ -914,8 +914,9 @@ async fn finish_updates(listener: &mut Listener) {
         .is_err()
     {
         warn!(
-            "Held-back low-zoom updates were not applied within {}s; stopping without them \
-             (those tiles are redrawn at the next change there, or the next generation)",
+            "Updates heard before the shutdown were not all applied within {}s; stopping \
+             without them (those tiles are redrawn at the next change there, or the next \
+             generation)",
             UPDATES_GRACE.as_secs()
         );
         listener.abort();

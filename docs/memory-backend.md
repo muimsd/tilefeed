@@ -344,9 +344,10 @@ once per `[updates] low_zoom_debounce_ms` (default 2000): the first change
 starts the wait, and every change arriving meanwhile is applied with it. The
 deeper zooms update with each batch as usual. A failed low-zoom re-render is
 retried (after 1, 2 and 4 s), so a low-zoom tile is at most one debounce
-behind. `low_zoom_debounce_ms = 0` re-renders them with every batch.
+behind. `low_zoom_debounce_ms = 0` re-renders them with every batch. A
+[sync](configuration.md#syncs) applies them at once.
 Shutting down applies the changes held back at once rather than dropping
-them (waiting at most 8 seconds; past that they are logged as not applied,
+them, with the updates still queued (waiting at most 8 seconds; past that they are logged as not applied,
 and those tiles are redrawn by the next change there or the next
 generation). A source replaced meanwhile gets them too.
 
