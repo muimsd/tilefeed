@@ -341,10 +341,27 @@ async fn run_listener(
 
     let mut changes = registry.subscribe();
     let mut listening = BTreeSet::new();
-    sync_channels(&client, registry, &mut listening).await?;
+    // Shutting down meanwhile: what the connection received is applied, and
+    // this returns (a LISTEN or a first-LISTEN drop that hangs mustn't keep
+    // the workers from being told to stop).
+    macro_rules! or_stop {
+        ($step:expr) => {
+            tokio::select! {
+                result = $step => result,
+                _ = stopped(stop) => {
+                    while let Ok(notification) = rx.try_recv() {
+                        workers.dispatch(registry, &notification);
+                    }
+                    return Ok(());
+                }
+            }
+        };
+    }
+    or_stop!(sync_channels(&client, registry, &mut listening))?;
     registry.listener.set_connected(true);
     *connected_at = Some(Instant::now());
-    workers.hear(registry, &listening, &BTreeSet::new()).await;
+    let none = BTreeSet::new();
+    or_stop!(workers.hear(registry, &listening, &none));
     if catch_up {
         // In this order: with LISTEN in place first, a change committed from
         // here on is announced, and its notification reaches the source's
@@ -376,9 +393,9 @@ async fn run_listener(
                     return Ok(());
                 }
                 let already = listening.clone();
-                sync_channels(&client, registry, &mut listening).await?;
+                or_stop!(sync_channels(&client, registry, &mut listening))?;
                 workers.prune(registry);
-                workers.hear(registry, &listening, &already).await;
+                or_stop!(workers.hear(registry, &listening, &already));
             }
         }
     }
@@ -948,8 +965,15 @@ async fn source_worker_with(
         // for the next start.
         if is_stopped(&stop) {
             while let Ok(job) = rx.try_recv() {
-                if let Job::Update(event) = job {
-                    retry.push(event);
+                match job {
+                    Job::Update(event) => retry.push(event),
+                    // Owed, not run now: the next start catches up.
+                    Job::CatchUp => {
+                        if let Some(source) = registry.get(&name) {
+                            mark_pending(&source, &mut catchup);
+                        }
+                    }
+                    Job::Heard(_) | Job::Sync(_) => {}
                 }
             }
             apply_before_shutdown(
@@ -2647,7 +2671,7 @@ async fn apply_batch(
 const SYNC_TOKEN_MAX: usize = 128;
 
 /// A sync notification's token: `Some` for a JSON object with a `sync` key
-/// (`{"sync": "<token>"}`), an error when its token isn't 1 to
+/// and no `layer` (`{"sync": "<token>"}`), an error when its token isn't 1 to
 /// [`SYNC_TOKEN_MAX`] ASCII letters, digits, `-`, `_`, `.` or `:`. `None`
 /// for any other payload.
 fn parse_sync(payload: &str) -> Option<std::result::Result<String, &'static str>> {
@@ -2655,7 +2679,13 @@ fn parse_sync(payload: &str) -> Option<std::result::Result<String, &'static str>
         return None;
     }
     let json: serde_json::Value = serde_json::from_str(payload).ok()?;
-    let token = json.as_object()?.get("sync")?;
+    let object = json.as_object()?;
+    // An update whose row has a `sync` column (a trigger sending the whole
+    // row) stays an update.
+    if object.contains_key("layer") {
+        return None;
+    }
+    let token = object.get("sync")?;
     let Some(token) = token.as_str() else {
         return Some(Err("its sync token is not a string"));
     };
@@ -3955,6 +3985,30 @@ mod tests {
         std::path::Path::new(&pending_marker(&source.config)).exists()
     }
 
+    /// A catch-up still queued when the shutdown comes isn't run, but it is
+    /// owed: its marker is written for the next start.
+    #[tokio::test]
+    async fn a_catch_up_queued_at_shutdown_is_owed_to_the_next_start() {
+        let base = crate::registry::tests::test_source("cu_stop", "c", &["parks"]);
+        let registry = Arc::new(Registry::new());
+        registry.insert(config_source(&base));
+        let config = Arc::new(crate::admin::tests::offline_config());
+        let reader = PostgisReader::lazy(&config.database).unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(true);
+        let shared = Workers::new(config, reader, UpdateOutputs::default(), Some(stopped))
+            .shared
+            .clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Job::CatchUp).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            source_worker(shared, registry, "cu_stop".into(), rx),
+        )
+        .await
+        .expect("the worker stops");
+        assert!(marker_exists(&base), "the catch-up was dropped");
+    }
+
     /// Held updates that fail to apply at shutdown are still owed: the
     /// marker stays for the next start.
     #[tokio::test]
@@ -4603,6 +4657,7 @@ mod tests {
         // Anything else is an update (or not a notification at all).
         for payload in [
             r#"{"layer": "sync", "id": 1}"#,
+            r#"{"layer": "t", "id": 1, "sync": "a row's sync column"}"#,
             r#"{"layer": "t", "id": 1, "note": "\"sync\" in a value"}"#,
             "sync:1",
             r#"["sync"]"#,

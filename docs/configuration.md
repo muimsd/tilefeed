@@ -327,40 +327,55 @@ for it (`low_zoom_debounce_ms`), rather than at their due time. The source's
 "last_sync": {"token": "deploy-2026-12-31", "at": "2026-12-31T10:00:00.412Z", "complete": true}
 ```
 
-`complete` is `true` when nothing is known to be missing from the source's
-tiles since this process opened them: no update given up on, no tile that
-failed to render (it keeps its old contents), and no catch-up after a lost
-connection (a redraw doesn't draw rows added where the file has no tile
-yet). It is `false` too when the source's tiles were replaced (a PUT of
-another file) between the sync and reaching it. Once `false`, it stays
-`false` until the tiles are opened again (a new file, or a restart).
+`complete` is `true` when nothing is known to be missing from what this
+process applied to the source's tiles since it opened them: no update given
+up on, no tile that failed to render (it keeps its old contents), no
+catch-up after a lost connection (a redraw doesn't draw rows added where
+the file has no tile yet), and no `watch_files` regeneration swapped in
+while updates kept landing. It is `false` too when the source's tiles were
+replaced (a PUT of another file) between the sync and reaching it. Once
+`false`, it stays `false` until the tiles are opened again (a new file, or a
+restart).
 
-PostgreSQL delivers notifications in commit order. So a sync sent after a
-transaction commits comes after that transaction's notifications, and once
-it is reached with `complete: true`, the tiles hold every change committed
-before it. That is what a process needs to trust a file another tilefeed
-kept up to date, or to hand a file over at a restart:
+PostgreSQL delivers notifications in commit order, so a sync sent after a
+transaction commits comes after that transaction's notifications: once the
+sync is reached with `complete: true`, every change committed before it that
+this process heard is in the tiles. What it can't know is what happened
+before it listened: changes made while no tilefeed listened (it was
+stopped, or the file was built elsewhere and then PUT), or between a
+generation reading the database and the listener's first LISTEN. That is
+for whoever opened the tiles to know. If the file was complete when this
+process started listening for its edits (you built it from a snapshot and
+replayed what changed since, say, or another process handed it over), then
+a sync reached `complete` makes it complete up to the sync. To hand such a
+file over at a restart:
 
-1. Stop writing, or note what you will compare later (a change counter).
-2. Send a sync with a token of your own, and wait until every source you
-   care about shows it in `last_sync`.
-3. With `complete: true`, the file holds everything committed before step 2.
+1. Note what you will compare later, such as a change counter that every
+   write moves in its own transaction.
+2. Then send a sync with a token of your own, and wait until every source
+   you care about shows it in `last_sync` with `complete: true`.
+3. The file holds every change committed before step 1. The next process
+   can serve it as it is if the counter hasn't moved by the time its own
+   listener LISTENs on the channel.
 
 A sync is not a notification for any layer: it doesn't count in
 `pending_updates`, doesn't move `last_change_at` and doesn't draw anything.
 A source added after the sync was sent never reaches it. A payload with a
-`sync` key whose token isn't valid is logged and counted as
-`invalid_payload`.
+`layer` is an update even if it has a `sync` key (a trigger sending a row
+with a `sync` column). One without a `layer` whose `sync` token isn't valid
+is logged and counted as `invalid_payload`.
 
 #### Shutting down
 
-On SIGTERM or Ctrl+C, `serve` and `watch` stop reading notifications, and each
-source applies what was already heard: the notifications in its queue, a
-failed batch's retry, and the low zooms a `memory` source holds back. Those
-are applied at once. `serve` and `watch` wait up to 8 seconds for them, and
-past that they log what they didn't apply and exit. Anything not yet read
-from the connection is lost, as for any listener that stops. A second signal
-exits at once.
+On SIGTERM or Ctrl+C, `serve` and `watch` stop listening, and each source
+applies what was already heard: the notifications its connection had
+received, those in its queue, a failed batch's retry, and the low zooms a
+`memory` source holds back. Those are applied at once. `serve` and `watch`
+wait up to 8 seconds for them, and past that they log a warning and exit
+without the rest. Anything not yet received from the server is lost, as for
+any listener that stops. A catch-up still owed after a lost connection is
+redone at the next start (a config source's). A second signal exits at
+once.
 
 #### After a lost connection
 
